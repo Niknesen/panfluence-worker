@@ -1,0 +1,38 @@
+{
+  "name": "panfluence-worker",
+  "version": "0.2.0",
+  "description": "Cross-platform local worker for Panfluence (macOS, Windows, Linux \u2014 zero Docker, zero WSL, local Kokoro-82M + Edge-TTS voice engine).",
+  "type": "module",
+  "license": "MIT",
+  "homepage": "https://panfluence.com",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Niknesen/panfluence-worker.git"
+  },
+  "keywords": [
+    "panfluence",
+    "panfluence-worker",
+    "local-worker",
+    "video-rendering",
+    "kokoro",
+    "edge-tts"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "panfluence-worker": "./bin/panfluence-worker.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md"
+  ],
+  "optionalDependencies": {
+    "kokoro-js": "^1.2.1"
+  },
+  "scripts": {
+    "start": "node ./bin/panfluence-worker.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

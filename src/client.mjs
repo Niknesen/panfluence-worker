@@ -1,0 +1,246 @@
+import { randomBytes } from 'node:crypto';
+import { createReadStream, createWriteStream, renameSync, rmSync, statSync } from 'node:fs';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline as streamPipeline } from 'node:stream/promises';
+import { WORKER_VERSION } from './cli.mjs';
+
+const TRANSIENT_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'ETIMEDOUT',
+  'ENOTFOUND',
+  'EAI_AGAIN',
+  'ECONNREFUSED',
+  'EPIPE',
+  'EHOSTUNREACH',
+  'ENETUNREACH',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UND_ERR_SOCKET',
+  'UND_ERR_HEADERS_TIMEOUT',
+  'UND_ERR_BODY_TIMEOUT',
+]);
+
+export class WorkerApiError extends Error {
+  constructor(message, { status = 0, body = '', fatal = false, storage = false } = {}) {
+    super(message);
+    this.name = 'WorkerApiError';
+    this.status = status;
+    this.body = body;
+    this.fatal = fatal;
+    this.storage = Boolean(storage);
+  }
+}
+
+export function isJobCancelledError(err) {
+  if (!(err instanceof WorkerApiError) || err.storage) return false;
+  if (err.status === 404) return true;
+  if (err.status === 409) {
+    return /cancel/i.test(`${err.body || ''} ${err.message || ''}`);
+  }
+  return false;
+}
+
+export function isLeaseExpiredError(err) {
+  return err instanceof WorkerApiError && !err.storage && err.status === 409 && !isJobCancelledError(err);
+}
+
+export function isTransientNetworkError(err) {
+  if (!err || err.isProcessTimeout) return false;
+  if (err instanceof WorkerApiError) {
+    return err.status === 0 || err.status === 408 || err.status === 429 || (err.status >= 500 && err.status <= 599);
+  }
+  const code = err.code || err.cause?.code || '';
+  if (TRANSIENT_ERROR_CODES.has(String(code))) return true;
+  const msg = String(err.message || '');
+  return /fetch failed|network|socket hang up|econnreset|etimedout|enotfound|eai_again|epipe|timed out/i.test(msg);
+}
+
+function defaultSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+export async function withRetry(fn, {
+  maxAttempts = 4,
+  baseDelayMs = 400,
+  maxDelayMs = 8_000,
+  shouldRetry = isTransientNetworkError,
+  sleepFn = defaultSleep,
+  onRetry = null,
+} = {}) {
+  const attempts = Math.max(1, Number(maxAttempts) || 1);
+  let lastErr;
+  for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      lastErr = err;
+      if (attempt >= attempts || !shouldRetry(err, attempt)) {
+        throw err;
+      }
+      const delay = Math.min(maxDelayMs, Math.round(baseDelayMs * (2 ** (attempt - 1))));
+      if (typeof onRetry === 'function') {
+        onRetry(err, attempt, delay);
+      }
+      await sleepFn(delay);
+    }
+  }
+  throw lastErr;
+}
+
+export class LocalWorkerClient {
+  constructor({ apiUrl, token, fetchFn = globalThis.fetch, retry = {} }) {
+    this.apiUrl = String(apiUrl).replace(/\/+$/, '');
+    this.token = String(token);
+    this.fetchFn = fetchFn;
+    this.retry = {
+      maxAttempts: 4,
+      baseDelayMs: 400,
+      maxDelayMs: 8_000,
+      sleepFn: defaultSleep,
+      ...retry,
+    };
+  }
+
+  async _json(method, routePath, body = undefined, extraHeaders = {}) {
+    const headers = {
+      Authorization: `Bearer ${this.token}`,
+      'User-Agent': `panfluence-worker/${WORKER_VERSION}`,
+      Accept: 'application/json',
+      ...extraHeaders,
+    };
+    const init = { method, headers };
+    if (body !== undefined) {
+      headers['Content-Type'] = 'application/json';
+      init.body = JSON.stringify(body);
+    }
+    const res = await this.fetchFn(`${this.apiUrl}${routePath}`, init);
+    const text = await res.text();
+    let parsed = null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = null;
+    }
+    if (!res.ok) {
+      const detail = (parsed && typeof parsed.detail === 'string') ? parsed.detail : text.slice(0, 240);
+      throw new WorkerApiError(
+        `${method} ${routePath} failed (HTTP ${res.status}): ${detail}`,
+        { status: res.status, body: detail, fatal: res.status === 401 },
+      );
+    }
+    return parsed;
+  }
+
+  heartbeat(payload, { retry = true } = {}) {
+    if (!retry) return this._json('POST', '/v1/local-worker/heartbeat', payload);
+    return withRetry(() => this._json('POST', '/v1/local-worker/heartbeat', payload), this.retry);
+  }
+
+  claim(payload = {}) {
+    return this._json('POST', '/v1/local-worker/claim', payload);
+  }
+
+  getBundle(jobId, leaseToken) {
+    return withRetry(
+      () => this._json('GET', `/v1/local-worker/jobs/${encodeURIComponent(jobId)}/bundle`, undefined, {
+        'X-RF-Lease-Token': leaseToken,
+      }),
+      this.retry,
+    );
+  }
+
+  reportProgress(jobId, { leaseToken, stage, percent, message, checkpointStage = null }) {
+    const body = {
+      lease_token: leaseToken,
+      stage,
+      percent,
+      message,
+    };
+    if (checkpointStage) {
+      body.checkpoint_stage = checkpointStage;
+    }
+    return withRetry(
+      () => this._json('POST', `/v1/local-worker/jobs/${encodeURIComponent(jobId)}/progress`, body),
+      { ...this.retry, maxAttempts: Math.min(3, this.retry.maxAttempts) },
+    );
+  }
+
+  getUploadUrls(jobId, { leaseToken, files = ['reel.mp4'] }) {
+    return withRetry(
+      () => this._json('POST', `/v1/local-worker/jobs/${encodeURIComponent(jobId)}/upload-url`, {
+        lease_token: leaseToken,
+        files,
+      }),
+      this.retry,
+    );
+  }
+
+  completeJob(jobId, payload) {
+    return withRetry(
+      () => this._json('POST', `/v1/local-worker/jobs/${encodeURIComponent(jobId)}/complete`, payload),
+      this.retry,
+    );
+  }
+
+  failJob(jobId, { leaseToken, error, stage = 'local_worker', retryable = false }) {
+    return this._json('POST', `/v1/local-worker/jobs/${encodeURIComponent(jobId)}/fail`, {
+      lease_token: leaseToken,
+      error: String(error || 'Unknown error').slice(0, 1000),
+      stage,
+      retryable: Boolean(retryable),
+    });
+  }
+
+  async downloadFile(signedUrl, destPath) {
+    return withRetry(async () => {
+      const tmpPath = path.join(
+        path.dirname(destPath),
+        `.${path.basename(destPath)}.${process.pid}.${randomBytes(4).toString('hex')}.part`,
+      );
+      try {
+        const res = await this.fetchFn(signedUrl, { method: 'GET' });
+        if (!res.ok) {
+          throw new WorkerApiError(`Asset download failed (HTTP ${res.status})`, { status: res.status, storage: true });
+        }
+        if (res.body) {
+          const nodeStream = Readable.fromWeb(res.body);
+          await streamPipeline(nodeStream, createWriteStream(tmpPath));
+        } else {
+          const buf = Buffer.from(await res.arrayBuffer());
+          const out = createWriteStream(tmpPath);
+          out.end(buf);
+          await new Promise((resolve, reject) => {
+            out.on('finish', resolve);
+            out.on('error', reject);
+          });
+        }
+        renameSync(tmpPath, destPath);
+        return statSync(destPath).size;
+      } catch (err) {
+        try { rmSync(tmpPath, { force: true }); } catch {}
+        throw err;
+      }
+    }, this.retry);
+  }
+
+  async uploadFile(signedUrl, filePath, contentType = 'application/octet-stream', extraHeaders = {}) {
+    const size = statSync(filePath).size;
+    return withRetry(async () => {
+      const stream = createReadStream(filePath);
+      const res = await this.fetchFn(signedUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': contentType,
+          'Content-Length': String(size),
+          ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
+        },
+        body: Readable.toWeb(stream),
+        duplex: 'half',
+      });
+      if (!res.ok) {
+        throw new WorkerApiError(`Artifact upload failed (HTTP ${res.status})`, { status: res.status, storage: true });
+      }
+      return size;
+    }, this.retry);
+  }
+}
