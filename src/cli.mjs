@@ -1,5 +1,5 @@
 export const WORKER_VERSION = '0.2.0';
-export const DEFAULT_API_URL = 'https://api.panfluence.com';
+export const DEFAULT_API_URL = 'https://panfluence.com';
 export const DEFAULT_POLL_MS = 5000;
 export const DEFAULT_MAX_BACKOFF_MS = 60000;
 export const DEFAULT_LEASE_TTL_S = 180;
@@ -15,10 +15,10 @@ export function usageText() {
     `panfluence-worker v${WORKER_VERSION} — Cross-platform local worker (macOS / Windows / Linux)`,
     '',
     'Usage:',
-    '  npx panfluence-worker --token=<TOKEN> [options]',
-    '  npx panfluence-worker --install --token=<TOKEN> [--api=<URL>] [--name=<MACHINE>]',
-    '  npx panfluence-worker --status',
-    '  npx panfluence-worker --uninstall',
+    '  npx -y github:Niknesen/panfluence-worker --token=<TOKEN> [options]',
+    '  npx -y github:Niknesen/panfluence-worker --install --token=<TOKEN> [--api=<URL>] [--name=<MACHINE>]',
+    '  npx -y github:Niknesen/panfluence-worker --status',
+    '  npx -y github:Niknesen/panfluence-worker --uninstall',
     '',
     'Options:',
     '  --token=<TOKEN>       Workspace-scoped worker token (or env PANFLUENCE_WORKER_TOKEN)',
