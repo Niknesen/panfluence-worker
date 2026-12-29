@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, wri
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import { resetProviderHealth } from '../src/director.mjs';
 import {
   desktopLauncherPath,
   getAutoStartStatus,
@@ -49,7 +50,7 @@ function tmpDir(prefix = 'pf-v030-') {
 
 describe('v0.3.0 CLI parsing & flags', () => {
   it('bumps worker version to 0.3.0 and supports management + foreground + max-renders flags', () => {
-    assert.equal(WORKER_VERSION, '1.0.2');
+    assert.equal(WORKER_VERSION, '1.0.3');
 
     const fg = parseArgs(['--foreground', '--token=pflw_test_token_123456', '--max-renders=2'], {});
     assert.equal(fg.foreground, true);
@@ -761,7 +762,7 @@ describe('v0.3.0 P0 authoring fallback & smart social packaging', () => {
           dryRun: false,
           runProcessFn: async () => { throw new Error('Quota exceeded'); },
         }),
-        /Local AI authoring failed — check your Claude\/Codex plan limits/,
+        /Paused · waiting for your AI limit to reset/,
       );
       assert.equal(existsSync(path.join(root, 'scene.html')), false);
     } finally {
@@ -858,6 +859,7 @@ describe('v0.3.0 P0 authoring fallback & smart social packaging', () => {
         async uploadToSignedUrl() {},
         async completeJob() { throw new Error('should not complete'); },
       };
+      resetProviderHealth();
       await assert.rejects(
         () => executeJob({
           client: fakeClient,
@@ -865,6 +867,8 @@ describe('v0.3.0 P0 authoring fallback & smart social packaging', () => {
           hostInfo: { claude_path: '/usr/local/bin/claude', codex_path: null },
           dryRun: false,
           runtime: { jobsDir: tmp },
+          maxTransientRetries: 1,
+          transientDelaysMs: [1],
           voiceFn: async () => ({ audioPath: null }),
           authorFn: (opts) => runLocalAuthoring({
             ...opts,
@@ -877,9 +881,9 @@ describe('v0.3.0 P0 authoring fallback & smart social packaging', () => {
         }),
         /Local AI authoring failed/i,
       );
-      assert.equal(failCalls.length, 1);
-      assert.match(failCalls[0].reason, /Local AI authoring failed/i);
-      assert.match(failCalls[0].reason, /Process timed out/i);
+      // F592 Zero-Fail: authoring timeout retries with backoff, preserves checkpoint, and NEVER calls /fail
+      assert.equal(failCalls.length, 0);
+      resetProviderHealth();
 
       // 2. Claude fails -> Codex succeeds without printing session_id: must NOT leak Claude UUID!
       const workDir2 = path.join(tmp, 'fallback-sid');
@@ -896,6 +900,7 @@ describe('v0.3.0 P0 authoring fallback & smart social packaging', () => {
       assert.equal(res2.authoredBy, 'codex');
       assert.equal(res2.sessionId, null);
 
+      resetProviderHealth();
       // 3. Codex resume fails (emitting old session_id) -> fresh Codex succeeds with new session_id -> onSessionId gets new ID!
       const workDir3 = path.join(tmp, 'codex-resume-fresh');
       const seenSessions = [];
@@ -924,6 +929,7 @@ describe('v0.3.0 P0 authoring fallback & smart social packaging', () => {
       assert.equal(res3.sessionId, '22222222-2222-4222-8222-222222222222');
       assert.ok(seenSessions.some((s) => s.provider === 'codex' && s.session_id === '22222222-2222-4222-8222-222222222222'));
 
+      resetProviderHealth();
       // 4. Codex -> Claude reverse fallback when resumeProvider === 'codex' and Codex fails
       const workDir4 = path.join(tmp, 'codex-to-claude');
       const calledProviders = [];

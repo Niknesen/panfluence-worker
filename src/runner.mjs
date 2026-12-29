@@ -168,12 +168,14 @@ export class WorkerRunner {
     this._lastRamLogAt = 0;
     this._resumableBackoffMs = 0;
     this._resumableDelayUntil = 0;
+    this._abortController = new AbortController();
   }
 
   stop(signal = 'SIGTERM') {
     if (this.stopping) return;
     this.stopping = true;
     this.log(`Shutting down gracefully (${signal})...`);
+    try { this._abortController.abort(); } catch {}
     if (this._activeJobs.size === 0) {
       this._stopLeaseHeartbeat();
     }
@@ -341,6 +343,7 @@ export class WorkerRunner {
           hostInfo: this.hostInfo,
           dryRun: this.dryRun,
           ffmpegThreads: this.ffmpegThreads,
+          signal: this._abortController.signal,
           log: this.log,
         });
         this._pendingResumeJobIds.delete(claim.job_id);
@@ -352,7 +355,7 @@ export class WorkerRunner {
           this._resumableBackoffMs = 0;
           this._resumableDelayUntil = 0;
           this.log(`Job ${claim.job_id} was cancelled; continuing worker loop.`);
-        } else if (isLeaseExpiredError(jobErr) || isResumableJobError(jobErr)) {
+        } else if (isLeaseExpiredError(jobErr) || isResumableJobError(jobErr) || jobErr?.isWorkerPause || jobErr?.isRecoverable) {
           if (jobErr instanceof WorkerApiError && jobErr.fatal) {
             if (!this._fatalErr) this._fatalErr = jobErr;
             this.stopping = true;

@@ -7,6 +7,7 @@ import path from "node:path";
 import {
   DIRECTOR_TIMEOUT_MS,
   formatProviderFailures,
+  resetProviderHealth,
   runV2Director,
 } from "../src/director.mjs";
 import {
@@ -50,11 +51,12 @@ function directorHelpers() {
 
 describe("v1.0.2 Director timeout, salvage, failure visibility, live progress, and clean studio copy", () => {
   it("bumps WORKER_VERSION to 1.0.2 and DIRECTOR_TIMEOUT_MS to 1_500_000 (25 min)", () => {
-    assert.equal(WORKER_VERSION, "1.0.2");
-    assert.equal(DIRECTOR_TIMEOUT_MS, 1_500_000);
+    assert.equal(WORKER_VERSION, "1.0.3");
+    assert.equal(DIRECTOR_TIMEOUT_MS, 2_700_000);
   });
 
-  it("passes timeoutMs = 1_500_000 to Claude and Codex (resume + fresh)", async () => {
+  it("passes timeoutMs = 2_700_000 (45m outer ceiling) to Claude and Codex (resume + fresh)", async () => {
+    resetProviderHealth();
     const tmp = mkdtempSync(path.join(os.tmpdir(), "pf-v102-timeout-"));
     try {
       const seen = [];
@@ -76,7 +78,7 @@ describe("v1.0.2 Director timeout, salvage, failure visibility, live progress, a
       );
       assert.ok(seen.length >= 3, `expected claude resume + claude fresh + codex fresh, got ${seen.length}`);
       for (const call of seen) {
-        assert.equal(call.timeoutMs, 1_500_000);
+        assert.equal(call.timeoutMs, 2_700_000);
       }
 
       // Also verify codex resume branch receives 1_500_000
@@ -98,8 +100,8 @@ describe("v1.0.2 Director timeout, salvage, failure visibility, live progress, a
         /Local AI authoring failed/,
       );
       assert.equal(codexSeen.length, 2);
-      assert.equal(codexSeen[0].timeoutMs, 1_500_000);
-      assert.equal(codexSeen[1].timeoutMs, 1_500_000);
+      assert.equal(codexSeen[0].timeoutMs, 2_700_000);
+      assert.equal(codexSeen[1].timeoutMs, 2_700_000);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

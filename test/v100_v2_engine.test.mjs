@@ -18,6 +18,7 @@ import {
   sanitizeMixManifest,
   stageDirectorWorkspace,
 } from '../src/director.mjs';
+import { resetProviderHealth } from '../src/director.mjs';
 import { safeJobPath } from '../src/platform.mjs';
 import {
   buildHeroContextSummary,
@@ -676,6 +677,7 @@ test('F586 R1/R2 regressions: symlinked parent dir (macOS /var->/private/var), p
 });
 
 test('F586 R2/R3 regressions: failed Claude drafts clear before Codex fallback, Codex exec/resume use -c flags (never --full-auto), custom inputsDir forwards, and Bash tool narrowed', async () => {
+  resetProviderHealth();
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-f586-fallback-'));
   try {
     const workDir = path.join(tmp, 'work');

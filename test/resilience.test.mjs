@@ -979,7 +979,7 @@ test('Storage HTTP 404 is NOT misclassified as job cancellation and cleanly call
     assert.equal(upErr.storage, true);
     assert.equal(isJobCancelledError(upErr), false);
 
-    // Verify executeJob calls /fail and removes jobDir (instead of silently swallowing as cancelled)
+    // F592 Zero-Fail: Storage HTTP 404 is NOT misclassified as job cancellation, NEVER calls /fail, and preserves jobDir for self-healing retry
     const events = [];
     const mockClient = makeMockClient({ jobId, events });
     mockClient.downloadFile = async () => {
@@ -992,11 +992,13 @@ test('Storage HTTP 404 is NOT misclassified as job cancellation and cleanly call
         runtime: { jobsDir: jobsRoot },
         hostInfo: {},
         dryRun: true,
+        maxTransientRetries: 1,
+        transientDelaysMs: [1],
       }),
       /Asset download failed \(HTTP 404\)/,
     );
-    assert.ok(events.some((e) => e.startsWith('fail:bundle:')), 'Storage 404 MUST invoke /fail instead of silent cancel loop');
-    assert.equal(existsSync(jobDir), false, 'Terminal /fail cleans up jobDir');
+    assert.equal(events.some((e) => e.startsWith('fail:')), false, 'F592: Storage 404 MUST NEVER call /fail');
+    assert.equal(existsSync(jobDir), true, 'F592: Recoverable storage hiccup preserves jobDir checkpoint');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -1031,11 +1033,12 @@ test('Subprocess timeouts are NOT misclassified as transient network errors (aut
       'Timed-out claude CLI with no codex fallback must fail cleanly instead of generating a static slide',
     );
 
-    // Render timeout in executeJob must call /fail (not preserve & infinite loop)
+    // F592 Zero-Fail: Render timeout retries with backoff from checkpoint and NEVER calls /fail or deletes checkpoint
     const jobId = 'job_render_timeout';
     const jobDir = path.join(jobsRoot, jobId);
     const events = [];
     const mockClient = makeMockClient({ jobId, events });
+    let renderCalls = 0;
     await assert.rejects(
       () => executeJob({
         client: mockClient,
@@ -1043,8 +1046,11 @@ test('Subprocess timeouts are NOT misclassified as transient network errors (aut
         runtime: { jobsDir: jobsRoot },
         hostInfo: {},
         dryRun: true,
+        maxTransientRetries: 1,
+        transientDelaysMs: [1],
         voiceFn: async () => ({ audioPath: null, engine: 'none', voiceId: '' }),
         renderFn: async () => {
+          renderCalls += 1;
           const e = new Error('Process timed out after 180000ms: ffmpeg');
           e.isProcessTimeout = true;
           throw e;
@@ -1052,8 +1058,9 @@ test('Subprocess timeouts are NOT misclassified as transient network errors (aut
       }),
       /Process timed out/,
     );
-    assert.ok(events.some((e) => e.startsWith('fail:render:')), 'ffmpeg timeout MUST report terminal /fail');
-    assert.equal(existsSync(jobDir), false);
+    assert.equal(renderCalls, 2, 'Render timeout retries automatically before yielding to WorkerRunner');
+    assert.equal(events.some((e) => e.startsWith('fail:')), false, 'F592: ffmpeg timeout MUST NEVER call /fail');
+    assert.equal(existsSync(jobDir), true, 'F592: checkpoint preserved across render timeout');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

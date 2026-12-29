@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, rmSync } from 'node:fs';
+import { createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import {
   atomicWriteFile,
@@ -17,7 +17,14 @@ import {
   isTransientNetworkError,
   WorkerApiError,
 } from './client.mjs';
-import { runV2Director } from './director.mjs';
+import {
+  classifyProviderFailure,
+  DIRECTOR_IDLE_TIMEOUT_MS,
+  DIRECTOR_MAX_TIMEOUT_MS,
+  PAUSED_MESSAGES,
+  runV2Director,
+  WorkerPauseError,
+} from './director.mjs';
 import { safeJobPath, spawnTool, terminateProcessTree, WorkerInterruptedError } from './platform.mjs';
 import { renderV2Timeline } from './render.mjs';
 import { computeFfmpegThreads } from './resources.mjs';
@@ -42,6 +49,11 @@ export async function fileHashes(filePath) {
 
 export { WorkerInterruptedError };
 
+export const DEFAULT_PAUSE_DELAYS_MS = Object.freeze([60_000, 120_000, 300_000]);
+export const DEFAULT_TRANSIENT_DELAYS_MS = Object.freeze([5_000, 15_000, 30_000, 60_000, 120_000]);
+
+export { PAUSED_MESSAGES, WorkerPauseError, classifyProviderFailure };
+
 export function isResumableJobError(err) {
   if (!err) return false;
   if (err instanceof WorkerInterruptedError || err.interrupted || err.name === 'AbortError') return true;
@@ -49,6 +61,32 @@ export function isResumableJobError(err) {
   if (isLeaseExpiredError(err)) return true;
   if (isTransientNetworkError(err)) return true;
   return false;
+}
+
+/**
+ * Classify any worker pipeline error into a clean recovery action:
+ *   cancelled | fatal_auth | lease_expired | interrupted | policy_rejected |
+ *   ai_login | ai_limit | disk_full | transient
+ */
+export function classifyWorkerError(err) {
+  if (!err) return { kind: 'transient', pausedReason: null, message: 'Retrying in the studio' };
+  if (isJobCancelledError(err)) return { kind: 'cancelled', pausedReason: null, message: 'Cancelled' };
+  if (err instanceof WorkerApiError && err.fatal) return { kind: 'fatal_auth', pausedReason: null, message: 'Worker token expired' };
+  if (isLeaseExpiredError(err)) return { kind: 'lease_expired', pausedReason: null, message: 'Reclaiming job lease' };
+  if (err instanceof WorkerInterruptedError || err.interrupted || err.name === 'AbortError') {
+    return { kind: 'interrupted', pausedReason: null, message: 'Interrupted' };
+  }
+  if (err instanceof WorkerApiError && !err.storage && err.status === 422) {
+    return { kind: 'policy_rejected', pausedReason: null, message: err.body || 'Upload verification failed' };
+  }
+  if (/path\s+traversal|unsafe\s+(?:job\s+)?path|escapes\s+root/i.test(String(err.message || ''))) {
+    return { kind: 'policy_rejected', pausedReason: null, message: String(err.message || 'Path traversal refused').slice(0, 200) };
+  }
+  const provKind = classifyProviderFailure(err);
+  if (provKind === 'ai_login' || provKind === 'ai_limit' || provKind === 'disk_full') {
+    return { kind: provKind, pausedReason: provKind, message: PAUSED_MESSAGES[provKind] };
+  }
+  return { kind: 'transient', pausedReason: null, message: 'Retrying in the studio' };
 }
 
 const PANFLUENCE_SIGNAL_RE = /(?:panfluence[a-z0-9_.-]*|панфл(?:ю|у)[еэ]нс[а-яёіїєa-z0-9_.-]*|panfluen[a-z0-9_.-]*)/i;
@@ -96,8 +134,67 @@ export function buildPromoPreservingExcerpt(brief, { maxChars = 1200, includeTit
   return `${full.slice(0, headBudget).trimEnd()}${sep}${snippet}`;
 }
 
-export function runProcess(cmdPath, args, { cwd, input = null, timeoutMs = 180_000, platform = process.platform, polite = false, onOutput = null } = {}) {
+/**
+ * Bounded, symlink-safe snapshot of directory activity (max mtime, entry count, total bytes).
+ * Used by the idle/stall watchdog so active Director file edits always reset the idle timer.
+ */
+export function snapshotWorkDirActivity(dirPath, { maxDepth = 3, maxEntries = 500 } = {}) {
+  if (!dirPath || !existsSync(dirPath)) return '';
+  let maxMtimeMs = 0;
+  let count = 0;
+  let totalBytes = 0;
+  const walk = (cur, depth) => {
+    if (count >= maxEntries || depth > maxDepth) return;
+    let entries;
+    try {
+      entries = readdirSync(cur, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const ent of entries) {
+      if (count >= maxEntries) break;
+      const full = path.join(cur, ent.name);
+      let st;
+      try {
+        st = lstatSync(full);
+      } catch {
+        continue;
+      }
+      count += 1;
+      if (st.mtimeMs > maxMtimeMs) maxMtimeMs = st.mtimeMs;
+      if (st.isFile()) {
+        totalBytes += st.size;
+      } else if (st.isDirectory() && !st.isSymbolicLink() && depth < maxDepth) {
+        walk(full, depth + 1);
+      }
+    }
+  };
+  walk(dirPath, 0);
+  return `${Math.round(maxMtimeMs)}:${count}:${totalBytes}`;
+}
+
+export function runProcess(
+  cmdPath,
+  args,
+  {
+    cwd,
+    input = null,
+    timeoutMs = 180_000,
+    idleTimeoutMs = null,
+    maxTimeoutMs = null,
+    watchDir = null,
+    activityPollMs = null,
+    signal = null,
+    platform = process.platform,
+    polite = false,
+    onOutput = null,
+  } = {},
+) {
   return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new WorkerInterruptedError(`${path.basename(cmdPath)} aborted before start`));
+      return;
+    }
     const child = spawnTool(cmdPath, args, {
       cwd,
       platform,
@@ -106,41 +203,120 @@ export function runProcess(cmdPath, args, { cwd, input = null, timeoutMs = 180_0
     });
     let stdout = '';
     let stderr = '';
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
+    let settled = false;
+    let lastActivityAt = Date.now();
+    let lastDirSnap = watchDir ? snapshotWorkDirActivity(watchDir) : '';
+    let outerTimer = null;
+    let idleTimer = null;
+
+    const cleanup = () => {
+      if (outerTimer) {
+        clearTimeout(outerTimer);
+        outerTimer = null;
+      }
+      if (idleTimer) {
+        clearInterval(idleTimer);
+        idleTimer = null;
+      }
+      if (signal && onAbort) {
+        signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const failOnce = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onAbort = () => {
       terminateProcessTree(child, { platform });
-      const timeoutErr = new Error(`Process timed out after ${timeoutMs}ms: ${path.basename(cmdPath)}`);
+      failOnce(new WorkerInterruptedError(`${path.basename(cmdPath)} aborted by worker shutdown`));
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const useIdleWatchdog = Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0;
+    const effectiveIdleMs = useIdleWatchdog ? Number(idleTimeoutMs) : null;
+    const effectiveMaxMs = useIdleWatchdog
+      ? (Number.isFinite(Number(maxTimeoutMs)) && Number(maxTimeoutMs) > 0
+        ? Number(maxTimeoutMs)
+        : Math.max(Number(timeoutMs) || 0, effectiveIdleMs))
+      : (Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Number(timeoutMs) : 180_000);
+
+    outerTimer = setTimeout(() => {
+      terminateProcessTree(child, { platform });
+      const timeoutErr = new Error(`Process timed out after ${effectiveMaxMs}ms: ${path.basename(cmdPath)}`);
       timeoutErr.isProcessTimeout = true;
-      reject(timeoutErr);
-    }, timeoutMs);
+      if (useIdleWatchdog) timeoutErr.isOuterCeilingTimeout = true;
+      failOnce(timeoutErr);
+    }, effectiveMaxMs);
+    outerTimer.unref?.();
+
+    if (useIdleWatchdog) {
+      const pollEveryMs = Number.isFinite(Number(activityPollMs)) && Number(activityPollMs) > 0
+        ? Number(activityPollMs)
+        : Math.min(5_000, Math.max(50, Math.floor(effectiveIdleMs / 4)));
+      idleTimer = setInterval(() => {
+        if (settled) return;
+        if (watchDir) {
+          const snap = snapshotWorkDirActivity(watchDir);
+          if (snap !== lastDirSnap) {
+            lastDirSnap = snap;
+            lastActivityAt = Date.now();
+            return;
+          }
+        }
+        if (Date.now() - lastActivityAt >= effectiveIdleMs) {
+          terminateProcessTree(child, { platform });
+          const idleErr = new Error(`Process stalled with no output or file activity for ${effectiveIdleMs}ms: ${path.basename(cmdPath)}`);
+          idleErr.isProcessTimeout = true;
+          idleErr.isIdleTimeout = true;
+          failOnce(idleErr);
+        }
+      }, pollEveryMs);
+      idleTimer.unref?.();
+    }
+
     if (input !== null && child.stdin) {
       child.stdin.on('error', () => {});
       child.stdin.end(String(input));
     }
     child.stdout?.on('data', (d) => {
+      lastActivityAt = Date.now();
       const s = d.toString();
       stdout += s;
       if (typeof onOutput === 'function') onOutput(s, 'stdout');
     });
     child.stderr?.on('data', (d) => {
+      lastActivityAt = Date.now();
       const s = d.toString();
       stderr += s;
       if (typeof onOutput === 'function') onOutput(s, 'stderr');
     });
     child.on('error', (err) => {
-      clearTimeout(timer);
-      reject(err);
+      failOnce(err);
     });
-    child.on('close', (code, signal) => {
-      clearTimeout(timer);
-      if (timedOut) return;
-      if (signal === 'SIGTERM' || signal === 'SIGINT' || signal === 'SIGKILL') {
-        reject(new WorkerInterruptedError(`${path.basename(cmdPath)} interrupted by ${signal}`));
+    child.on('close', (code, sig) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (sig === 'SIGTERM' || sig === 'SIGINT' || sig === 'SIGKILL') {
+        reject(new WorkerInterruptedError(`${path.basename(cmdPath)} interrupted by ${sig}`));
         return;
       }
-      if (code === 0) resolve({ stdout, stderr });
-      else reject(new Error(`${path.basename(cmdPath)} exited ${code}: ${(stderr || stdout).slice(0, 300)}`));
+      if (code === 0) {
+        resolve({ stdout, stderr });
+      } else {
+        const combined = (stderr || stdout || '').trim();
+        const err = new Error(`${path.basename(cmdPath)} exited ${code}: ${combined.slice(0, 600)}`);
+        err.exitCode = code;
+        err.stderr = stderr.slice(-2048);
+        err.stdout = stdout.slice(-2048);
+        reject(err);
+      }
     });
   });
 }
@@ -311,6 +487,9 @@ export async function runLocalAuthoring({
   resumeProvider = null,
   onSessionId = null,
   onProgress = null,
+  idleTimeoutMs = DIRECTOR_IDLE_TIMEOUT_MS,
+  maxTimeoutMs = DIRECTOR_MAX_TIMEOUT_MS,
+  signal = null,
   runProcessFn = runProcess,
   log = () => {},
 }) {
@@ -330,6 +509,9 @@ export async function runLocalAuthoring({
     resumeProvider,
     onSessionId,
     onProgress,
+    idleTimeoutMs,
+    maxTimeoutMs,
+    signal,
     runProcessFn,
     isResumableJobErrorFn: isResumableJobError,
     buildSanitizedPackagingFn: buildSanitizedPackaging,
@@ -411,11 +593,48 @@ function collectBundleAssets(bundle) {
   return out;
 }
 
+function defaultAbortableSleep(ms, signal = null) {
+  if (signal?.aborted) {
+    return Promise.reject(new WorkerInterruptedError('Worker sleep aborted'));
+  }
+  const waitMs = Math.max(0, Number(ms) || 0);
+  if (waitMs === 0) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    let timer = null;
+    const onAbort = () => {
+      if (timer) clearTimeout(timer);
+      reject(new WorkerInterruptedError('Worker sleep aborted'));
+    };
+    timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, waitMs);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function inferCheckpointPercent(verified) {
+  if (verified.uploadValid) return 95;
+  if (verified.renderValid) return 85;
+  if (verified.authorValid) return 60;
+  if (verified.voiceValid) return 28;
+  if (verified.bundleValid) return 15;
+  return 10;
+}
+
 /**
- * Full isolated per-job checkpointed V2 pipeline:
- *   bundle -> voice + word timestamps -> V2 Director (multi-turn + visual self-check) ->
+ * Full isolated per-job checkpointed V2 pipeline with zero-fail self-healing:
+ *   bundle -> voice + word timestamps -> V2 Director (activity watchdog + auto-continue + failover) ->
  *   30fps Chromium seek-walk compositor + pro EBU R128 audio mix + hard animated quality gate ->
  *   upload -> complete -> cleanup.
+ *
+ * ZERO-FAIL LAW (F592):
+ *   - NEVER calls /fail on ai_login, ai_limit, disk_full, or transient errors (network, 5xx,
+ *     Chromium crash, ffmpeg/upload/voice/Director hiccups, timeouts).
+ *   - Pauses cleanly with structured paused_reason (ai_login | ai_limit | disk_full) and
+ *     automatically probes (60s -> 120s -> 300s) and resumes from the exact saved checkpoint.
+ *   - Retries transient errors with exponential backoff while preserving completed stages.
+ *   - Keeps raw CLI diagnostics strictly in ~/.panfluence/worker.log (never sent to Panfluence).
  */
 export async function executeJob({
   client,
@@ -428,6 +647,12 @@ export async function executeJob({
   voiceFn = prepareVoiceTrack,
   transcribeFn = buildWordsManifest,
   renderFn = runLocalRender,
+  signal = null,
+  sleepFn = defaultAbortableSleep,
+  pauseDelaysMs = DEFAULT_PAUSE_DELAYS_MS,
+  transientDelaysMs = DEFAULT_TRANSIENT_DELAYS_MS,
+  maxPauseCycles = Infinity,
+  maxTransientRetries = 3,
   log = () => {},
 }) {
   const { job_id: jobId, lease_token: leaseToken } = claim;
@@ -439,39 +664,22 @@ export async function executeJob({
   mkdirSync(workDir, { recursive: true });
   mkdirSync(outDir, { recursive: true });
 
-  const existingCp = readCheckpoint(jobRoot, jobId);
-  const checkpoint = existingCp || createEmptyCheckpoint(jobId);
-  const verified = await verifyCheckpointArtifacts(jobRoot, existingCp, { currentLeaseToken: leaseToken });
-
-  if (existingCp) {
-    let pruned = false;
-    if (!verified.bundleValid) {
-      pruned = pruneCheckpointFrom(checkpoint, 'bundle', { keepAuthorSession: false });
-    } else if (!verified.voiceValid) {
-      pruned = pruneCheckpointFrom(checkpoint, 'voice', { keepAuthorSession: false });
-    } else if (!verified.authorValid) {
-      pruned = pruneCheckpointFrom(checkpoint, 'author', { keepAuthorSession: true });
-    } else if (!verified.renderValid) {
-      pruned = pruneCheckpointFrom(checkpoint, 'render', { keepAuthorSession: true });
-    } else if (!verified.uploadValid) {
-      pruned = pruneCheckpointFrom(checkpoint, 'upload', { keepAuthorSession: true });
-    }
-    if (pruned) {
-      writeCheckpoint(jobRoot, checkpoint);
-    }
-  }
-
   const startedAt = Date.now();
-  let currentStage = 'bundle';
+  let lastReportedPct = 10;
+  let pauseAttempt = 0;
+  let transientAttempt = 0;
 
-  const reportBestEffort = async (stage, percent, message, checkpointStage = null) => {
+  const reportBestEffort = async (stage, percent, message, checkpointStage = null, pausedReason = null) => {
+    const safePct = Number.isFinite(Number(percent)) ? Math.max(0, Math.min(100, Math.round(Number(percent)))) : lastReportedPct;
+    if (safePct > lastReportedPct) lastReportedPct = safePct;
     try {
       await client.reportProgress(jobId, {
         leaseToken,
         stage,
-        percent,
+        percent: safePct,
         message,
         checkpointStage,
+        ...(pausedReason ? { pausedReason } : {}),
       });
     } catch (err) {
       if (isJobCancelledError(err) || isLeaseExpiredError(err) || (err instanceof WorkerApiError && err.fatal)) {
@@ -481,394 +689,485 @@ export async function executeJob({
     }
   };
 
-  try {
-    // ---- Stage 1: bundle (download source, template visuals/fonts, curated music/SFX, user assets)
-    currentStage = 'bundle';
-    let bundle;
-    let downloadedAssets;
-    if (verified.bundleValid) {
-      bundle = verified.bundle;
-      downloadedAssets = verified.downloadedAssets;
-      log(`Resuming job ${jobId}: skipping completed stage 'bundle' (checksums verified)`);
-    } else {
-      await reportBestEffort('preparing', 10, 'Setting up the studio');
-      bundle = await client.getBundle(jobId, leaseToken);
-      const allBundleAssets = collectBundleAssets(bundle);
-      downloadedAssets = [];
-      const assetCheckpoints = [];
-      for (const asset of allBundleAssets) {
-        const dest = safeJobPath(inputsDir, asset.name);
-        mkdirSync(path.dirname(dest), { recursive: true });
-        const bytes = await client.downloadFile(asset.url, dest, { leaseToken });
-        const digest = await computeFileSha256(dest);
-        const { url: _dropUrl, ...metaWithoutUrl } = asset;
-        downloadedAssets.push({ ...metaWithoutUrl, localPath: dest, downloadedBytes: bytes });
-        assetCheckpoints.push({
-          ...metaWithoutUrl,
-          kind: asset.kind || 'asset',
-          rel_path: toRelPosix(jobRoot, dest),
-          sha256: digest.sha256,
-          bytes: digest.bytes,
+  while (true) {
+    if (signal?.aborted) {
+      throw new WorkerInterruptedError(`Job ${jobId} interrupted by worker shutdown`);
+    }
+
+    const existingCp = readCheckpoint(jobRoot, jobId);
+    const checkpoint = existingCp || createEmptyCheckpoint(jobId);
+    const verified = await verifyCheckpointArtifacts(jobRoot, existingCp, { currentLeaseToken: leaseToken });
+    const cpPct = inferCheckpointPercent(verified);
+    if (cpPct > lastReportedPct) lastReportedPct = cpPct;
+
+    if (existingCp) {
+      let pruned = false;
+      if (!verified.bundleValid) {
+        pruned = pruneCheckpointFrom(checkpoint, 'bundle', { keepAuthorSession: false });
+      } else if (!verified.voiceValid) {
+        pruned = pruneCheckpointFrom(checkpoint, 'voice', { keepAuthorSession: false });
+      } else if (!verified.authorValid) {
+        pruned = pruneCheckpointFrom(checkpoint, 'author', { keepAuthorSession: true });
+      } else if (!verified.renderValid) {
+        pruned = pruneCheckpointFrom(checkpoint, 'render', { keepAuthorSession: true });
+      } else if (!verified.uploadValid) {
+        pruned = pruneCheckpointFrom(checkpoint, 'upload', { keepAuthorSession: true });
+      }
+      if (pruned) {
+        writeCheckpoint(jobRoot, checkpoint);
+      }
+    }
+
+    let currentStage = 'bundle';
+
+    try {
+      // ---- Stage 1: bundle (download source, template visuals/fonts, curated music/SFX, user assets)
+      currentStage = 'bundle';
+      let bundle;
+      let downloadedAssets;
+      if (verified.bundleValid) {
+        bundle = verified.bundle;
+        downloadedAssets = verified.downloadedAssets;
+        log(`Resuming job ${jobId}: skipping completed stage 'bundle' (checksums verified)`);
+      } else {
+        await reportBestEffort('preparing', 10, 'Setting up the studio');
+        bundle = await client.getBundle(jobId, leaseToken);
+        const allBundleAssets = collectBundleAssets(bundle);
+        downloadedAssets = [];
+        const assetCheckpoints = [];
+        for (const asset of allBundleAssets) {
+          const dest = safeJobPath(inputsDir, asset.name);
+          mkdirSync(path.dirname(dest), { recursive: true });
+          const bytes = await client.downloadFile(asset.url, dest, { leaseToken });
+          const digest = await computeFileSha256(dest);
+          const { url: _dropUrl, ...metaWithoutUrl } = asset;
+          downloadedAssets.push({ ...metaWithoutUrl, localPath: dest, downloadedBytes: bytes });
+          assetCheckpoints.push({
+            ...metaWithoutUrl,
+            kind: asset.kind || 'asset',
+            rel_path: toRelPosix(jobRoot, dest),
+            sha256: digest.sha256,
+            bytes: digest.bytes,
+          });
+        }
+        const bundleFilePath = path.join(jobRoot, 'bundle.json');
+        const stripUrls = (arr) => (Array.isArray(arr) ? arr.map(({ url: _u, ...rest }) => rest) : []);
+        const sanitizedBundle = {
+          bundle_version: bundle.bundle_version || 2,
+          job_id: bundle.job_id || jobId,
+          render_profile: bundle.render_profile || { width: 1080, height: 1920, fps: 30 },
+          brief: bundle.brief || {},
+          template: bundle.template || null,
+          assets: stripUrls(bundle.assets),
+          template_assets: stripUrls(bundle.template_assets),
+          audio_assets: stripUrls(bundle.audio_assets),
+        };
+        atomicWriteFile(bundleFilePath, JSON.stringify(sanitizedBundle, null, 2) + '\n');
+        const bundleDigest = await computeFileSha256(bundleFilePath);
+        checkpoint.stages.bundle = {
+          completed_at: new Date().toISOString(),
+          bundle_file: 'bundle.json',
+          bundle_sha256: bundleDigest.sha256,
+          assets: assetCheckpoints,
+        };
+        pruneDownstreamStages(checkpoint, 'bundle');
+        writeCheckpoint(jobRoot, checkpoint);
+        pauseAttempt = 0;
+        transientAttempt = 0;
+        await reportBestEffort('preparing', 15, 'Studio ready', 'bundle');
+      }
+
+      // ---- Stage 2: voice + exact word timestamps (+ source contact sheet in Edit mode)
+      currentStage = 'voice';
+      let voiceResult;
+      let wordsManifest = null;
+      let sourceContactPath = null;
+      if (verified.voiceValid) {
+        voiceResult = verified.voiceResult;
+        wordsManifest = voiceResult?.wordsManifest || null;
+        sourceContactPath = voiceResult?.sourceContactPath || null;
+        log(`Resuming job ${jobId}: skipping completed stage 'voice' (checksum verified)`);
+      } else {
+        await reportBestEffort('voice', 20, 'Voice in the booth');
+        const sourceAsset = downloadedAssets.find((a) => a.kind === 'source' && a.localPath && existsSync(a.localPath));
+        voiceResult = await voiceFn({
+          brief: bundle.brief || {},
+          sourceAudioPath: sourceAsset ? sourceAsset.localPath : null,
+          workDir,
+          runtime,
+          dryRun,
+          log,
         });
-      }
-      const bundleFilePath = path.join(jobRoot, 'bundle.json');
-      const stripUrls = (arr) => (Array.isArray(arr) ? arr.map(({ url: _u, ...rest }) => rest) : []);
-      const sanitizedBundle = {
-        bundle_version: bundle.bundle_version || 2,
-        job_id: bundle.job_id || jobId,
-        render_profile: bundle.render_profile || { width: 1080, height: 1920, fps: 30 },
-        brief: bundle.brief || {},
-        template: bundle.template || null,
-        assets: stripUrls(bundle.assets),
-        template_assets: stripUrls(bundle.template_assets),
-        audio_assets: stripUrls(bundle.audio_assets),
-      };
-      atomicWriteFile(bundleFilePath, JSON.stringify(sanitizedBundle, null, 2) + '\n');
-      const bundleDigest = await computeFileSha256(bundleFilePath);
-      checkpoint.stages.bundle = {
-        completed_at: new Date().toISOString(),
-        bundle_file: 'bundle.json',
-        bundle_sha256: bundleDigest.sha256,
-        assets: assetCheckpoints,
-      };
-      pruneDownstreamStages(checkpoint, 'bundle');
-      writeCheckpoint(jobRoot, checkpoint);
-      await reportBestEffort('preparing', 15, 'Studio ready', 'bundle');
-    }
 
-    // ---- Stage 2: voice + exact word timestamps (+ source contact sheet in Edit mode)
-    currentStage = 'voice';
-    let voiceResult;
-    let wordsManifest = null;
-    let sourceContactPath = null;
-    if (verified.voiceValid) {
-      voiceResult = verified.voiceResult;
-      wordsManifest = voiceResult?.wordsManifest || null;
-      sourceContactPath = voiceResult?.sourceContactPath || null;
-      log(`Resuming job ${jobId}: skipping completed stage 'voice' (checksum verified)`);
-    } else {
-      await reportBestEffort('voice', 20, 'Voice in the booth');
-      const sourceAsset = downloadedAssets.find((a) => a.kind === 'source' && a.localPath && existsSync(a.localPath));
-      voiceResult = await voiceFn({
-        brief: bundle.brief || {},
-        sourceAudioPath: sourceAsset ? sourceAsset.localPath : null,
-        workDir,
-        runtime,
-        dryRun,
-        log,
-      });
+        const fps = Number(bundle?.render_profile?.fps) || 30;
+        const scriptText = String(bundle?.brief?.script_text || '').trim();
+        const wordsRes = await transcribeFn({
+          audioPath: voiceResult?.audioPath || null,
+          sourceVideoPath: sourceAsset ? sourceAsset.localPath : null,
+          scriptText,
+          nativeWordTimings: voiceResult?.wordTimings || null,
+          language: bundle?.brief?.language || voiceResult?.language || 'en',
+          fps,
+          fallbackDurationS: dryRun ? 4.0 : 6.0,
+          workDir,
+          runtime,
+          log,
+        });
+        wordsManifest = wordsRes?.manifest || null;
 
-      const fps = Number(bundle?.render_profile?.fps) || 30;
-      const scriptText = String(bundle?.brief?.script_text || '').trim();
-      const wordsRes = await transcribeFn({
-        audioPath: voiceResult?.audioPath || null,
-        sourceVideoPath: sourceAsset ? sourceAsset.localPath : null,
-        scriptText,
-        nativeWordTimings: voiceResult?.wordTimings || null,
-        language: bundle?.brief?.language || voiceResult?.language || 'en',
-        fps,
-        fallbackDurationS: dryRun ? 4.0 : 6.0,
-        workDir,
-        runtime,
-        log,
-      });
-      wordsManifest = wordsRes?.manifest || null;
-
-      if (sourceAsset && runtime?.ffmpegPath && !dryRun) {
-        try {
-          sourceContactPath = await extractSourceContactSheet(
-            sourceAsset.localPath,
-            path.join(workDir, 'source_contact.jpg'),
-            { ffmpegPath: runtime.ffmpegPath, durationS: wordsManifest?.duration_s || 0 },
-          );
-        } catch (err) {
-          log(`Source contact sheet warning: ${err?.message || String(err)}`);
+        if (sourceAsset && runtime?.ffmpegPath && !dryRun) {
+          try {
+            sourceContactPath = await extractSourceContactSheet(
+              sourceAsset.localPath,
+              path.join(workDir, 'source_contact.jpg'),
+              { ffmpegPath: runtime.ffmpegPath, durationS: wordsManifest?.duration_s || 0 },
+            );
+          } catch (err) {
+            log(`Source contact sheet warning: ${err?.message || String(err)}`);
+          }
         }
+
+        let voiceRelPath = null;
+        let voiceSha256 = null;
+        let voiceBytes = 0;
+        if (voiceResult?.audioPath && existsSync(voiceResult.audioPath)) {
+          voiceRelPath = toRelPosix(jobRoot, voiceResult.audioPath);
+          const vDigest = await computeFileSha256(voiceResult.audioPath);
+          voiceSha256 = vDigest.sha256;
+          voiceBytes = vDigest.bytes;
+        }
+        let wordsRelPath = null;
+        let wordsSha256 = null;
+        if (wordsRes?.wordsPath && existsSync(wordsRes.wordsPath)) {
+          wordsRelPath = toRelPosix(jobRoot, wordsRes.wordsPath);
+          wordsSha256 = (await computeFileSha256(wordsRes.wordsPath)).sha256;
+        }
+        let scRelPath = null;
+        let scSha256 = null;
+        if (sourceContactPath && existsSync(sourceContactPath)) {
+          scRelPath = toRelPosix(jobRoot, sourceContactPath);
+          scSha256 = (await computeFileSha256(sourceContactPath)).sha256;
+        }
+
+        checkpoint.stages.voice = {
+          completed_at: new Date().toISOString(),
+          engine: voiceResult?.engine || 'none',
+          voice_id: voiceResult?.voiceId || '',
+          rel_path: voiceRelPath,
+          sha256: voiceSha256,
+          bytes: voiceBytes,
+          words_rel_path: wordsRelPath,
+          words_sha256: wordsSha256,
+          source_contact_rel_path: scRelPath,
+          source_contact_sha256: scSha256,
+        };
+        pruneDownstreamStages(checkpoint, 'voice');
+        writeCheckpoint(jobRoot, checkpoint);
+        pauseAttempt = 0;
+        transientAttempt = 0;
+        await reportBestEffort('voice', 28, 'Voiceover locked', 'voice');
       }
 
-      let voiceRelPath = null;
-      let voiceSha256 = null;
-      let voiceBytes = 0;
-      if (voiceResult?.audioPath && existsSync(voiceResult.audioPath)) {
-        voiceRelPath = toRelPosix(jobRoot, voiceResult.audioPath);
-        const vDigest = await computeFileSha256(voiceResult.audioPath);
-        voiceSha256 = vDigest.sha256;
-        voiceBytes = vDigest.bytes;
-      }
-      let wordsRelPath = null;
-      let wordsSha256 = null;
-      if (wordsRes?.wordsPath && existsSync(wordsRes.wordsPath)) {
-        wordsRelPath = toRelPosix(jobRoot, wordsRes.wordsPath);
-        wordsSha256 = (await computeFileSha256(wordsRes.wordsPath)).sha256;
-      }
-      let scRelPath = null;
-      let scSha256 = null;
-      if (sourceContactPath && existsSync(sourceContactPath)) {
-        scRelPath = toRelPosix(jobRoot, sourceContactPath);
-        scSha256 = (await computeFileSha256(sourceContactPath)).sha256;
-      }
-
-      checkpoint.stages.voice = {
-        completed_at: new Date().toISOString(),
-        engine: voiceResult?.engine || 'none',
-        voice_id: voiceResult?.voiceId || '',
-        rel_path: voiceRelPath,
-        sha256: voiceSha256,
-        bytes: voiceBytes,
-        words_rel_path: wordsRelPath,
-        words_sha256: wordsSha256,
-        source_contact_rel_path: scRelPath,
-        source_contact_sha256: scSha256,
-      };
-      pruneDownstreamStages(checkpoint, 'voice');
-      writeCheckpoint(jobRoot, checkpoint);
-      await reportBestEffort('voice', 28, 'Voiceover locked', 'voice');
-    }
-
-    // ---- Stage 3: V2 Director (agentic multi-turn Claude/Codex + visual self-check)
-    currentStage = 'author';
-    let authored;
-    if (verified.authorValid) {
-      authored = verified.authored;
-      log(`Resuming job ${jobId}: skipping completed stage 'author' (checksums verified)`);
-    } else {
-      const resumeSess = verified.authorSession;
-      await reportBestEffort(
-        'authoring',
-        30,
-        resumeSess ? 'Picking up in the edit bay' : 'Forging your reel',
-      );
-      authored = await authorFn({
-        bundle,
-        inputsDir,
-        downloadedAssets,
-        voiceResult,
-        wordsManifest,
-        sourceContactPath,
-        workDir,
-        runtime,
-        hostInfo,
-        dryRun,
-        log,
-        resumeSessionId: resumeSess?.session_id || null,
-        resumeProvider: resumeSess?.provider || null,
-        onProgress: (pct, msg) => {
-          reportBestEffort('authoring', pct, msg).catch(() => {});
-        },
-        onSessionId: (sess) => {
-          if (sess && sess.session_id) {
-            checkpoint.author_session = {
-              provider: String(sess.provider || ''),
-              session_id: String(sess.session_id),
-              started_at: new Date().toISOString(),
-            };
-            writeCheckpoint(jobRoot, checkpoint);
-          }
-        },
-      });
-      const htmlDigest = await computeFileSha256(authored.htmlPath);
-      const pkgDigest = await computeFileSha256(authored.pkgPath);
-      let mixRelPath = null;
-      let mixSha256 = null;
-      if (authored.mixPath && existsSync(authored.mixPath)) {
-        mixRelPath = toRelPosix(jobRoot, authored.mixPath);
-        mixSha256 = (await computeFileSha256(authored.mixPath)).sha256;
-      }
-      checkpoint.stages.author = {
-        completed_at: new Date().toISOString(),
-        authored_by: authored.authoredBy || 'local',
-        session_id: authored.sessionId || checkpoint.author_session?.session_id || null,
-        html_rel_path: toRelPosix(jobRoot, authored.htmlPath),
-        html_sha256: htmlDigest.sha256,
-        pkg_rel_path: toRelPosix(jobRoot, authored.pkgPath),
-        pkg_sha256: pkgDigest.sha256,
-        mix_rel_path: mixRelPath,
-        mix_sha256: mixSha256,
-      };
-      pruneDownstreamStages(checkpoint, 'author');
-      writeCheckpoint(jobRoot, checkpoint);
-      await reportBestEffort('authoring', 60, 'Edit locked', 'author');
-    }
-
-    // ---- Stage 4: 30fps Chromium seek-walk compositor + pro audio mix + quality gate
-    currentStage = 'render';
-    let rendered;
-    if (verified.renderValid) {
-      rendered = verified.rendered;
-      log(`Resuming job ${jobId}: skipping completed stage 'render' (checksum verified)`);
-    } else {
-      await reportBestEffort('rendering', 65, 'Lighting the scene');
-      let lastReportedPct = 65;
-      rendered = await renderFn({
-        bundle,
-        htmlPath: authored.htmlPath,
-        workDir,
-        inputsDir,
-        outDir,
-        runtime,
-        audioPath: voiceResult?.audioPath || null,
-        wordsManifest,
-        mixManifest: authored.mixManifest || null,
-        ffmpegThreads,
-        dryRun,
-        log,
-        onProgress: (frame, total) => {
-          const pct = Math.min(84, 65 + Math.floor((frame / Math.max(1, total)) * 19));
-          if (pct >= lastReportedPct + 6) {
-            lastReportedPct = pct;
-            reportBestEffort('rendering', pct, 'Rendering final frames').catch(() => {});
-          }
-        },
-      });
-      const reelHashPre = await fileHashes(rendered.reelPath);
-      let posterHashPre = null;
-      if (rendered.posterPath && existsSync(rendered.posterPath)) {
-        posterHashPre = await fileHashes(rendered.posterPath);
-      }
-      checkpoint.stages.render = {
-        completed_at: new Date().toISOString(),
-        reel_rel_path: toRelPosix(jobRoot, rendered.reelPath),
-        reel_sha256: reelHashPre.sha256,
-        reel_md5: reelHashPre.md5,
-        reel_bytes: reelHashPre.bytes,
-        poster_rel_path: posterHashPre ? toRelPosix(jobRoot, rendered.posterPath) : null,
-        poster_sha256: posterHashPre ? posterHashPre.sha256 : null,
-        poster_md5: posterHashPre ? posterHashPre.md5 : null,
-        fps: rendered.fps || 30,
-        width: rendered.width || 1080,
-        height: rendered.height || 1920,
-        duration_s: Number(rendered.durationS || 0),
-        total_frames: Number(rendered.totalFrames || 0),
-        audio_mix: rendered.audioMix || null,
-        quality_gate: rendered.qualityGate || null,
-      };
-      pruneDownstreamStages(checkpoint, 'render');
-      writeCheckpoint(jobRoot, checkpoint);
-      await reportBestEffort('rendering', 85, 'Mastering the soundtrack', 'render');
-    }
-
-    // ---- Stage 5: upload + complete
-    currentStage = 'upload';
-    const reelHash = await fileHashes(rendered.reelPath);
-    const hasPosterFile = Boolean(rendered.posterPath && existsSync(rendered.posterPath));
-    const posterHash = hasPosterFile ? await fileHashes(rendered.posterPath) : null;
-    const hasPkgFile = Boolean(authored.pkgPath && existsSync(authored.pkgPath));
-    let uploadedPkg = Boolean(verified.uploadValid && checkpoint.stages.upload?.has_packaging);
-
-    if (verified.uploadValid) {
-      log(`Resuming job ${jobId}: skipping completed stage 'upload' on active lease`);
-    } else {
-      await reportBestEffort('uploading', 90, 'Packing the master cut');
-      const filesToRequest = ['reel.mp4'];
-      if (hasPosterFile) filesToRequest.push('poster.jpg');
-      if (hasPkgFile) filesToRequest.push('packaging.json');
-
-      const uploadAll = async () => {
-        const uploadPlan = await client.getUploadUrls(jobId, { leaseToken, files: filesToRequest });
-        const uploads = uploadPlan.uploads || {};
-        await client.uploadFile(
-          uploads['reel.mp4'].url,
-          rendered.reelPath,
-          uploads['reel.mp4'].content_type || 'video/mp4',
-          uploads['reel.mp4'].headers || {},
+      // ---- Stage 3: V2 Director (agentic multi-turn Claude/Codex + activity watchdog + auto-continue)
+      currentStage = 'author';
+      let authored;
+      if (verified.authorValid) {
+        authored = verified.authored;
+        log(`Resuming job ${jobId}: skipping completed stage 'author' (checksums verified)`);
+      } else {
+        const resumeSess = verified.authorSession;
+        await reportBestEffort(
+          'authoring',
+          30,
+          resumeSess ? 'Picking up in the edit bay' : 'Forging your reel',
         );
-        if (hasPosterFile && uploads['poster.jpg']) {
-          await client.uploadFile(
-            uploads['poster.jpg'].url,
-            rendered.posterPath,
-            uploads['poster.jpg'].content_type || 'image/jpeg',
-            uploads['poster.jpg'].headers || {},
-          );
+        authored = await authorFn({
+          bundle,
+          inputsDir,
+          downloadedAssets,
+          voiceResult,
+          wordsManifest,
+          sourceContactPath,
+          workDir,
+          runtime,
+          hostInfo,
+          dryRun,
+          signal,
+          log,
+          resumeSessionId: resumeSess?.session_id || null,
+          resumeProvider: resumeSess?.provider || null,
+          onProgress: (pct, msg) => {
+            reportBestEffort('authoring', pct, msg).catch(() => {});
+          },
+          onSessionId: (sess) => {
+            if (sess && sess.session_id) {
+              checkpoint.author_session = {
+                provider: String(sess.provider || ''),
+                session_id: String(sess.session_id),
+                started_at: new Date().toISOString(),
+              };
+              writeCheckpoint(jobRoot, checkpoint);
+            }
+          },
+        });
+        const htmlDigest = await computeFileSha256(authored.htmlPath);
+        const pkgDigest = await computeFileSha256(authored.pkgPath);
+        let mixRelPath = null;
+        let mixSha256 = null;
+        if (authored.mixPath && existsSync(authored.mixPath)) {
+          mixRelPath = toRelPosix(jobRoot, authored.mixPath);
+          mixSha256 = (await computeFileSha256(authored.mixPath)).sha256;
         }
-        uploadedPkg = false;
-        if (hasPkgFile && uploads['packaging.json']) {
-          await client.uploadFile(
-            uploads['packaging.json'].url,
-            authored.pkgPath,
-            uploads['packaging.json'].content_type || 'application/json',
-            uploads['packaging.json'].headers || {},
-          );
-          uploadedPkg = true;
-        }
-      };
-
-      try {
-        await uploadAll();
-      } catch (err) {
-        if (err instanceof WorkerApiError && err.status === 412) {
-          log(`Upload generation conflict (HTTP 412) on ${jobId}; requesting fresh signed upload URLs...`);
-          await uploadAll();
-        } else {
-          throw err;
-        }
+        checkpoint.stages.author = {
+          completed_at: new Date().toISOString(),
+          authored_by: authored.authoredBy || 'local',
+          session_id: authored.sessionId || checkpoint.author_session?.session_id || null,
+          html_rel_path: toRelPosix(jobRoot, authored.htmlPath),
+          html_sha256: htmlDigest.sha256,
+          pkg_rel_path: toRelPosix(jobRoot, authored.pkgPath),
+          pkg_sha256: pkgDigest.sha256,
+          mix_rel_path: mixRelPath,
+          mix_sha256: mixSha256,
+        };
+        pruneDownstreamStages(checkpoint, 'author');
+        writeCheckpoint(jobRoot, checkpoint);
+        pauseAttempt = 0;
+        transientAttempt = 0;
+        await reportBestEffort('authoring', 60, 'Edit locked', 'author');
       }
 
-      checkpoint.stages.upload = {
-        completed_at: new Date().toISOString(),
+      // ---- Stage 4: 30fps Chromium seek-walk compositor + pro audio mix + quality gate
+      currentStage = 'render';
+      let rendered;
+      if (verified.renderValid) {
+        rendered = verified.rendered;
+        log(`Resuming job ${jobId}: skipping completed stage 'render' (checksum verified)`);
+      } else {
+        await reportBestEffort('rendering', 65, 'Lighting the scene');
+        let lastRenderPct = 65;
+        rendered = await renderFn({
+          bundle,
+          htmlPath: authored.htmlPath,
+          workDir,
+          inputsDir,
+          outDir,
+          runtime,
+          audioPath: voiceResult?.audioPath || null,
+          wordsManifest,
+          mixManifest: authored.mixManifest || null,
+          ffmpegThreads,
+          dryRun,
+          log,
+          onProgress: (frame, total) => {
+            const pct = Math.min(84, 65 + Math.floor((frame / Math.max(1, total)) * 19));
+            if (pct >= lastRenderPct + 6) {
+              lastRenderPct = pct;
+              reportBestEffort('rendering', pct, 'Rendering final frames').catch(() => {});
+            }
+          },
+        });
+        const reelHashPre = await fileHashes(rendered.reelPath);
+        let posterHashPre = null;
+        if (rendered.posterPath && existsSync(rendered.posterPath)) {
+          posterHashPre = await fileHashes(rendered.posterPath);
+        }
+        checkpoint.stages.render = {
+          completed_at: new Date().toISOString(),
+          reel_rel_path: toRelPosix(jobRoot, rendered.reelPath),
+          reel_sha256: reelHashPre.sha256,
+          reel_md5: reelHashPre.md5,
+          reel_bytes: reelHashPre.bytes,
+          poster_rel_path: posterHashPre ? toRelPosix(jobRoot, rendered.posterPath) : null,
+          poster_sha256: posterHashPre ? posterHashPre.sha256 : null,
+          poster_md5: posterHashPre ? posterHashPre.md5 : null,
+          fps: rendered.fps || 30,
+          width: rendered.width || 1080,
+          height: rendered.height || 1920,
+          duration_s: Number(rendered.durationS || 0),
+          total_frames: Number(rendered.totalFrames || 0),
+          audio_mix: rendered.audioMix || null,
+          quality_gate: rendered.qualityGate || null,
+        };
+        pruneDownstreamStages(checkpoint, 'render');
+        writeCheckpoint(jobRoot, checkpoint);
+        pauseAttempt = 0;
+        transientAttempt = 0;
+        await reportBestEffort('rendering', 85, 'Mastering the soundtrack', 'render');
+      }
+
+      // ---- Stage 5: upload + complete
+      currentStage = 'upload';
+      const reelHash = await fileHashes(rendered.reelPath);
+      const hasPosterFile = Boolean(rendered.posterPath && existsSync(rendered.posterPath));
+      const posterHash = hasPosterFile ? await fileHashes(rendered.posterPath) : null;
+      const hasPkgFile = Boolean(authored.pkgPath && existsSync(authored.pkgPath));
+      let uploadedPkg = Boolean(verified.uploadValid && checkpoint.stages.upload?.has_packaging);
+
+      if (verified.uploadValid) {
+        log(`Resuming job ${jobId}: skipping completed stage 'upload' on active lease`);
+      } else {
+        await reportBestEffort('uploading', 90, 'Packing the master cut');
+        const filesToRequest = ['reel.mp4'];
+        if (hasPosterFile) filesToRequest.push('poster.jpg');
+        if (hasPkgFile) filesToRequest.push('packaging.json');
+
+        const uploadAll = async () => {
+          const uploadPlan = await client.getUploadUrls(jobId, { leaseToken, files: filesToRequest });
+          const uploads = uploadPlan.uploads || {};
+          await client.uploadFile(
+            uploads['reel.mp4'].url,
+            rendered.reelPath,
+            uploads['reel.mp4'].content_type || 'video/mp4',
+            uploads['reel.mp4'].headers || {},
+          );
+          if (hasPosterFile && uploads['poster.jpg']) {
+            await client.uploadFile(
+              uploads['poster.jpg'].url,
+              rendered.posterPath,
+              uploads['poster.jpg'].content_type || 'image/jpeg',
+              uploads['poster.jpg'].headers || {},
+            );
+          }
+          uploadedPkg = false;
+          if (hasPkgFile && uploads['packaging.json']) {
+            await client.uploadFile(
+              uploads['packaging.json'].url,
+              authored.pkgPath,
+              uploads['packaging.json'].content_type || 'application/json',
+              uploads['packaging.json'].headers || {},
+            );
+            uploadedPkg = true;
+          }
+        };
+
+        try {
+          await uploadAll();
+        } catch (err) {
+          if (err instanceof WorkerApiError && err.status === 412) {
+            log(`Upload generation conflict (HTTP 412) on ${jobId}; requesting fresh signed upload URLs...`);
+            await uploadAll();
+          } else {
+            throw err;
+          }
+        }
+
+        checkpoint.stages.upload = {
+          completed_at: new Date().toISOString(),
+          lease_token: leaseToken,
+          reel_sha256: reelHash.sha256,
+          poster_sha256: posterHash ? posterHash.sha256 : null,
+          has_poster: Boolean(posterHash),
+          has_packaging: uploadedPkg,
+        };
+        pruneDownstreamStages(checkpoint, 'upload');
+        writeCheckpoint(jobRoot, checkpoint);
+        await reportBestEffort('uploading', 95, 'Delivering your reel', 'upload');
+      }
+
+      const done = await client.completeJob(jobId, {
         lease_token: leaseToken,
         reel_sha256: reelHash.sha256,
+        reel_md5: reelHash.md5,
         poster_sha256: posterHash ? posterHash.sha256 : null,
+        poster_md5: posterHash ? posterHash.md5 : null,
         has_poster: Boolean(posterHash),
         has_packaging: uploadedPkg,
-      };
-      pruneDownstreamStages(checkpoint, 'upload');
-      writeCheckpoint(jobRoot, checkpoint);
-      await reportBestEffort('uploading', 95, 'Delivering your reel', 'upload');
-    }
-
-    const done = await client.completeJob(jobId, {
-      lease_token: leaseToken,
-      reel_sha256: reelHash.sha256,
-      reel_md5: reelHash.md5,
-      poster_sha256: posterHash ? posterHash.sha256 : null,
-      poster_md5: posterHash ? posterHash.md5 : null,
-      has_poster: Boolean(posterHash),
-      has_packaging: uploadedPkg,
-      metrics: {
-        engine_version: 'local_v2',
-        local_wall_s: Math.round(((Date.now() - startedAt) / 1000) * 100) / 100,
-        authored_by: authored.authoredBy || 'local',
-        voice_engine: voiceResult?.engine || 'none',
-        voice_id: voiceResult?.voiceId || '',
-        words_method: wordsManifest?.method || 'none',
-        fps: rendered.fps || 30,
-        width: rendered.width || 1080,
-        height: rendered.height || 1920,
-        duration_s: rendered.durationS || wordsManifest?.duration_s || 0,
-        total_frames: rendered.totalFrames || 0,
-        has_music: Boolean(rendered.audioMix?.hasMusic),
-        sfx_count: Number(rendered.audioMix?.sfxCount || 0),
-        motion_mad: Number(rendered.qualityGate?.maxMotionMad || 0),
-        resumed_from_checkpoint: Boolean(existingCp),
-      },
-    });
-    log(`Completed job ${jobId} -> ${done.status} (${reelHash.bytes} bytes)`);
-    safeRemoveDir(jobRoot);
-    return done;
-  } catch (err) {
-    if (isJobCancelledError(err)) {
-      log(`Job ${jobId} was cancelled or removed on server; cleaning up local checkpoint.`);
-      safeRemoveDir(jobRoot);
-      throw err;
-    }
-    if (isResumableJobError(err)) {
-      log(`Preserving local checkpoint for job ${jobId} after recoverable interruption (${err?.message || String(err)})`);
-      throw err;
-    }
-    let failRes = null;
-    try {
-      failRes = await client.failJob(jobId, {
-        leaseToken,
-        error: err?.message || String(err),
-        stage: currentStage || 'local_worker',
-        retryable: false,
+        metrics: {
+          engine_version: 'local_v2',
+          local_wall_s: Math.round(((Date.now() - startedAt) / 1000) * 100) / 100,
+          authored_by: authored.authoredBy || 'local',
+          voice_engine: voiceResult?.engine || 'none',
+          voice_id: voiceResult?.voiceId || '',
+          words_method: wordsManifest?.method || 'none',
+          fps: rendered.fps || 30,
+          width: rendered.width || 1080,
+          height: rendered.height || 1920,
+          duration_s: rendered.durationS || wordsManifest?.duration_s || 0,
+          total_frames: rendered.totalFrames || 0,
+          has_music: Boolean(rendered.audioMix?.hasMusic),
+          sfx_count: Number(rendered.audioMix?.sfxCount || 0),
+          motion_mad: Number(rendered.qualityGate?.maxMotionMad || 0),
+          resumed_from_checkpoint: Boolean(existingCp),
+        },
       });
-    } catch {
-      failRes = null;
-    }
-    if (failRes && failRes.requeued !== true) {
+      log(`Completed job ${jobId} -> ${done.status} (${reelHash.bytes} bytes)`);
       safeRemoveDir(jobRoot);
+      return done;
+    } catch (err) {
+      const cls = classifyWorkerError(err);
+
+      if (cls.kind === 'cancelled') {
+        log(`Job ${jobId} was cancelled or removed on server; cleaning up local checkpoint.`);
+        safeRemoveDir(jobRoot);
+        throw err;
+      }
+
+      if (cls.kind === 'fatal_auth' || cls.kind === 'lease_expired' || cls.kind === 'interrupted') {
+        log(`Preserving local checkpoint for job ${jobId} after ${cls.kind} (${err?.message || String(err)})`);
+        throw err;
+      }
+
+      if (cls.kind === 'policy_rejected') {
+        // Explicit server-side HTTP 422 validation refusal on /complete (e.g., promo/safety policy).
+        // Send ONLY the clean server validation message (zero CLI traceback).
+        log(`Job ${jobId} rejected by server validation (${currentStage}): ${err?.message || String(err)}`);
+        let failRes = null;
+        try {
+          failRes = await client.failJob(jobId, {
+            leaseToken,
+            error: cls.message,
+            stage: currentStage || 'local_worker',
+            retryable: false,
+          });
+        } catch {
+          failRes = null;
+        }
+        if (failRes && failRes.requeued !== true) {
+          safeRemoveDir(jobRoot);
+        }
+        throw err;
+      }
+
+      if (cls.kind === 'ai_login' || cls.kind === 'ai_limit' || cls.kind === 'disk_full') {
+        // ZERO-FAIL PAUSE & AUTO-RESUME: NEVER call /fail! Keep checkpoint intact & probe every 60s -> 120s -> 300s.
+        const diag = err?.diagnostic || err?.message || String(err);
+        log(`Job ${jobId} paused (${cls.pausedReason}) at stage '${currentStage}' — keeping checkpoint intact and probing automatically. Diagnostic: ${diag}`);
+        await reportBestEffort('paused', Math.max(1, lastReportedPct), cls.message, null, cls.pausedReason);
+
+        if (pauseAttempt >= maxPauseCycles) {
+          throw err instanceof WorkerPauseError
+            ? err
+            : new WorkerPauseError(cls.pausedReason, cls.message, { cause: err, diagnostic: diag });
+        }
+
+        const delays = Array.isArray(pauseDelaysMs) && pauseDelaysMs.length > 0 ? pauseDelaysMs : DEFAULT_PAUSE_DELAYS_MS;
+        const waitMs = delays[Math.min(pauseAttempt, delays.length - 1)];
+        pauseAttempt += 1;
+        log(`Job ${jobId} waiting ${Math.round(waitMs / 1000)}s before probing ${cls.pausedReason} recovery...`);
+        await sleepFn(waitMs, signal);
+        continue;
+      }
+
+      // Transient / unexpected error (network drop, HTTP 5xx, storage hiccup, Chromium/ffmpeg crash, timeout, Director stall):
+      // ZERO-FAIL SELF-HEALING: NEVER call /fail! Preserve checkpoint and retry with exponential backoff.
+      const diag = err?.diagnostic || err?.message || String(err);
+      if (isTransientNetworkError(err)) {
+        // Network requests already retried with backoff in client.mjs; preserve checkpoint and let WorkerRunner reclaim/retry with backoff.
+        log(`Preserving local checkpoint for job ${jobId} after recoverable network interruption (${diag})`);
+        throw err;
+      }
+      if (transientAttempt >= maxTransientRetries) {
+        log(`Job ${jobId} preserving local checkpoint after ${transientAttempt} in-lease retry attempts at stage '${currentStage}' (WorkerRunner will resume automatically). Diagnostic: ${diag}`);
+        if (err && typeof err === 'object') err.isRecoverable = true;
+        throw err;
+      }
+      const tDelays = Array.isArray(transientDelaysMs) && transientDelaysMs.length > 0
+        ? transientDelaysMs
+        : DEFAULT_TRANSIENT_DELAYS_MS;
+      const waitMs = tDelays[Math.min(transientAttempt, tDelays.length - 1)];
+      transientAttempt += 1;
+      log(`Job ${jobId} recoverable error at stage '${currentStage}' (attempt ${transientAttempt}/${maxTransientRetries}); preserving checkpoint & retrying in ${Math.round(waitMs / 1000)}s. Diagnostic: ${diag}`);
+      await sleepFn(waitMs, signal);
     }
-    throw err;
   }
 }

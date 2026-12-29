@@ -959,10 +959,87 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
   return { version: 1, music, sfx };
 }
 
-export const DIRECTOR_TIMEOUT_MS = 1_500_000;
+export const DIRECTOR_IDLE_TIMEOUT_MS = 8 * 60_000;
+export const DIRECTOR_MAX_TIMEOUT_MS = 45 * 60_000;
+export const DIRECTOR_TIMEOUT_MS = DIRECTOR_MAX_TIMEOUT_MS;
+export const MAX_DIRECTOR_CONTINUATIONS = 3;
+export const PROVIDER_DEGRADED_TTL_MS = 10 * 60_000;
+
+export const PAUSED_MESSAGES = Object.freeze({
+  ai_login: 'Paused · sign in to Claude or Codex to continue automatically',
+  ai_limit: 'Paused · waiting for your AI limit to reset — resumes automatically',
+  disk_full: 'Paused · free a little disk space — resumes automatically',
+});
+
+export class WorkerPauseError extends Error {
+  constructor(pausedReason, message = null, { cause = null, providerFailures = [], diagnostic = '' } = {}) {
+    super(message || PAUSED_MESSAGES[pausedReason] || PAUSED_MESSAGES.ai_limit);
+    this.name = 'WorkerPauseError';
+    this.pausedReason = pausedReason;
+    this.isWorkerPause = true;
+    this.providerFailures = Array.isArray(providerFailures) ? providerFailures : [];
+    this.diagnostic = String(diagnostic || '');
+    if (cause) this.cause = cause;
+  }
+}
+
+const DISK_FULL_RE = /\bENOSPC\b|no\s+space\s+left\s+on\s+device|disk\s+(?:is\s+)?full|not\s+enough\s+(?:disk\s+)?space/i;
+const AI_LOGIN_RE = /failed\s+to\s+authenticate|auth\s+login|not\s+logged\s+in|please\s+(?:log|sign)\s*in|login\s+required|unauthorized|invalid_grant|token\s+(?:has\s+)?expired|authentication_error|oauth[^\n]*expired|login\s+reached\s+its\s+time\s+limit|(?:auth|login)\s+session\s+expired|re-?authenticate|no\s+api\s+key|run\s+[`'"]?(?:claude|codex)\s+(?:auth\s+)?login|api\s+key\s+(?:not\s+set|missing|invalid)/i;
+const AI_LIMIT_RE = /rate[\s_-]*limit|usage[\s_-]*limit|quota|too\s+many\s+requests|\b429\b|5[\s-]*hour|five[\s-]*hour|credits?\s+(?:exhausted|depleted|ran\s+out)|hit\s+your\s+(?:[\w-]+\s+)?limit|plan\s+(?:is\s+at\s+its\s+)?limit|capacity\s+limit|overloaded|try\s+again\s+(?:later|at|in)/i;
+
+/**
+ * Classify a local AI provider / worker error into:
+ *   'disk_full' | 'ai_login' | 'ai_limit' | 'transient'
+ */
+export function classifyProviderFailure(err) {
+  if (!err) return 'transient';
+  if (err.isTransientDirectorError) return 'transient';
+  if (err.pausedReason === 'disk_full' || err.pausedReason === 'ai_login' || err.pausedReason === 'ai_limit') {
+    return err.pausedReason;
+  }
+  const code = String(err.code || err.cause?.code || '').toUpperCase();
+  if (code === 'ENOSPC') return 'disk_full';
+  const text = `${err.message || ''} ${err.stderr || ''} ${err.stdout || ''} ${err.diagnostic || ''}`;
+  if (DISK_FULL_RE.test(text)) return 'disk_full';
+  if (AI_LOGIN_RE.test(text)) return 'ai_login';
+  if (AI_LIMIT_RE.test(text)) return 'ai_limit';
+  return 'transient';
+}
+
+// Remember degraded providers (auth expired / rate limited) for 10 min so subsequent runs start directly on the healthy provider.
+const _degradedProviders = new Map();
+
+export function markProviderDegraded(provider, reason, nowMs = Date.now()) {
+  if (!provider) return;
+  _degradedProviders.set(String(provider), {
+    reason: String(reason || 'ai_limit'),
+    untilMs: nowMs + PROVIDER_DEGRADED_TTL_MS,
+    markedAtMs: nowMs,
+  });
+}
+
+export function getDegradedProvider(provider, nowMs = Date.now()) {
+  const key = String(provider || '');
+  const rec = _degradedProviders.get(key);
+  if (!rec) return null;
+  if (nowMs >= rec.untilMs) {
+    _degradedProviders.delete(key);
+    return null;
+  }
+  return rec;
+}
+
+export function clearProviderDegraded(provider) {
+  if (!provider) return;
+  _degradedProviders.delete(String(provider));
+}
+
+export function resetProviderHealth() {
+  _degradedProviders.clear();
+}
 
 export function isDirectorTimeoutError(err) {
-  return Boolean(err && (err.isProcessTimeout || /timed?\s*out/i.test(String(err.message || ''))));
+  return Boolean(err && (err.isProcessTimeout || err.isIdleTimeout || err.isOuterCeilingTimeout || /timed?\s*out/i.test(String(err.message || ''))));
 }
 
 /**
@@ -1011,8 +1088,13 @@ export async function runV2Director({
   resumeProvider = null,
   onSessionId = null,
   onProgress = null,
-  timeoutMs = DIRECTOR_TIMEOUT_MS,
+  timeoutMs = null,
+  idleTimeoutMs = DIRECTOR_IDLE_TIMEOUT_MS,
+  maxTimeoutMs = DIRECTOR_MAX_TIMEOUT_MS,
+  maxContinuations = MAX_DIRECTOR_CONTINUATIONS,
   progressPollMs = 15_000,
+  signal = null,
+  nowFn = () => Date.now(),
   runProcessFn,
   isResumableJobErrorFn,
   buildSanitizedPackagingFn,
@@ -1055,17 +1137,32 @@ export async function runV2Director({
     };
   }
 
-  const providers = [];
+  const baseProviders = [];
   if (resumeProvider === 'codex') {
-    if (hostInfo?.codex_path) providers.push('codex');
-    if (hostInfo?.claude_path) providers.push('claude');
+    if (hostInfo?.codex_path) baseProviders.push('codex');
+    if (hostInfo?.claude_path) baseProviders.push('claude');
   } else {
-    if (hostInfo?.claude_path) providers.push('claude');
-    if (hostInfo?.codex_path) providers.push('codex');
+    if (hostInfo?.claude_path) baseProviders.push('claude');
+    if (hostInfo?.codex_path) baseProviders.push('codex');
   }
 
-  if (providers.length === 0) {
-    throw new Error('Local AI authoring failed — install Claude Code or Codex CLI and check your plan limits.');
+  if (baseProviders.length === 0) {
+    throw new WorkerPauseError('ai_login', PAUSED_MESSAGES.ai_login, {
+      diagnostic: 'Neither Claude Code nor Codex CLI is installed or detected in PATH.',
+    });
+  }
+
+  // Prefer healthy providers first; push degraded providers (auth/limit within 10 min) behind healthy ones.
+  const nowStart = nowFn();
+  const healthyProviders = [];
+  const degradedProviders = [];
+  for (const p of baseProviders) {
+    if (getDegradedProvider(p, nowStart)) degradedProviders.push(p);
+    else healthyProviders.push(p);
+  }
+  const providers = [...healthyProviders, ...degradedProviders];
+  if (healthyProviders.length > 0 && degradedProviders.length > 0) {
+    log(`Starting directly on healthy provider ${healthyProviders[0]} (skipping recently degraded ${degradedProviders.join(', ')} unless needed).`);
   }
 
   const prompt = buildV2DirectorPrompt({
@@ -1080,6 +1177,12 @@ export async function runV2Director({
     'Continue from where the interrupted V2 Director session stopped.',
     'Ensure `index.html` (animated 30fps timeline with `window.__panfluenceSeek(timeSec)`), `mix_manifest.json`, and `packaging.json` are complete in the current working directory.',
     'Run `node preview.mjs` and inspect `preview_sheet.jpg` to verify visual craft and motion before finishing.',
+  ].join('\n');
+
+  const continuePrompt = [
+    'Continue in this exact session from where you left off without redoing finished work.',
+    'Finish writing a complete, valid `index.html` (30fps animated timeline with `window.__panfluenceSeek(timeSec)`), `mix_manifest.json`, and `packaging.json` in the current working directory.',
+    'Verify `index.html` closes with `</html>` and `packaging.json` is valid JSON before finishing.',
   ].join('\n');
 
   const claudeAllowedTools = 'Read,Write,Edit,Glob,Grep,Bash(node preview.mjs),Bash(node ./preview.mjs),Bash(ls *),Bash(cat *),Bash(ffprobe *)';
@@ -1100,15 +1203,34 @@ export async function runV2Director({
   let authoredBy = null;
   let activeSessionId = resumeSessionId || null;
   const failures = [];
-  const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
-    ? Number(timeoutMs)
-    : DIRECTOR_TIMEOUT_MS;
 
-  const trySalvageTimeout = (provider, err, { sessionId = null } = {}) => {
-    if (!isDirectorTimeoutError(err) || !isValidHtmlFile(htmlPath)) return false;
+  const explicitTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Number(timeoutMs)
+    : null;
+  const effectiveMaxTimeoutMs = explicitTimeoutMs !== null
+    ? explicitTimeoutMs
+    : (Number.isFinite(Number(maxTimeoutMs)) && Number(maxTimeoutMs) > 0 ? Number(maxTimeoutMs) : DIRECTOR_MAX_TIMEOUT_MS);
+  const rawIdleMs = Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0
+    ? Number(idleTimeoutMs)
+    : DIRECTOR_IDLE_TIMEOUT_MS;
+  const effectiveIdleTimeoutMs = Math.min(rawIdleMs, effectiveMaxTimeoutMs);
+  const effectiveMaxContinuations = Math.max(0, Math.min(10, Number.isFinite(Number(maxContinuations)) ? Number(maxContinuations) : MAX_DIRECTOR_CONTINUATIONS));
+
+  const trySalvageOnExit = (provider, err, { sessionId = null, failureKind = 'transient' } = {}) => {
+    if (failureKind !== 'transient' || !isDirectorTimeoutError(err) || !isValidHtmlFile(htmlPath)) return false;
     log(`${provider} Director timed out after writing a valid index.html; salvaging work on disk and proceeding.`);
     if (sessionId) activeSessionId = sessionId;
     return true;
+  };
+
+  const tryExtractHtml = (rawOut) => {
+    if (isValidHtmlFile(htmlPath)) return true;
+    const stdoutHtml = extractHtmlFromOutput(rawOut);
+    if (stdoutHtml) {
+      atomicWriteFile(htmlPath, stdoutHtml);
+      return isValidHtmlFile(htmlPath);
+    }
+    return false;
   };
 
   let lastProgressPct = 30;
@@ -1140,59 +1262,128 @@ export async function runV2Director({
     : null;
   pollTimer?.unref?.();
 
+  const buildProcOpts = (input, extra = {}) => ({
+    cwd: workDir,
+    watchDir: workDir,
+    input,
+    timeoutMs: effectiveMaxTimeoutMs,
+    maxTimeoutMs: effectiveMaxTimeoutMs,
+    idleTimeoutMs: effectiveIdleTimeoutMs,
+    platform,
+    ...(signal ? { signal } : {}),
+    ...extra,
+  });
+
   try {
     for (let idx = 0; idx < providers.length; idx += 1) {
       const provider = providers[idx];
       activeSessionId = null;
       let rawOut = '';
-      let runSucceeded = false;
+      let providerBlockedKind = null;
+      let providerHadFailure = false;
+
+      const recordProviderError = (err, { sessionId = null } = {}) => {
+        if (isResumableJobErrorFn(err)) throw err;
+        const kind = classifyProviderFailure(err);
+        if (trySalvageOnExit(provider, err, { sessionId, failureKind: kind })) {
+          return { salvaged: true, kind };
+        }
+        if (kind === 'disk_full') {
+          log(`${provider} Director hit disk full: ${err?.message || String(err)}`);
+          throw new WorkerPauseError('disk_full', PAUSED_MESSAGES.disk_full, {
+            cause: err,
+            providerFailures: [{ provider, kind, message: err?.message || String(err) }],
+            diagnostic: err?.message || String(err),
+          });
+        }
+        if (kind === 'ai_login' || kind === 'ai_limit') {
+          markProviderDegraded(provider, kind, nowFn());
+          providerBlockedKind = kind;
+          providerHadFailure = true;
+          clearDraftOutputs();
+          failures.push({ provider, kind, message: err?.message || String(err) });
+          log(`${provider} Director unavailable (${kind}); remembering degraded state for 10m. Detail: ${err?.message || String(err)}`);
+          return { salvaged: false, kind };
+        }
+        providerHadFailure = true;
+        failures.push({ provider, kind: 'transient', message: err?.message || String(err) });
+        log(`${provider} Director step issue: ${err?.message || String(err)}`);
+        return { salvaged: false, kind: 'transient' };
+      };
 
       if (provider === 'claude') {
         const canResume = Boolean(resumeSessionId && (!resumeProvider || resumeProvider === 'claude'));
+        let ranInitial = false;
         if (canResume) {
           try {
             const res = await runProcessFn(
               hostInfo.claude_path,
               [...claudeBaseFlags, '--resume', resumeSessionId],
-              { cwd: workDir, input: resumePrompt, timeoutMs: effectiveTimeoutMs, platform },
+              buildProcOpts(resumePrompt),
             );
             rawOut = res.stdout || '';
             activeSessionId = resumeSessionId;
-            runSucceeded = true;
+            ranInitial = true;
           } catch (err) {
-            if (isResumableJobErrorFn(err)) throw err;
-            if (trySalvageTimeout('claude', err, { sessionId: resumeSessionId })) {
-              runSucceeded = true;
-            } else {
+            const outcome = recordProviderError(err, { sessionId: resumeSessionId });
+            if (outcome.salvaged) {
+              ranInitial = true;
+            } else if (!providerBlockedKind) {
               clearDraftOutputs();
               rawOut = '';
             }
           }
         }
-        if (!runSucceeded || (!isValidHtmlFile(htmlPath) && !extractHtmlFromOutput(rawOut))) {
-          runSucceeded = false;
-          const freshSessionId = randomUUID();
-          activeSessionId = freshSessionId;
-          if (typeof onSessionId === 'function') {
-            onSessionId({ provider: 'claude', session_id: freshSessionId });
+
+        if (!providerBlockedKind && (!ranInitial || !tryExtractHtml(rawOut))) {
+          if (!ranInitial) {
+            const freshSessionId = randomUUID();
+            activeSessionId = freshSessionId;
+            if (typeof onSessionId === 'function') {
+              onSessionId({ provider: 'claude', session_id: freshSessionId });
+            }
+            try {
+              const res = await runProcessFn(
+                hostInfo.claude_path,
+                [...claudeBaseFlags, '--session-id', freshSessionId],
+                buildProcOpts(prompt),
+              );
+              rawOut = res.stdout || '';
+              ranInitial = true;
+            } catch (err) {
+              const outcome = recordProviderError(err, { sessionId: freshSessionId });
+              if (outcome.salvaged) {
+                ranInitial = true;
+              } else {
+                rawOut = '';
+              }
+            }
           }
+        }
+
+        // Seamless Auto-Continue (up to maxContinuations passes) on the exact same Claude session.
+        let contPass = 0;
+        while (
+          !providerBlockedKind
+          && !tryExtractHtml(rawOut)
+          && activeSessionId
+          && contPass < effectiveMaxContinuations
+          && (ranInitial || !providerHadFailure)
+        ) {
+          contPass += 1;
+          log(`claude Director exited without a finalized index.html; auto-continuing session ${activeSessionId} (pass ${contPass}/${effectiveMaxContinuations})...`);
           try {
             const res = await runProcessFn(
               hostInfo.claude_path,
-              [...claudeBaseFlags, '--session-id', freshSessionId],
-              { cwd: workDir, input: prompt, timeoutMs: effectiveTimeoutMs, platform },
+              [...claudeBaseFlags, '--resume', activeSessionId],
+              buildProcOpts(continuePrompt),
             );
             rawOut = res.stdout || '';
-            runSucceeded = true;
           } catch (err) {
-            if (isResumableJobErrorFn(err)) throw err;
-            if (trySalvageTimeout('claude', err, { sessionId: freshSessionId })) {
-              runSucceeded = true;
-            } else {
-              failures.push({ provider: 'claude', message: err?.message || String(err) });
-              clearDraftOutputs();
-              rawOut = '';
-            }
+            const outcome = recordProviderError(err, { sessionId: activeSessionId });
+            if (outcome.salvaged) break;
+            rawOut = '';
+            if (providerBlockedKind) break;
           }
         }
       } else if (provider === 'codex') {
@@ -1208,67 +1399,90 @@ export async function runV2Director({
             }
           }
         };
+        let ranInitial = false;
         if (canResume) {
           try {
             const res = await runProcessFn(
               hostInfo.codex_path,
               ['exec', 'resume', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '--skip-git-repo-check', resumeSessionId, '-'],
-              { cwd: workDir, input: resumePrompt, timeoutMs: effectiveTimeoutMs, platform, onOutput: captureCodexSession },
-            );
-            rawOut = res.stdout || '';
-            activeSessionId = resumeSessionId;
-            runSucceeded = true;
-          } catch (err) {
-            if (isResumableJobErrorFn(err)) throw err;
-            if (trySalvageTimeout('codex', err, { sessionId: resumeSessionId })) {
-              runSucceeded = true;
-            } else {
-              clearDraftOutputs();
-              rawOut = '';
-            }
-          }
-        }
-        if (!runSucceeded || (!isValidHtmlFile(htmlPath) && !extractHtmlFromOutput(rawOut))) {
-          runSucceeded = false;
-          codexTail = '';
-          activeSessionId = null;
-          try {
-            const res = await runProcessFn(
-              hostInfo.codex_path,
-              ['exec', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '--skip-git-repo-check', '--cd', workDir, '-'],
-              { cwd: workDir, input: prompt, timeoutMs: effectiveTimeoutMs, platform, onOutput: captureCodexSession },
+              buildProcOpts(resumePrompt, { onOutput: captureCodexSession }),
             );
             captureCodexSession(`${res.stdout || ''}\n${res.stderr || ''}`);
             rawOut = res.stdout || '';
-            runSucceeded = true;
+            activeSessionId = activeSessionId || resumeSessionId;
+            ranInitial = true;
           } catch (err) {
-            if (isResumableJobErrorFn(err)) throw err;
-            if (trySalvageTimeout('codex', err)) {
-              runSucceeded = true;
-            } else {
-              failures.push({ provider: 'codex', message: err?.message || String(err) });
+            const outcome = recordProviderError(err, { sessionId: resumeSessionId });
+            if (outcome.salvaged) {
+              ranInitial = true;
+            } else if (!providerBlockedKind) {
               clearDraftOutputs();
               rawOut = '';
             }
           }
         }
-      }
 
-      if (runSucceeded && !isValidHtmlFile(htmlPath)) {
-        const stdoutHtml = extractHtmlFromOutput(rawOut);
-        if (stdoutHtml) {
-          atomicWriteFile(htmlPath, stdoutHtml);
+        if (!providerBlockedKind && (!ranInitial || !tryExtractHtml(rawOut))) {
+          if (!ranInitial) {
+            codexTail = '';
+            activeSessionId = null;
+            try {
+              const res = await runProcessFn(
+                hostInfo.codex_path,
+                ['exec', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '--skip-git-repo-check', '--cd', workDir, '-'],
+                buildProcOpts(prompt, { onOutput: captureCodexSession }),
+              );
+              captureCodexSession(`${res.stdout || ''}\n${res.stderr || ''}`);
+              rawOut = res.stdout || '';
+              ranInitial = true;
+            } catch (err) {
+              const outcome = recordProviderError(err, { sessionId: activeSessionId });
+              if (outcome.salvaged) {
+                ranInitial = true;
+              } else {
+                rawOut = '';
+              }
+            }
+          }
+        }
+
+        // Seamless Auto-Continue (up to maxContinuations passes) on the exact same Codex session.
+        let contPass = 0;
+        while (
+          !providerBlockedKind
+          && !tryExtractHtml(rawOut)
+          && activeSessionId
+          && contPass < effectiveMaxContinuations
+          && (ranInitial || !providerHadFailure)
+        ) {
+          contPass += 1;
+          log(`codex Director exited without a finalized index.html; auto-continuing session ${activeSessionId} (pass ${contPass}/${effectiveMaxContinuations})...`);
+          try {
+            const res = await runProcessFn(
+              hostInfo.codex_path,
+              ['exec', 'resume', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '--skip-git-repo-check', activeSessionId, '-'],
+              buildProcOpts(continuePrompt, { onOutput: captureCodexSession }),
+            );
+            captureCodexSession(`${res.stdout || ''}\n${res.stderr || ''}`);
+            rawOut = res.stdout || '';
+          } catch (err) {
+            const outcome = recordProviderError(err, { sessionId: activeSessionId });
+            if (outcome.salvaged) break;
+            rawOut = '';
+            if (providerBlockedKind) break;
+          }
         }
       }
 
-      if (runSucceeded && isValidHtmlFile(htmlPath)) {
+      if (!providerBlockedKind && tryExtractHtml(rawOut) && isValidHtmlFile(htmlPath)) {
+        clearProviderDegraded(provider);
         authoredBy = provider;
         break;
       }
 
       clearDraftOutputs();
       if (idx + 1 < providers.length) {
-        log(`${provider} Director did not produce a valid index.html; falling back automatically to ${providers[idx + 1]}...`);
+        log(`${provider} Director did not produce a valid index.html; switching automatically to ${providers[idx + 1]}...`);
       }
     }
   } finally {
@@ -1277,9 +1491,34 @@ export async function runV2Director({
 
   if (!authoredBy || !isValidHtmlFile(htmlPath)) {
     const formatted = formatProviderFailures(failures);
+    // Determine if ALL installed providers were blocked by auth/limit/disk -> enter structured calm pause (NEVER /fail!)
+    const lastKindByProvider = new Map();
+    for (const f of failures) {
+      if (f && f.provider) lastKindByProvider.set(f.provider, f.kind || 'transient');
+    }
+    const providerKinds = providers.map((p) => lastKindByProvider.get(p) || 'transient');
+    if (providerKinds.includes('disk_full')) {
+      throw new WorkerPauseError('disk_full', PAUSED_MESSAGES.disk_full, {
+        providerFailures: failures,
+        diagnostic: formatted,
+      });
+    }
+    const allPausedByAuthOrLimit = providerKinds.length > 0
+      && providerKinds.every((k) => k === 'ai_login' || k === 'ai_limit');
+    if (allPausedByAuthOrLimit) {
+      const pausedReason = providerKinds.every((k) => k === 'ai_limit') ? 'ai_limit' : 'ai_login';
+      throw new WorkerPauseError(pausedReason, PAUSED_MESSAGES[pausedReason], {
+        providerFailures: failures,
+        diagnostic: formatted,
+      });
+    }
+
     const detail = formatted ? ` (${formatted})` : '';
     const authErr = new Error(`Local AI authoring failed — check your Claude/Codex plan limits${detail}`);
     authErr.isAuthoringError = true;
+    authErr.isTransientDirectorError = true;
+    authErr.providerFailures = failures;
+    authErr.diagnostic = formatted;
     throw authErr;
   }
 

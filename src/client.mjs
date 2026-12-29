@@ -149,7 +149,7 @@ export class LocalWorkerClient {
     );
   }
 
-  reportProgress(jobId, { leaseToken, stage, percent, message, checkpointStage = null }) {
+  reportProgress(jobId, { leaseToken, stage, percent, message, checkpointStage = null, pausedReason = null }) {
     const body = {
       lease_token: leaseToken,
       stage,
@@ -158,6 +158,9 @@ export class LocalWorkerClient {
     };
     if (checkpointStage) {
       body.checkpoint_stage = checkpointStage;
+    }
+    if (pausedReason) {
+      body.paused_reason = pausedReason;
     }
     return withRetry(
       () => this._json('POST', `/v1/local-worker/jobs/${encodeURIComponent(jobId)}/progress`, body),
