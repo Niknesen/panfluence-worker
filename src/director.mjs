@@ -1053,7 +1053,7 @@ export async function runV2Director({
   ];
 
   const clearDraftOutputs = () => {
-    for (const f of [htmlPath, mixPath]) {
+    for (const f of [htmlPath, mixPath, pkgPath]) {
       try { unlinkSync(f); } catch {}
     }
   };
@@ -1125,7 +1125,7 @@ export async function runV2Director({
         try {
           const res = await runProcessFn(
             hostInfo.codex_path,
-            ['exec', 'resume', '--full-auto', '--skip-git-repo-check', resumeSessionId, '-'],
+            ['exec', 'resume', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '--skip-git-repo-check', resumeSessionId, '-'],
             { cwd: workDir, input: resumePrompt, timeoutMs: 600_000, platform, onOutput: captureCodexSession },
           );
           rawOut = res.stdout || '';
@@ -1144,7 +1144,7 @@ export async function runV2Director({
         try {
           const res = await runProcessFn(
             hostInfo.codex_path,
-            ['exec', '--full-auto', '--skip-git-repo-check', '--cd', workDir, '-'],
+            ['exec', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '--skip-git-repo-check', '--cd', workDir, '-'],
             { cwd: workDir, input: prompt, timeoutMs: 600_000, platform, onOutput: captureCodexSession },
           );
           captureCodexSession(`${res.stdout || ''}\n${res.stderr || ''}`);

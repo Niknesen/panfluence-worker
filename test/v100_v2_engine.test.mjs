@@ -304,7 +304,9 @@ test('v1.0.0 Director workspace staging, agentic Claude<->Codex fallback, mix_ma
 
     assert.equal(cliCalls.length, 2);
     assert.ok(cliCalls[0].args.includes('--permission-mode'));
-    assert.ok(cliCalls[1].args.includes('--full-auto'));
+    assert.ok(!cliCalls[1].args.includes('--full-auto'), 'Must not pass deprecated --full-auto to codex exec');
+    assert.ok(cliCalls[1].args.includes('approval_policy="never"'));
+    assert.ok(cliCalls[1].args.includes('sandbox_mode="workspace-write"'));
     assert.ok(cliCalls[0].input.includes('assets/reference_contact.jpg'));
     assert.ok(cliCalls[0].input.includes('window.__panfluenceSeek'));
     assert.ok(cliCalls[0].input.includes('node preview.mjs'));
@@ -356,6 +358,25 @@ test('v1.0.0 local HTTP asset server supports Range (206) for <video> and blocks
     assert.equal(r206.status, 206);
     assert.equal(r206.headers.get('content-range'), 'bytes 4-9/16');
     assert.equal(await r206.text(), '456789');
+
+    const rSuffix = await fetch(`${srv.baseUrl}/index.html`, { headers: { Range: 'bytes=-6' } });
+    assert.equal(rSuffix.status, 206);
+    assert.equal(rSuffix.headers.get('content-range'), 'bytes 10-15/16');
+    assert.equal(await rSuffix.text(), 'ABCDEF');
+
+    const rOversizedSuffix = await fetch(`${srv.baseUrl}/index.html`, { headers: { Range: 'bytes=-999' } });
+    assert.equal(rOversizedSuffix.status, 206);
+    assert.equal(rOversizedSuffix.headers.get('content-range'), 'bytes 0-15/16');
+    assert.equal(await rOversizedSuffix.text(), '0123456789ABCDEF');
+
+    const rEmptyRange = await fetch(`${srv.baseUrl}/index.html`, { headers: { Range: 'bytes=-' } });
+    assert.equal(rEmptyRange.status, 416);
+
+    const rZeroSuffix = await fetch(`${srv.baseUrl}/index.html`, { headers: { Range: 'bytes=-0' } });
+    assert.equal(rZeroSuffix.status, 416);
+
+    const rMultiRange = await fetch(`${srv.baseUrl}/index.html`, { headers: { Range: 'bytes=0-1, 2-3' } });
+    assert.equal(rMultiRange.status, 416);
 
     const rEsc = await fetch(`${srv.baseUrl}/escape.txt`);
     assert.equal(rEsc.status, 403);
@@ -654,7 +675,7 @@ test('F586 R1/R2 regressions: symlinked parent dir (macOS /var->/private/var), p
   }
 });
 
-test('F586 R2 regressions: failed Claude draft index.html triggers Codex fallback, Codex resume passes --full-auto --skip-git-repo-check, and Bash tool narrowed', async () => {
+test('F586 R2/R3 regressions: failed Claude drafts clear before Codex fallback, Codex exec/resume use -c flags (never --full-auto), custom inputsDir forwards, and Bash tool narrowed', async () => {
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-f586-fallback-'));
   try {
     const workDir = path.join(tmp, 'work');
@@ -674,9 +695,11 @@ test('F586 R2 regressions: failed Claude draft index.html triggers Codex fallbac
         calls.push({ cmd, args });
         if (cmd.includes('claude')) {
           writeFileSync(path.join(workDir, 'index.html'), '<!doctype html><html><body>HALF_WRITTEN_DRAFT</body></html>', 'utf8');
+          writeFileSync(path.join(workDir, 'packaging.json'), '{"title":"STALE"}', 'utf8');
           throw new Error('Claude 5h usage limit reached');
         }
         assert.equal(existsSync(path.join(workDir, 'index.html')), false, 'Stale draft HTML must be cleared before Codex fallback');
+        assert.equal(existsSync(path.join(workDir, 'packaging.json')), false, 'Stale draft packaging.json must be cleared before Codex fallback');
         writeFileSync(path.join(workDir, 'index.html'), '<!doctype html><html><body>CODEX_FINAL</body></html>', 'utf8');
         return { stdout: 'session_id: codex-fb-1234\n', stderr: '' };
       },
@@ -713,8 +736,31 @@ test('F586 R2 regressions: failed Claude draft index.html triggers Codex fallbac
     assert.equal(res2.authoredBy, 'codex');
     assert.equal(resumeCalls.length, 1);
     assert.ok(resumeCalls[0].includes('resume'));
-    assert.ok(resumeCalls[0].includes('--full-auto'));
+    assert.ok(!resumeCalls[0].includes('--full-auto'), 'codex exec resume must NOT pass --full-auto');
+    assert.ok(resumeCalls[0].includes('approval_policy="never"'));
+    assert.ok(resumeCalls[0].includes('sandbox_mode="workspace-write"'));
     assert.ok(resumeCalls[0].includes('--skip-git-repo-check'));
+
+    // Verify custom inputsDir is forwarded through runLocalAuthoring into staged preview.mjs
+    const customInputsDir = path.join(tmp, 'custom_inputs_dir');
+    const workDir3 = path.join(tmp, 'work3');
+    mkdirSync(customInputsDir, { recursive: true });
+    mkdirSync(workDir3, { recursive: true });
+    await runLocalAuthoring({
+      bundle: {
+        job_id: 'job-custom-inputs',
+        render_profile: { width: 1080, height: 1920, fps: 30 },
+        brief: { title: 'Custom inputsDir', script_text: 'Forward me.' },
+      },
+      downloadedAssets: [],
+      workDir: workDir3,
+      inputsDir: customInputsDir,
+      runtime: { playwrightRef: '/fake/playwright/index.mjs', ffmpegPath: 'ffmpeg' },
+      hostInfo: {},
+      dryRun: true,
+    });
+    const previewScript = readFileSync(path.join(workDir3, 'preview.mjs'), 'utf8');
+    assert.ok(previewScript.includes(customInputsDir), 'runLocalAuthoring MUST forward custom inputsDir to preview.mjs');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
@@ -788,7 +834,7 @@ test('F586 R1/R2 regressions: no-voice checkpoint resume preserves & verifies wo
     };
     writeCheckpoint(jobRoot, cp);
 
-    const v1 = await verifyCheckpointArtifacts(jobRoot, cp, 'lease_1');
+    const v1 = await verifyCheckpointArtifacts(jobRoot, cp, { currentLeaseToken: 'lease_1' });
     assert.equal(v1.voiceValid, true);
     assert.equal(v1.voiceResult.audioPath, null);
     assert.equal(v1.voiceResult.wordsManifest.duration_s, 12.5);
@@ -801,11 +847,11 @@ test('F586 R1/R2 regressions: no-voice checkpoint resume preserves & verifies wo
 
     const cpNoMixSha = structuredClone(cp);
     cpNoMixSha.stages.author.mix_sha256 = null;
-    const vNoMix = await verifyCheckpointArtifacts(jobRoot, cpNoMixSha, 'lease_1');
+    const vNoMix = await verifyCheckpointArtifacts(jobRoot, cpNoMixSha, { currentLeaseToken: 'lease_1' });
     assert.equal(vNoMix.authorValid, false);
 
     writeFileSync(wordsPath, '{"duration_s":999}', 'utf8');
-    const vTampered = await verifyCheckpointArtifacts(jobRoot, cp, 'lease_1');
+    const vTampered = await verifyCheckpointArtifacts(jobRoot, cp, { currentLeaseToken: 'lease_1' });
     assert.equal(vTampered.voiceValid, false);
   } finally {
     rmSync(tmp, { recursive: true, force: true });

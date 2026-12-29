@@ -101,15 +101,15 @@ export async function startLocalAssetServer(workDir, { allowedRoot = null, allow
       const ct = MIME_TYPES[ext] || 'application/octet-stream';
       const range = req.headers.range;
       if (range) {
-        const m = String(range).match(/bytes=(\d*)-(\d*)/);
-        if (!m) {
+        const m = String(range).match(/^bytes=(\d*)-(\d*)$/);
+        if (!m || st.size <= 0 || (!m[1] && !m[2])) {
           res.writeHead(416, { 'Content-Range': `bytes */${st.size}` });
           res.end();
           return;
         }
-        const start = m[1] ? Number(m[1]) : 0;
-        const end = m[2] ? Math.min(st.size - 1, Number(m[2])) : st.size - 1;
-        if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= st.size) {
+        const start = m[1] ? Number(m[1]) : Math.max(0, st.size - Number(m[2]));
+        const end = m[1] && m[2] ? Math.min(st.size - 1, Number(m[2])) : st.size - 1;
+        if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= st.size) {
           res.writeHead(416, { 'Content-Range': `bytes */${st.size}` });
           res.end();
           return;
