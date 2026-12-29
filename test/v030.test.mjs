@@ -45,7 +45,7 @@ function tmpDir(prefix = 'pf-v030-') {
 
 describe('v0.3.0 CLI parsing & flags', () => {
   it('bumps worker version to 0.3.0 and supports management + foreground + max-renders flags', () => {
-    assert.equal(WORKER_VERSION, '0.3.0');
+    assert.equal(WORKER_VERSION, '1.0.0');
 
     const fg = parseArgs(['--foreground', '--token=pflw_test_token_123456', '--max-renders=2'], {});
     assert.equal(fg.foreground, true);
@@ -605,10 +605,12 @@ describe('v0.3.0 R1/R2 hardening regressions', () => {
       });
       assert.equal(receivedThreads, 6);
 
-      // Verify -threads placement in src/pipeline.mjs is AFTER -i inputs (output encoder option)
+      // Verify -loop 1 static stub is completely gone and -threads is AFTER -i pipe:0 in src/render.mjs
       const pipeSrc = readFileSync(new URL('../src/pipeline.mjs', import.meta.url), 'utf8');
-      assert.ok(pipeSrc.indexOf("'-i', posterPath") < pipeSrc.indexOf('...threadArgs', pipeSrc.indexOf("'-i', posterPath")));
-      assert.ok(pipeSrc.indexOf("'-f', 'lavfi', '-i', videoSrc") < pipeSrc.indexOf('...threadArgs', pipeSrc.indexOf("'-f', 'lavfi', '-i', videoSrc")));
+      const renderSrc = readFileSync(new URL('../src/render.mjs', import.meta.url), 'utf8');
+      assert.ok(!pipeSrc.includes("'-loop'"), 'pipeline.mjs must NEVER contain -loop 1 stub');
+      assert.ok(!renderSrc.includes("'-loop'"), 'render.mjs must NEVER contain -loop 1 stub');
+      assert.ok(renderSrc.indexOf("'-i', 'pipe:0'") < renderSrc.indexOf("'-threads'", renderSrc.indexOf("'-i', 'pipe:0'")));
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

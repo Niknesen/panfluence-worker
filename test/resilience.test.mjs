@@ -290,7 +290,8 @@ test('Real SIGKILL mid-authoring preserves voice.wav + Claude session ID and res
     assert.ok(savedSessionId && savedSessionId.length >= 16, 'Expected persisted Claude session_id');
 
     const firstCliArgs = JSON.parse(readFileSync(readyMarker, 'utf8'));
-    assert.deepEqual(firstCliArgs, ['--print', '--session-id', savedSessionId]);
+    assert.ok(firstCliArgs.includes('--print') && firstCliArgs.includes('--permission-mode'));
+    assert.equal(firstCliArgs[firstCliArgs.indexOf('--session-id') + 1], savedSessionId);
 
     // Restart after reboot: MUST skip bundle & voice AND invoke `claude --print --resume <savedSessionId>`!
     const events = [];
@@ -328,7 +329,8 @@ test('Real SIGKILL mid-authoring preserves voice.wav + Claude session ID and res
     assert.equal(done.status, 'needs_review');
     assert.equal(voiceRanAgain, false);
     assert.equal(events.filter((e) => e.startsWith('bundle:')).length, 0);
-    assert.deepEqual(resumeCliArgs, ['--print', '--resume', savedSessionId]);
+    assert.ok(resumeCliArgs.includes('--print') && resumeCliArgs.includes('--permission-mode'));
+    assert.equal(resumeCliArgs[resumeCliArgs.indexOf('--resume') + 1], savedSessionId);
     assert.equal(existsSync(jobDir), false, 'Job dir must be cleaned ONLY after /complete 200');
   } finally {
     rmSync(tmp, { recursive: true, force: true });

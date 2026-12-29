@@ -1,6 +1,6 @@
 import { MAX_CONCURRENT_RENDERS, MIN_CONCURRENT_RENDERS } from './resources.mjs';
 
-export const WORKER_VERSION = '0.3.0';
+export const WORKER_VERSION = '1.0.0';
 export const DEFAULT_API_URL = 'https://panfluence.com';
 export const DEFAULT_POLL_MS = 5000;
 export const DEFAULT_MAX_BACKOFF_MS = 60000;

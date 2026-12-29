@@ -301,12 +301,34 @@ export async function verifyCheckpointArtifacts(jobRoot, checkpoint, { currentLe
     } else {
       const vFile = await verifyArtifactFile(jobRoot, vMeta.rel_path, vMeta.sha256);
       if (vFile.valid) {
-        result.voiceValid = true;
-        result.voiceResult = {
-          audioPath: vFile.fullPath,
-          engine: vMeta.engine || 'local',
-          voiceId: vMeta.voice_id || '',
-        };
+        let wordsOk = true;
+        let wordsPath = null;
+        let wordsManifest = null;
+        if (vMeta.words_rel_path) {
+          const wFile = await verifyArtifactFile(jobRoot, vMeta.words_rel_path, vMeta.words_sha256);
+          if (!wFile.valid) {
+            wordsOk = false;
+          } else {
+            wordsPath = wFile.fullPath;
+            try { wordsManifest = JSON.parse(readFileSync(wordsPath, 'utf8')); } catch { wordsOk = false; }
+          }
+        }
+        if (wordsOk) {
+          let sourceContactPath = null;
+          if (vMeta.source_contact_rel_path && vMeta.source_contact_sha256) {
+            const sc = await verifyArtifactFile(jobRoot, vMeta.source_contact_rel_path, vMeta.source_contact_sha256);
+            if (sc.valid) sourceContactPath = sc.fullPath;
+          }
+          result.voiceValid = true;
+          result.voiceResult = {
+            audioPath: vFile.fullPath,
+            engine: vMeta.engine || 'local',
+            voiceId: vMeta.voice_id || '',
+            wordsPath,
+            wordsManifest,
+            sourceContactPath,
+          };
+        }
       }
     }
   }
@@ -331,13 +353,29 @@ export async function verifyCheckpointArtifacts(jobRoot, checkpoint, { currentLe
     const htmlCheck = await verifyArtifactFile(jobRoot, aMeta.html_rel_path, aMeta.html_sha256);
     const pkgCheck = await verifyArtifactFile(jobRoot, aMeta.pkg_rel_path, aMeta.pkg_sha256);
     if (htmlCheck.valid && pkgCheck.valid) {
-      result.authorValid = true;
-      result.authored = {
-        htmlPath: htmlCheck.fullPath,
-        pkgPath: pkgCheck.fullPath,
-        authoredBy: aMeta.authored_by || 'local',
-        sessionId: aMeta.session_id || null,
-      };
+      let mixOk = true;
+      let mixPath = null;
+      let mixManifest = null;
+      if (aMeta.mix_rel_path && aMeta.mix_sha256) {
+        const mFile = await verifyArtifactFile(jobRoot, aMeta.mix_rel_path, aMeta.mix_sha256);
+        if (!mFile.valid) {
+          mixOk = false;
+        } else {
+          mixPath = mFile.fullPath;
+          try { mixManifest = JSON.parse(readFileSync(mixPath, 'utf8')); } catch { mixOk = false; }
+        }
+      }
+      if (mixOk) {
+        result.authorValid = true;
+        result.authored = {
+          htmlPath: htmlCheck.fullPath,
+          pkgPath: pkgCheck.fullPath,
+          mixPath,
+          mixManifest,
+          authoredBy: aMeta.authored_by || 'local',
+          sessionId: aMeta.session_id || null,
+        };
+      }
     }
   }
 

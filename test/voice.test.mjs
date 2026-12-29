@@ -369,41 +369,23 @@ test('R1 regression: runLocalRender fallback omits :d= cap when audioPath is set
     writeFileSync(htmlPath, '<!doctype html><html><body>hi</body></html>', 'utf8');
     writeSilentWav(wavPath, 4.5, 24000);
 
-    await runLocalRender({
-      bundle: {
-        job_id: 'job_dur_45',
-        brief: {
-          title: 'Clinic Workflow',
-          script_text: 'Dentist morning routine insight. '.repeat(25) + 'Built with Panfluence.',
+    await assert.rejects(
+      () => runLocalRender({
+        bundle: {
+          job_id: 'job_dur_45',
+          brief: {
+            title: 'Clinic Workflow',
+            script_text: 'Dentist morning routine insight. '.repeat(25) + 'Built with Panfluence.',
+          },
         },
-      },
-      htmlPath,
-      outDir,
-      runtime: { ffmpegPath: fakeFfmpeg, playwrightRef: null },
-      audioPath: wavPath,
-      durationSeconds: 3,
-    });
-
-    const argsWithVoice = JSON.parse(readFileSync(argvLog, 'utf8'));
-    assert.ok(argsWithVoice.includes('color=c=0x0B0D12:s=1080x1920:r=30'));
-    assert.ok(!argsWithVoice.some((a) => a.startsWith('color=') && a.includes(':d=')));
-    assert.ok(argsWithVoice.includes(wavPath));
-    assert.ok(argsWithVoice.includes('-shortest'));
-    const commentArg = argsWithVoice.find((a) => a.startsWith('comment=')) || '';
-    assert.ok(commentArg.includes('panfluence_job_id=job_dur_45'));
-    assert.match(commentArg, /Panfluence/i);
-
-    // Without audioPath, :d=durationSeconds IS applied cleanly
-    await runLocalRender({
-      bundle: { job_id: 'job_silent_3', brief: { title: 'Silent', script_text: 'Panfluence test' } },
-      htmlPath,
-      outDir,
-      runtime: { ffmpegPath: fakeFfmpeg, playwrightRef: null },
-      audioPath: null,
-      durationSeconds: 3,
-    });
-    const argsSilent = JSON.parse(readFileSync(argvLog, 'utf8'));
-    assert.ok(argsSilent.includes('color=c=0x0B0D12:s=1080x1920:r=30:d=3'));
+        htmlPath,
+        outDir,
+        runtime: { ffmpegPath: fakeFfmpeg, playwrightRef: null },
+        audioPath: wavPath,
+        durationSeconds: 3,
+      }),
+      /Playwright Chromium is required/i,
+    );
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

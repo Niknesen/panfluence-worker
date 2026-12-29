@@ -191,14 +191,36 @@ export class LocalWorkerClient {
     });
   }
 
-  async downloadFile(signedUrl, destPath) {
+  _resolveDownloadRequest(signedUrl, leaseToken = null) {
+    const raw = String(signedUrl || '').trim();
+    if (!raw) throw new Error('Empty download URL');
+    const resolved = new URL(raw, `${this.apiUrl}/`);
+    const apiBase = new URL(`${this.apiUrl}/`);
+    const isSameApiAsset = (
+      resolved.origin === apiBase.origin
+      && resolved.pathname.startsWith('/v1/local-worker/')
+    );
+    const headers = {};
+    if (isSameApiAsset) {
+      headers.Authorization = `Bearer ${this.token}`;
+      headers['User-Agent'] = `panfluence-worker/${WORKER_VERSION}`;
+      if (leaseToken) {
+        headers['X-RF-Lease-Token'] = String(leaseToken);
+      }
+    }
+    return { url: resolved.href, headers };
+  }
+
+  async downloadFile(signedUrl, destPath, { leaseToken = null } = {}) {
     return withRetry(async () => {
       const tmpPath = path.join(
         path.dirname(destPath),
         `.${path.basename(destPath)}.${process.pid}.${randomBytes(4).toString('hex')}.part`,
       );
       try {
-        const res = await this.fetchFn(signedUrl, { method: 'GET' });
+        const req = this._resolveDownloadRequest(signedUrl, leaseToken);
+        const init = Object.keys(req.headers).length > 0 ? { method: 'GET', headers: req.headers } : { method: 'GET' };
+        const res = await this.fetchFn(req.url, init);
         if (!res.ok) {
           throw new WorkerApiError(`Asset download failed (HTTP ${res.status})`, { status: res.status, storage: true });
         }

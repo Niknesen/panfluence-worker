@@ -827,6 +827,7 @@ async function _streamEdgeAudio({
   const headers = buildEdgeHeaders();
 
   const audioChunks = [];
+  const wordTimings = [];
   await new Promise((resolve, reject) => {
     let settled = false;
     const ws = typeof WebSocketCtor === 'function'
@@ -857,7 +858,7 @@ async function _streamEdgeAudio({
           context: {
             synthesis: {
               audio: {
-                metadataoptions: { sentenceBoundaryEnabled: 'false', wordBoundaryEnabled: 'false' },
+                metadataoptions: { sentenceBoundaryEnabled: 'false', wordBoundaryEnabled: 'true' },
                 outputFormat: 'audio-24khz-48kbitrate-mono-mp3',
               },
             },
@@ -878,6 +879,30 @@ async function _streamEdgeAudio({
     ws.addEventListener('message', (event) => {
       const data = event.data;
       if (typeof data === 'string') {
+        if (data.includes('Path:audio.metadata')) {
+          const splitIdx = data.indexOf('\r\n\r\n');
+          if (splitIdx !== -1) {
+            try {
+              const meta = JSON.parse(data.slice(splitIdx + 4));
+              const items = Array.isArray(meta?.Metadata) ? meta.Metadata : [];
+              for (const item of items) {
+                if (item?.Type === 'WordBoundary' && item?.Data) {
+                  const text = String(item.Data?.text?.Text || '').trim();
+                  const offsetTicks = Number(item.Data.Offset);
+                  const durTicks = Number(item.Data.Duration);
+                  if (text && Number.isFinite(offsetTicks) && Number.isFinite(durTicks)) {
+                    const start = Math.max(0, Math.round((offsetTicks / 1e7) * 1000) / 1000);
+                    const end = Math.max(start + 0.04, Math.round(((offsetTicks + durTicks) / 1e7) * 1000) / 1000);
+                    wordTimings.push({ word: text, start, end });
+                  }
+                }
+              }
+            } catch {
+              // ignore malformed metadata chunk
+            }
+          }
+          return;
+        }
         if (data.includes('Path:turn.end')) {
           done(null);
         }
@@ -910,7 +935,7 @@ async function _streamEdgeAudio({
     });
   });
 
-  return audioChunks;
+  return { audioChunks, wordTimings };
 }
 
 /**
@@ -978,18 +1003,20 @@ export async function synthesizeWithEdgeTts({
     }
   };
 
-  let audioChunks;
+  let streamed;
   try {
-    audioChunks = await attempt(voiceId);
+    streamed = await attempt(voiceId);
   } catch (err) {
     const altVoice = _EDGE_VOICE_FALLBACKS[voiceId] || (!voice ? _EDGE_FALLBACK_VOICES[normLang] : null);
     if (altVoice && altVoice !== voiceId) {
       voiceId = altVoice;
-      audioChunks = await attempt(voiceId);
+      streamed = await attempt(voiceId);
     } else {
       throw err;
     }
   }
+  const audioChunks = Array.isArray(streamed) ? streamed : (streamed?.audioChunks || []);
+  const wordTimings = Array.isArray(streamed?.wordTimings) ? streamed.wordTimings : [];
 
   if (audioChunks.length === 0) {
     throw new Error('Edge-TTS returned zero audio bytes');
@@ -1011,6 +1038,7 @@ export async function synthesizeWithEdgeTts({
       voiceId,
       language: normalizeLanguage(language),
       audioPath: outPath,
+      wordTimings,
     };
   }
   const finalPath = wantWav ? outPath.replace(/\.wav$/i, '.mp3') : outPath;
@@ -1020,6 +1048,7 @@ export async function synthesizeWithEdgeTts({
     voiceId,
     language: normalizeLanguage(language),
     audioPath: finalPath,
+    wordTimings,
   };
 }
 

@@ -1,7 +1,6 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { createReadStream, existsSync, mkdirSync, rmSync } from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
 import {
   atomicWriteFile,
   computeFileSha256,
@@ -18,8 +17,11 @@ import {
   isTransientNetworkError,
   WorkerApiError,
 } from './client.mjs';
+import { runV2Director } from './director.mjs';
 import { safeJobPath, spawnTool } from './platform.mjs';
-import { applyPolitePriority, computeFfmpegThreads } from './resources.mjs';
+import { renderV2Timeline } from './render.mjs';
+import { computeFfmpegThreads } from './resources.mjs';
+import { buildWordsManifest, extractSourceContactSheet } from './transcribe.mjs';
 import { prepareVoiceTrack } from './voice.mjs';
 
 export async function fileHashes(filePath) {
@@ -100,42 +102,7 @@ export function buildPromoPreservingExcerpt(brief, { maxChars = 1200, includeTit
   return `${full.slice(0, headBudget).trimEnd()}${sep}${snippet}`;
 }
 
-function escapeHtml(str) {
-  return String(str || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
-}
-
-function defaultSceneHtml(bundle) {
-  const brief = bundle?.brief || {};
-  const title = escapeHtml(brief.title || 'Panfluence Reel');
-  const script = escapeHtml((brief.script_text || brief.notes || '').slice(0, 320));
-  const accent = /^#[0-9a-fA-F]{6}$/.test(String(brief.accent || '')) ? brief.accent : '#159CFF';
-  return `<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<style>
-  html, body { margin: 0; width: 1080px; height: 1920px; overflow: hidden; background: #0B0D12; color: #F5F7FA; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
-  .stage { position: relative; width: 1080px; height: 1920px; display: flex; flex-direction: column; justify-content: center; padding: 110px 84px; box-sizing: border-box; }
-  .accent-bar { width: 96px; height: 8px; background: ${accent}; margin-bottom: 40px; }
-  h1 { font-size: 84px; line-height: 1.05; margin: 0 0 36px 0; font-weight: 800; letter-spacing: -0.02em; }
-  p { font-size: 40px; line-height: 1.35; margin: 0; color: rgba(245, 247, 250, 0.84); }
-</style>
-</head>
-<body>
-  <div class="stage">
-    <div class="accent-bar"></div>
-    <h1>${title}</h1>
-    <p>${script}</p>
-  </div>
-</body>
-</html>`;
-}
-
-function runProcess(cmdPath, args, { cwd, input = null, timeoutMs = 180_000, platform = process.platform, polite = false, onOutput = null } = {}) {
+export function runProcess(cmdPath, args, { cwd, input = null, timeoutMs = 180_000, platform = process.platform, polite = false, onOutput = null } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawnTool(cmdPath, args, {
       cwd,
@@ -184,11 +151,6 @@ function runProcess(cmdPath, args, { cwd, input = null, timeoutMs = 180_000, pla
   });
 }
 
-function extractSessionId(text) {
-  const m = String(text || '').match(/session[_\s-]*id\s*[:=]\s*([0-9a-fA-F-]{8,64})/i);
-  return m ? m[1] : null;
-}
-
 const INTERNAL_INSTRUCTION_RE = /(?:^|\n|\|)\s*(?:editing instructions?|director(?:'s)? notes?|reel wishes?|template(?:\s+notes?)?|internal notes?)\s*[:\-].*/gim;
 
 function _pickFirstString(...vals) {
@@ -198,20 +160,13 @@ function _pickFirstString(...vals) {
   return '';
 }
 
-/**
- * Strip internal template suffixes (" // @gobbi.studio...", "· 20s test", "· edited by ...")
- * and produce a crisp, scroll-stopping social title (<= 90 chars) while preserving URLs.
- */
 export function sanitizeSocialTitle(rawTitle, brief = {}) {
   const safeBrief = brief && typeof brief === 'object' ? brief : {};
   const cleanCandidate = (val) => {
     let s = _cleanLine(val);
     if (!s) return '';
-    // Strip " // template..." internal separator without harming http:// or https:// URLs
     s = s.replace(/(?:^|\s)\/\/.*$/, '').trim();
-    // Strip internal test / editor suffixes like "· 20s test", "· edited by claude..." (require spaces around ASCII '-')
     s = s.replace(/(?:\s*[·•|—]\s*|\s+-\s+)(?:\d+\s*s(?:ec)?\s+test|edited\s+by\b[^·•|]*|local\s+worker\b[^·•|]*|draft\b[^·•|]*)/gi, '').trim();
-    // Strip leading/trailing quotes or stray separators
     s = s.replace(/^["'“”«»]+|["'“”«»]+$/g, '').replace(/[·•|\-–—\s]+$/, '').trim();
     return s;
   };
@@ -232,16 +187,11 @@ export function sanitizeSocialTitle(rawTitle, brief = {}) {
   return title;
 }
 
-/**
- * Strip raw internal editing instructions and template markers from a social caption,
- * falling back cleanly to a script/Hero-grounded social description when needed.
- */
 export function sanitizeSocialDescription(rawText, brief = {}, fallbackTitle = '') {
   const safeBrief = brief && typeof brief === 'object' ? brief : {};
   const stripLeaks = (val) => {
     let s = String(val || '').replace(/\r\n?/g, '\n');
     s = s.replace(INTERNAL_INSTRUCTION_RE, '').trim();
-    // Strip " // @template..." without corrupting http:// or https:// URLs
     s = s.replace(/(?:^|\s)\/\/\s*@?[A-Za-z0-9_.-]+[^\n]*/g, '').trim();
     s = s.replace(/\s*·\s*edited\s+by\b[^\n]*/gi, '').trim();
     s = s.replace(/\n{3,}/g, '\n\n').trim();
@@ -302,10 +252,6 @@ export function sanitizeHashtags(rawTags, brief = {}) {
   return out;
 }
 
-/**
- * Extract and strip optional <script type="application/json" id="panfluence-packaging">...</script>
- * embedded by local AI authoring so the rendered HTML stays completely clean.
- */
 export function extractAndStripPackaging(html) {
   const src = String(html || '');
   const re = /<script\b[^>]*\bid\s*=\s*["']panfluence-packaging["'][^>]*>([\s\S]*?)<\/script>/i;
@@ -352,30 +298,17 @@ export function buildSanitizedPackaging(aiPackaging, brief = {}) {
   return { version: 1, title, text, hashtags };
 }
 
-function extractValidHtmlDocument(rawOutput) {
-  const text = String(rawOutput || '');
-  const m = text.match(/<!doctype\s+html|<html[\s>]/i);
-  if (!m) return null;
-  const startIdx = m.index;
-  let endIdx = -1;
-  const closeRe = /<\/html\s*>/gi;
-  let cm;
-  while ((cm = closeRe.exec(text)) !== null) {
-    if (cm.index >= startIdx) endIdx = cm.index + cm[0].length;
-  }
-  if (endIdx < 0) return null;
-  return text.slice(startIdx, endIdx).trim();
-}
-
 /**
- * Local authoring step using the user's own local Claude or Codex CLI (never server AI credentials).
- * - Automatically falls back from Claude -> Codex (and vice versa) if one CLI fails or hits its usage limit.
- * - NEVER silently falls back to a static black text slide in real runs (!dryRun): fails cleanly instead.
- * - Crafts social-adapted marketing packaging from (1) reel content/script, (2) Hero/brand context, and (3) user inputs.
+ * Stage 2 — Local V2 Agentic Director authoring (delegates to src/director.mjs).
  */
 export async function runLocalAuthoring({
   bundle,
+  downloadedAssets = [],
+  voiceResult = null,
+  wordsManifest = null,
+  sourceContactPath = null,
   workDir,
+  runtime = null,
   hostInfo,
   dryRun = false,
   platform = process.platform,
@@ -385,271 +318,71 @@ export async function runLocalAuthoring({
   runProcessFn = runProcess,
   log = () => {},
 }) {
-  mkdirSync(workDir, { recursive: true });
-  const htmlPath = path.join(workDir, 'scene.html');
-  const pkgPath = path.join(workDir, 'packaging.json');
-  const brief = bundle?.brief || {};
-
-  if (dryRun) {
-    const packaging = buildSanitizedPackaging(null, brief);
-    atomicWriteFile(htmlPath, defaultSceneHtml(bundle));
-    atomicWriteFile(pkgPath, JSON.stringify(packaging, null, 2));
-    return { htmlPath, pkgPath, authoredBy: 'dry-run', sessionId: null };
-  }
-
-  const providers = [];
-  if (resumeProvider === 'codex') {
-    if (hostInfo?.codex_path) providers.push('codex');
-    if (hostInfo?.claude_path) providers.push('claude');
-  } else {
-    if (hostInfo?.claude_path) providers.push('claude');
-    if (hostInfo?.codex_path) providers.push('codex');
-  }
-
-  if (providers.length === 0) {
-    throw new Error('Local AI authoring failed — install Claude Code or Codex CLI and check your plan limits.');
-  }
-
-  const heroSummary = buildHeroContextSummary(brief);
-  const userInputs = [brief.reel_wishes, brief.notes, brief.director_notes]
-    .map((v) => _cleanLine(v))
-    .filter(Boolean)
-    .join(' | ')
-    .slice(0, 1200);
-  const cleanHintTitle = sanitizeSocialTitle(brief.title, brief);
-
-  const prompt = [
-    'Generate a single self-contained 1080x1920 vertical HTML5 document (valid HTML starting with <!doctype html> and ending with </html>) for a studio-grade short-form reel.',
-    'Do not use external network fonts or rounded pill/bubble boxes around text labels; use crisp, high-contrast typography and dynamic visual layout.',
-    'Also embed a JSON block inside <head> using <script type="application/json" id="panfluence-packaging">{"title":"...","text":"...","hashtags":["#..."]}</script> containing platform-adapted social marketing packaging:',
-    '  - title: crisp, scroll-stopping social hook (<= 90 chars, NEVER any "// template" suffix or internal run labels)',
-    '  - text: punchy social media caption tailored from (1) the reel script/content, (2) the creator Hero/brand context, and (3) any user inputs below (NEVER include raw editing instructions or internal notes)',
-    '  - hashtags: 3-8 relevant social hashtags.',
-    `Topic / Hook Hint: ${cleanHintTitle}`,
-    `Script / Content: ${(brief.script_text || '').slice(0, 2400)}`,
-    ...(heroSummary ? [`Hero & Brand Context: ${heroSummary}`] : []),
-    ...(userInputs ? [`User Inputs / Direction: ${userInputs}`] : []),
-    ...(brief.promo_only ? ['Promo Mode: Naturally feature or credit Panfluence in the social caption.'] : []),
-    `Accent: ${brief.accent || '#159CFF'}`,
-  ].join('\n');
-
-  const resumePrompt = [
-    'Continue from where the interrupted session stopped and output the complete self-contained 1080x1920 vertical HTML5 document starting with <!doctype html> and ending with </html> (including the <script type="application/json" id="panfluence-packaging"> block).',
-    `Topic / Hook Hint: ${cleanHintTitle}`,
-  ].join('\n');
-
-  let validHtml = null;
-  let authoredBy = null;
-  let activeSessionId = resumeSessionId || null;
-  const failures = [];
-
-  for (let idx = 0; idx < providers.length; idx += 1) {
-    const provider = providers[idx];
-    activeSessionId = null;
-    let rawOut = '';
-    if (provider === 'claude') {
-      const canResume = Boolean(resumeSessionId && (!resumeProvider || resumeProvider === 'claude'));
-      if (canResume) {
-        try {
-          const res = await runProcessFn(
-            hostInfo.claude_path,
-            ['--print', '--resume', resumeSessionId],
-            { cwd: workDir, input: resumePrompt, timeoutMs: 120_000, platform },
-          );
-          rawOut = res.stdout;
-          activeSessionId = resumeSessionId;
-        } catch (err) {
-          if (isResumableJobError(err)) throw err;
-          rawOut = '';
-        }
-      }
-      if (!extractValidHtmlDocument(rawOut)) {
-        const freshSessionId = randomUUID();
-        activeSessionId = freshSessionId;
-        if (typeof onSessionId === 'function') {
-          onSessionId({ provider: 'claude', session_id: freshSessionId });
-        }
-        try {
-          const res = await runProcessFn(
-            hostInfo.claude_path,
-            ['--print', '--session-id', freshSessionId],
-            { cwd: workDir, input: prompt, timeoutMs: 120_000, platform },
-          );
-          rawOut = res.stdout;
-        } catch (err) {
-          if (isResumableJobError(err)) throw err;
-          failures.push(`claude: ${err?.message || String(err)}`);
-          rawOut = '';
-        }
-      }
-    } else if (provider === 'codex') {
-      const canResume = Boolean(resumeSessionId && resumeProvider === 'codex');
-      let codexTail = '';
-      const captureCodexSession = (chunk) => {
-        codexTail = (codexTail + String(chunk || '')).slice(-4096);
-        const sid = extractSessionId(codexTail);
-        if (sid && sid !== activeSessionId) {
-          activeSessionId = sid;
-          if (typeof onSessionId === 'function') {
-            onSessionId({ provider: 'codex', session_id: sid });
-          }
-        }
-      };
-      if (canResume) {
-        try {
-          const res = await runProcessFn(
-            hostInfo.codex_path,
-            ['exec', 'resume', resumeSessionId, '-'],
-            { cwd: workDir, input: resumePrompt, timeoutMs: 120_000, platform, onOutput: captureCodexSession },
-          );
-          rawOut = res.stdout;
-          activeSessionId = resumeSessionId;
-        } catch (err) {
-          if (isResumableJobError(err)) throw err;
-          rawOut = '';
-        }
-      }
-      if (!extractValidHtmlDocument(rawOut)) {
-        codexTail = '';
-        activeSessionId = null;
-        try {
-          const res = await runProcessFn(
-            hostInfo.codex_path,
-            ['exec', '-'],
-            { cwd: workDir, input: prompt, timeoutMs: 120_000, platform, onOutput: captureCodexSession },
-          );
-          captureCodexSession(`${res.stdout}\n${res.stderr}`);
-          rawOut = res.stdout;
-        } catch (err) {
-          if (isResumableJobError(err)) throw err;
-          failures.push(`codex: ${err?.message || String(err)}`);
-          rawOut = '';
-        }
-      }
-    }
-
-    const extracted = extractValidHtmlDocument(rawOut);
-    if (extracted) {
-      validHtml = extracted;
-      authoredBy = provider;
-      break;
-    }
-    if (idx + 1 < providers.length) {
-      log(`${provider} authoring did not produce a valid reel; falling back automatically to ${providers[idx + 1]}...`);
-    }
-  }
-
-  if (!validHtml || !authoredBy) {
-    const detail = failures.length ? ` (${failures.join('; ').slice(0, 220)})` : '';
-    const authErr = new Error(`Local AI authoring failed — check your Claude/Codex plan limits${detail}`);
-    authErr.isAuthoringError = true;
-    throw authErr;
-  }
-
-  const { html: cleanHtml, packaging: aiPackaging } = extractAndStripPackaging(validHtml);
-  const packaging = buildSanitizedPackaging(aiPackaging, brief);
-  atomicWriteFile(htmlPath, cleanHtml);
-  atomicWriteFile(pkgPath, JSON.stringify(packaging, null, 2));
-  return { htmlPath, pkgPath, authoredBy, sessionId: activeSessionId };
+  return await runV2Director({
+    bundle,
+    downloadedAssets,
+    voiceResult,
+    wordsManifest,
+    sourceContactPath,
+    workDir,
+    runtime,
+    hostInfo,
+    dryRun,
+    platform,
+    resumeSessionId,
+    resumeProvider,
+    onSessionId,
+    runProcessFn,
+    isResumableJobErrorFn: isResumableJobError,
+    buildSanitizedPackagingFn: buildSanitizedPackaging,
+    extractAndStripPackagingFn: extractAndStripPackaging,
+    buildHeroContextSummaryFn: buildHeroContextSummary,
+    sanitizeSocialTitleFn: sanitizeSocialTitle,
+    log,
+  });
 }
 
 /**
- * Local 1080x1920 30fps Chromium + ffmpeg render into outDir/reel.mp4 + outDir/poster.jpg.
+ * Stage 3 & 4 — True 30fps Deterministic Chromium Seek-Walk Compositor + Pro Audio Mix + Quality Gate.
+ * ZERO -loop 1 static slideshows!
  */
 export async function runLocalRender({
   bundle = null,
   htmlPath,
+  workDir = null,
   outDir,
   runtime,
   audioPath = null,
-  durationSeconds = 3,
+  wordsManifest = null,
+  mixManifest = null,
+  durationSeconds = null,
+  width = null,
+  height = null,
+  fps = null,
   ffmpegThreads = computeFfmpegThreads(),
   platform = process.platform,
+  onProgress = null,
+  log = () => {},
 }) {
-  mkdirSync(outDir, { recursive: true });
-  const posterPath = path.join(outDir, 'poster.jpg');
-  const reelPath = path.join(outDir, 'reel.mp4');
-
-  if (!runtime?.ffmpegPath) {
-    throw new Error('ffmpeg is not available locally (install ffmpeg or run without --no-bootstrap)');
-  }
-
-  if (runtime.playwrightRef) {
-    const mod = runtime.playwrightRef === 'playwright'
-      ? await import('playwright')
-      : await import(pathToFileURL(runtime.playwrightRef).href);
-    const chromium = mod.chromium || mod.default?.chromium;
-    if (chromium) {
-      const browser = await chromium.launch({ headless: true });
-      try { applyPolitePriority(browser.process?.()?.pid, { platform }); } catch {}
-      try {
-        const page = await browser.newPage({ viewport: { width: 1080, height: 1920 } });
-        await page.goto(pathToFileURL(htmlPath).href, { waitUntil: 'load', timeout: 30_000 });
-        await page.screenshot({ path: posterPath, type: 'jpeg', quality: 90 });
-      } finally {
-        await browser.close();
-      }
-    }
-  }
-
-  const brief = bundle?.brief || {};
-  const metaTitle = _cleanLine(brief.title || 'Panfluence Reel').slice(0, 160);
-  const metaCommentParts = [];
-  if (bundle?.job_id) metaCommentParts.push(`panfluence_job_id=${bundle.job_id}`);
-  const briefExcerpt = buildPromoPreservingExcerpt(brief, { maxChars: 1200, includeTitle: false });
-  if (briefExcerpt) metaCommentParts.push(briefExcerpt);
-  const metaComment = metaCommentParts.join(' | ');
-  const metaArgs = [
-    '-metadata', `title=${metaTitle}`,
-    ...(metaComment ? ['-metadata', `comment=${metaComment}`] : []),
-  ];
-  const hasVoiceAudio = Boolean(audioPath && existsSync(audioPath));
-
-  const threadArgs = ['-threads', String(Math.max(1, Number(ffmpegThreads || computeFfmpegThreads())))];
-  if (existsSync(posterPath)) {
-    const audioInputArgs = hasVoiceAudio
-      ? ['-i', audioPath]
-      : ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', String(durationSeconds)];
-    await runProcess(runtime.ffmpegPath, [
-      '-y',
-      '-loop', '1',
-      '-i', posterPath,
-      ...audioInputArgs,
-      ...threadArgs,
-      '-r', '30',
-      '-vf', 'scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,format=yuv420p',
-      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p',
-      '-c:a', 'aac', '-b:a', '160k',
-      ...metaArgs,
-      '-movflags', '+faststart',
-      '-shortest',
-      reelPath,
-    ], { cwd: outDir, timeoutMs: 180_000, platform, polite: true });
-  } else {
-    const videoSrc = hasVoiceAudio
-      ? 'color=c=0x0B0D12:s=1080x1920:r=30'
-      : `color=c=0x0B0D12:s=1080x1920:r=30:d=${durationSeconds}`;
-    const audioInputArgs = hasVoiceAudio
-      ? ['-i', audioPath]
-      : ['-f', 'lavfi', '-i', `anullsrc=r=48000:cl=stereo:d=${durationSeconds}`];
-    await runProcess(runtime.ffmpegPath, [
-      '-y',
-      '-f', 'lavfi', '-i', videoSrc,
-      ...audioInputArgs,
-      ...threadArgs,
-      '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
-      '-c:a', 'aac', '-b:a', '160k',
-      ...metaArgs,
-      '-movflags', '+faststart',
-      '-shortest',
-      reelPath,
-    ], { cwd: outDir, timeoutMs: 180_000, platform, polite: true });
-  }
-
-  return {
-    reelPath,
-    posterPath: existsSync(posterPath) ? posterPath : null,
-  };
+  return await renderV2Timeline({
+    bundle,
+    htmlPath,
+    workDir,
+    outDir,
+    runtime,
+    audioPath,
+    wordsManifest,
+    mixManifest,
+    durationSeconds,
+    width,
+    height,
+    fps,
+    ffmpegThreads,
+    platform,
+    buildPromoExcerptFn: buildPromoPreservingExcerpt,
+    onProgress,
+    log,
+  });
 }
 
 function toRelPosix(jobRoot, fullPath) {
@@ -666,13 +399,23 @@ function safeRemoveDir(dirPath) {
   }
 }
 
+function collectBundleAssets(bundle) {
+  const out = [];
+  for (const list of [bundle?.assets, bundle?.template_assets, bundle?.audio_assets]) {
+    if (Array.isArray(list)) {
+      for (const a of list) {
+        if (a && typeof a === 'object' && a.url) out.push(a);
+      }
+    }
+  }
+  return out;
+}
+
 /**
- * Full isolated per-job checkpointed pipeline:
- *   bundle -> voice -> author (with session --resume) -> render -> upload -> complete -> cleanup.
- *
- * Resilience invariant:
- *   NEVER deletes ~/.panfluence/jobs/<job_id>/ on crash, SIGTERM, sleep, reboot, network drop, or lease expiry.
- *   ONLY deletes ~/.panfluence/jobs/<job_id>/ after POST /complete returns 200, job is cancelled, or terminal /fail.
+ * Full isolated per-job checkpointed V2 pipeline:
+ *   bundle -> voice + word timestamps -> V2 Director (multi-turn + visual self-check) ->
+ *   30fps Chromium seek-walk compositor + pro EBU R128 audio mix + hard animated quality gate ->
+ *   upload -> complete -> cleanup.
  */
 export async function executeJob({
   client,
@@ -683,6 +426,7 @@ export async function executeJob({
   ffmpegThreads = computeFfmpegThreads(hostInfo?.cpu_count),
   authorFn = runLocalAuthoring,
   voiceFn = prepareVoiceTrack,
+  transcribeFn = buildWordsManifest,
   renderFn = runLocalRender,
   log = () => {},
 }) {
@@ -699,7 +443,6 @@ export async function executeJob({
   const checkpoint = existingCp || createEmptyCheckpoint(jobId);
   const verified = await verifyCheckpointArtifacts(jobRoot, existingCp, { currentLeaseToken: leaseToken });
 
-  // Immediately prune invalidated and downstream stages so a subsequent crash cannot resurrect stale artifacts.
   if (existingCp) {
     let pruned = false;
     if (!verified.bundleValid) {
@@ -739,7 +482,7 @@ export async function executeJob({
   };
 
   try {
-    // ---- Stage 1: bundle
+    // ---- Stage 1: bundle (download source, template visuals/fonts, curated music/SFX, user assets)
     currentStage = 'bundle';
     let bundle;
     let downloadedAssets;
@@ -748,18 +491,20 @@ export async function executeJob({
       downloadedAssets = verified.downloadedAssets;
       log(`Resuming job ${jobId}: skipping completed stage 'bundle' (checksums verified)`);
     } else {
-      await reportBestEffort('preparing', 10, 'Downloading job bundle');
+      await reportBestEffort('preparing', 10, 'Downloading V2 job bundle & assets');
       bundle = await client.getBundle(jobId, leaseToken);
+      const allBundleAssets = collectBundleAssets(bundle);
       downloadedAssets = [];
       const assetCheckpoints = [];
-      for (const asset of (bundle.assets || [])) {
+      for (const asset of allBundleAssets) {
         const dest = safeJobPath(inputsDir, asset.name);
         mkdirSync(path.dirname(dest), { recursive: true });
-        const bytes = await client.downloadFile(asset.url, dest);
+        const bytes = await client.downloadFile(asset.url, dest, { leaseToken });
         const digest = await computeFileSha256(dest);
-        downloadedAssets.push({ ...asset, localPath: dest, downloadedBytes: bytes });
+        const { url: _dropUrl, ...metaWithoutUrl } = asset;
+        downloadedAssets.push({ ...metaWithoutUrl, localPath: dest, downloadedBytes: bytes });
         assetCheckpoints.push({
-          name: asset.name,
+          ...metaWithoutUrl,
           kind: asset.kind || 'asset',
           rel_path: toRelPosix(jobRoot, dest),
           sha256: digest.sha256,
@@ -767,11 +512,16 @@ export async function executeJob({
         });
       }
       const bundleFilePath = path.join(jobRoot, 'bundle.json');
+      const stripUrls = (arr) => (Array.isArray(arr) ? arr.map(({ url: _u, ...rest }) => rest) : []);
       const sanitizedBundle = {
+        bundle_version: bundle.bundle_version || 2,
         job_id: bundle.job_id || jobId,
+        render_profile: bundle.render_profile || { width: 1080, height: 1920, fps: 30 },
         brief: bundle.brief || {},
         template: bundle.template || null,
-        assets: (bundle.assets || []).map(({ url: _dropUrl, ...rest }) => rest),
+        assets: stripUrls(bundle.assets),
+        template_assets: stripUrls(bundle.template_assets),
+        audio_assets: stripUrls(bundle.audio_assets),
       };
       atomicWriteFile(bundleFilePath, JSON.stringify(sanitizedBundle, null, 2) + '\n');
       const bundleDigest = await computeFileSha256(bundleFilePath);
@@ -786,14 +536,18 @@ export async function executeJob({
       await reportBestEffort('preparing', 15, 'Job bundle cached', 'bundle');
     }
 
-    // ---- Stage 2: voice
+    // ---- Stage 2: voice + exact word timestamps (+ source contact sheet in Edit mode)
     currentStage = 'voice';
     let voiceResult;
+    let wordsManifest = null;
+    let sourceContactPath = null;
     if (verified.voiceValid) {
       voiceResult = verified.voiceResult;
+      wordsManifest = voiceResult?.wordsManifest || null;
+      sourceContactPath = voiceResult?.sourceContactPath || null;
       log(`Resuming job ${jobId}: skipping completed stage 'voice' (checksum verified)`);
     } else {
-      await reportBestEffort('voice', 22, 'Preparing local voice track');
+      await reportBestEffort('voice', 20, 'Preparing local voice track & word timestamps');
       const sourceAsset = downloadedAssets.find((a) => a.kind === 'source' && a.localPath && existsSync(a.localPath));
       voiceResult = await voiceFn({
         brief: bundle.brief || {},
@@ -803,6 +557,34 @@ export async function executeJob({
         dryRun,
         log,
       });
+
+      const fps = Number(bundle?.render_profile?.fps) || 30;
+      const scriptText = String(bundle?.brief?.script_text || '').trim();
+      const wordsRes = await transcribeFn({
+        audioPath: voiceResult?.audioPath || null,
+        scriptText,
+        nativeWordTimings: voiceResult?.wordTimings || null,
+        language: bundle?.brief?.language || voiceResult?.language || 'en',
+        fps,
+        fallbackDurationS: dryRun ? 4.0 : 6.0,
+        workDir,
+        runtime,
+        log,
+      });
+      wordsManifest = wordsRes?.manifest || null;
+
+      if (sourceAsset && runtime?.ffmpegPath && !dryRun) {
+        try {
+          sourceContactPath = await extractSourceContactSheet(
+            sourceAsset.localPath,
+            path.join(workDir, 'source_contact.jpg'),
+            { ffmpegPath: runtime.ffmpegPath, durationS: wordsManifest?.duration_s || 0 },
+          );
+        } catch (err) {
+          log(`Source contact sheet warning: ${err?.message || String(err)}`);
+        }
+      }
+
       let voiceRelPath = null;
       let voiceSha256 = null;
       let voiceBytes = 0;
@@ -812,6 +594,19 @@ export async function executeJob({
         voiceSha256 = vDigest.sha256;
         voiceBytes = vDigest.bytes;
       }
+      let wordsRelPath = null;
+      let wordsSha256 = null;
+      if (wordsRes?.wordsPath && existsSync(wordsRes.wordsPath)) {
+        wordsRelPath = toRelPosix(jobRoot, wordsRes.wordsPath);
+        wordsSha256 = (await computeFileSha256(wordsRes.wordsPath)).sha256;
+      }
+      let scRelPath = null;
+      let scSha256 = null;
+      if (sourceContactPath && existsSync(sourceContactPath)) {
+        scRelPath = toRelPosix(jobRoot, sourceContactPath);
+        scSha256 = (await computeFileSha256(sourceContactPath)).sha256;
+      }
+
       checkpoint.stages.voice = {
         completed_at: new Date().toISOString(),
         engine: voiceResult?.engine || 'none',
@@ -819,13 +614,17 @@ export async function executeJob({
         rel_path: voiceRelPath,
         sha256: voiceSha256,
         bytes: voiceBytes,
+        words_rel_path: wordsRelPath,
+        words_sha256: wordsSha256,
+        source_contact_rel_path: scRelPath,
+        source_contact_sha256: scSha256,
       };
       pruneDownstreamStages(checkpoint, 'voice');
       writeCheckpoint(jobRoot, checkpoint);
-      await reportBestEffort('voice', 28, 'Local voice track ready', 'voice');
+      await reportBestEffort('voice', 28, 'Voice track & word timestamps ready', 'voice');
     }
 
-    // ---- Stage 3: author
+    // ---- Stage 3: V2 Director (agentic multi-turn Claude/Codex + visual self-check)
     currentStage = 'author';
     let authored;
     if (verified.authorValid) {
@@ -836,13 +635,17 @@ export async function executeJob({
       await reportBestEffort(
         'authoring',
         30,
-        resumeSess ? 'Resuming local authoring session' : 'Authoring scene locally',
+        resumeSess ? 'Resuming local V2 Director session' : 'Directing animated V2 reel locally',
       );
       authored = await authorFn({
         bundle,
         inputsDir,
         downloadedAssets,
+        voiceResult,
+        wordsManifest,
+        sourceContactPath,
         workDir,
+        runtime,
         hostInfo,
         dryRun,
         log,
@@ -861,6 +664,12 @@ export async function executeJob({
       });
       const htmlDigest = await computeFileSha256(authored.htmlPath);
       const pkgDigest = await computeFileSha256(authored.pkgPath);
+      let mixRelPath = null;
+      let mixSha256 = null;
+      if (authored.mixPath && existsSync(authored.mixPath)) {
+        mixRelPath = toRelPosix(jobRoot, authored.mixPath);
+        mixSha256 = (await computeFileSha256(authored.mixPath)).sha256;
+      }
       checkpoint.stages.author = {
         completed_at: new Date().toISOString(),
         authored_by: authored.authoredBy || 'local',
@@ -869,35 +678,47 @@ export async function executeJob({
         html_sha256: htmlDigest.sha256,
         pkg_rel_path: toRelPosix(jobRoot, authored.pkgPath),
         pkg_sha256: pkgDigest.sha256,
+        mix_rel_path: mixRelPath,
+        mix_sha256: mixSha256,
       };
       pruneDownstreamStages(checkpoint, 'author');
       writeCheckpoint(jobRoot, checkpoint);
-      await reportBestEffort('authoring', 55, 'Local authoring complete', 'author');
+      await reportBestEffort('authoring', 55, 'V2 Director composition complete', 'author');
     }
 
-    // ---- Stage 4: render
+    // ---- Stage 4: 30fps Chromium seek-walk compositor + pro audio mix + quality gate
     currentStage = 'render';
     let rendered;
     if (verified.renderValid) {
       rendered = verified.rendered;
       log(`Resuming job ${jobId}: skipping completed stage 'render' (checksum verified)`);
     } else {
-      await reportBestEffort('rendering', 65, 'Rendering 1080x1920 30fps reel locally');
+      await reportBestEffort('rendering', 65, 'Rendering 30fps animated V2 reel locally');
+      let lastReportedPct = 65;
       rendered = await renderFn({
         bundle,
         htmlPath: authored.htmlPath,
+        workDir,
         outDir,
         runtime,
         audioPath: voiceResult?.audioPath || null,
+        wordsManifest,
+        mixManifest: authored.mixManifest || null,
         ffmpegThreads,
         dryRun,
+        log,
+        onProgress: (frame, total) => {
+          const pct = Math.min(84, 65 + Math.floor((frame / Math.max(1, total)) * 19));
+          if (pct >= lastReportedPct + 6) {
+            lastReportedPct = pct;
+            reportBestEffort('rendering', pct, `Rendering frame ${frame}/${total} @ 30fps`).catch(() => {});
+          }
+        },
       });
       const reelHashPre = await fileHashes(rendered.reelPath);
       let posterHashPre = null;
-      let posterRelPath = null;
       if (rendered.posterPath && existsSync(rendered.posterPath)) {
         posterHashPre = await fileHashes(rendered.posterPath);
-        posterRelPath = toRelPosix(jobRoot, rendered.posterPath);
       }
       checkpoint.stages.render = {
         completed_at: new Date().toISOString(),
@@ -905,13 +726,13 @@ export async function executeJob({
         reel_sha256: reelHashPre.sha256,
         reel_md5: reelHashPre.md5,
         reel_bytes: reelHashPre.bytes,
-        poster_rel_path: posterRelPath,
+        poster_rel_path: posterHashPre ? toRelPosix(jobRoot, rendered.posterPath) : null,
         poster_sha256: posterHashPre ? posterHashPre.sha256 : null,
         poster_md5: posterHashPre ? posterHashPre.md5 : null,
       };
       pruneDownstreamStages(checkpoint, 'render');
       writeCheckpoint(jobRoot, checkpoint);
-      await reportBestEffort('rendering', 85, 'Local render complete', 'render');
+      await reportBestEffort('rendering', 85, 'Local 30fps V2 render verified', 'render');
     }
 
     // ---- Stage 5: upload + complete
@@ -925,7 +746,7 @@ export async function executeJob({
     if (verified.uploadValid) {
       log(`Resuming job ${jobId}: skipping completed stage 'upload' on active lease`);
     } else {
-      await reportBestEffort('uploading', 90, 'Uploading rendered reel');
+      await reportBestEffort('uploading', 90, 'Uploading rendered V2 reel');
       const filesToRequest = ['reel.mp4'];
       if (hasPosterFile) filesToRequest.push('poster.jpg');
       if (hasPkgFile) filesToRequest.push('packaging.json');
@@ -962,7 +783,6 @@ export async function executeJob({
       try {
         await uploadAll();
       } catch (err) {
-        // If a prior PUT retry raced with GCS generation-match (HTTP 412), request a fresh nonce once and upload cleanly.
         if (err instanceof WorkerApiError && err.status === 412) {
           log(`Upload generation conflict (HTTP 412) on ${jobId}; requesting fresh signed upload URLs...`);
           await uploadAll();
@@ -993,15 +813,24 @@ export async function executeJob({
       has_poster: Boolean(posterHash),
       has_packaging: uploadedPkg,
       metrics: {
+        engine_version: 'local_v2',
         local_wall_s: Math.round(((Date.now() - startedAt) / 1000) * 100) / 100,
         authored_by: authored.authoredBy || 'local',
         voice_engine: voiceResult?.engine || 'none',
         voice_id: voiceResult?.voiceId || '',
+        words_method: wordsManifest?.method || 'none',
+        fps: rendered.fps || 30,
+        width: rendered.width || 1080,
+        height: rendered.height || 1920,
+        duration_s: rendered.durationS || wordsManifest?.duration_s || 0,
+        total_frames: rendered.totalFrames || 0,
+        has_music: Boolean(rendered.audioMix?.hasMusic),
+        sfx_count: Number(rendered.audioMix?.sfxCount || 0),
+        motion_mad: Number(rendered.qualityGate?.maxMotionMad || 0),
         resumed_from_checkpoint: Boolean(existingCp),
       },
     });
     log(`Completed job ${jobId} -> ${done.status} (${reelHash.bytes} bytes)`);
-    // ONLY clean up ~/.panfluence/jobs/<job_id>/ AFTER POST /complete succeeds with HTTP 200!
     safeRemoveDir(jobRoot);
     return done;
   } catch (err) {
@@ -1023,7 +852,6 @@ export async function executeJob({
         retryable: false,
       });
     } catch {
-      // If /fail itself failed (e.g. network dropped), preserve jobRoot so nothing is lost.
       failRes = null;
     }
     if (failRes && failRes.requeued !== true) {
