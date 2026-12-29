@@ -19,6 +19,7 @@ import {
   WorkerApiError,
 } from './client.mjs';
 import { safeJobPath, spawnTool } from './platform.mjs';
+import { applyPolitePriority, computeFfmpegThreads } from './resources.mjs';
 import { prepareVoiceTrack } from './voice.mjs';
 
 export async function fileHashes(filePath) {
@@ -134,11 +135,12 @@ function defaultSceneHtml(bundle) {
 </html>`;
 }
 
-function runProcess(cmdPath, args, { cwd, input = null, timeoutMs = 180_000, platform = process.platform, onOutput = null } = {}) {
+function runProcess(cmdPath, args, { cwd, input = null, timeoutMs = 180_000, platform = process.platform, polite = false, onOutput = null } = {}) {
   return new Promise((resolve, reject) => {
     const child = spawnTool(cmdPath, args, {
       cwd,
       platform,
+      polite,
       stdio: [input !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'],
     });
     let stdout = '';
@@ -341,6 +343,7 @@ export async function runLocalRender({
   runtime,
   audioPath = null,
   durationSeconds = 3,
+  ffmpegThreads = computeFfmpegThreads(),
   platform = process.platform,
 }) {
   mkdirSync(outDir, { recursive: true });
@@ -358,6 +361,7 @@ export async function runLocalRender({
     const chromium = mod.chromium || mod.default?.chromium;
     if (chromium) {
       const browser = await chromium.launch({ headless: true });
+      try { applyPolitePriority(browser.process?.()?.pid, { platform }); } catch {}
       try {
         const page = await browser.newPage({ viewport: { width: 1080, height: 1920 } });
         await page.goto(pathToFileURL(htmlPath).href, { waitUntil: 'load', timeout: 30_000 });
@@ -381,12 +385,14 @@ export async function runLocalRender({
   ];
   const hasVoiceAudio = Boolean(audioPath && existsSync(audioPath));
 
+  const threadArgs = ['-threads', String(Math.max(1, Number(ffmpegThreads || computeFfmpegThreads())))];
   if (existsSync(posterPath)) {
     const audioInputArgs = hasVoiceAudio
       ? ['-i', audioPath]
       : ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', String(durationSeconds)];
     await runProcess(runtime.ffmpegPath, [
       '-y',
+      ...threadArgs,
       '-loop', '1',
       '-i', posterPath,
       ...audioInputArgs,
@@ -398,7 +404,7 @@ export async function runLocalRender({
       '-movflags', '+faststart',
       '-shortest',
       reelPath,
-    ], { cwd: outDir, timeoutMs: 180_000, platform });
+    ], { cwd: outDir, timeoutMs: 180_000, platform, polite: true });
   } else {
     const videoSrc = hasVoiceAudio
       ? 'color=c=0x0B0D12:s=1080x1920:r=30'
@@ -408,6 +414,7 @@ export async function runLocalRender({
       : ['-f', 'lavfi', '-i', `anullsrc=r=48000:cl=stereo:d=${durationSeconds}`];
     await runProcess(runtime.ffmpegPath, [
       '-y',
+      ...threadArgs,
       '-f', 'lavfi', '-i', videoSrc,
       ...audioInputArgs,
       '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
@@ -416,7 +423,7 @@ export async function runLocalRender({
       '-movflags', '+faststart',
       '-shortest',
       reelPath,
-    ], { cwd: outDir, timeoutMs: 180_000, platform });
+    ], { cwd: outDir, timeoutMs: 180_000, platform, polite: true });
   }
 
   return {
@@ -453,6 +460,7 @@ export async function executeJob({
   runtime,
   hostInfo,
   dryRun = false,
+  ffmpegThreads = computeFfmpegThreads(hostInfo?.cpu_count),
   authorFn = runLocalAuthoring,
   voiceFn = prepareVoiceTrack,
   renderFn = runLocalRender,

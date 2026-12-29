@@ -4,6 +4,7 @@ import https from 'node:https';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { modelsDir, panfluenceHome, runtimeDir, spawnTool } from './platform.mjs';
+import { computeFfmpegThreads } from './resources.mjs';
 
 export const KOKORO_MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
 export const KOKORO_DEFAULT_DTYPE = 'q8';
@@ -747,10 +748,12 @@ function buildEdgeSsml({ text, voice, rate = '+0%', pitch = '+0Hz' }) {
 }
 
 function runFfmpeg(ffmpegPath, args, { cwd, platform = process.platform, timeoutMs = 120_000 } = {}) {
+  const fullArgs = args.includes('-threads') ? args : ['-threads', String(computeFfmpegThreads()), ...args];
   return new Promise((resolve, reject) => {
-    const child = spawnTool(ffmpegPath, args, {
+    const child = spawnTool(ffmpegPath, fullArgs, {
       cwd,
       platform,
+      polite: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stderr = '';

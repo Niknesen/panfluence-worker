@@ -1,12 +1,23 @@
-import { execFile as execFileCb } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { execFile as execFileCb, spawn } from 'node:child_process';
+import {
+  chmodSync,
+  closeSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { atomicWriteFile, listResumableJobIds } from './checkpoint.mjs';
 import { DEFAULT_API_URL, DEFAULT_LEASE_TTL_S, DEFAULT_POLL_MS, redactToken } from './cli.mjs';
-import { jobsDir, panfluenceHome } from './platform.mjs';
+import { heartbeatFilePath, jobsDir, panfluenceHome, pidFilePath, workerLogPath } from './platform.mjs';
+import { computeMaxConcurrentRenders, MAX_CONCURRENT_RENDERS, MIN_CONCURRENT_RENDERS } from './resources.mjs';
 
 const execFileAsync = promisify(execFileCb);
 
@@ -19,8 +30,27 @@ export function configFilePath(home = panfluenceHome()) {
   return path.join(home, 'config.json');
 }
 
+export function runWorkerShPath(home = panfluenceHome()) {
+  return path.join(home, 'run-worker.sh');
+}
+
+export function runWorkerCmdPath(home = panfluenceHome()) {
+  return path.join(home, 'run-worker.cmd');
+}
+
+export function desktopLauncherMarkerPath(home = panfluenceHome()) {
+  return path.join(home, '.desktop-launcher-created');
+}
+
 export function defaultEntryPath() {
   return path.resolve(fileURLToPath(new URL('../bin/panfluence-worker.mjs', import.meta.url)));
+}
+
+export function desktopLauncherPath({ homedir = os.homedir(), platform = process.platform } = {}) {
+  const desktop = path.join(homedir, 'Desktop');
+  if (platform === 'darwin') return path.join(desktop, 'Panfluence Worker.command');
+  if (platform === 'win32') return path.join(desktop, 'Panfluence Worker.cmd');
+  return null;
 }
 
 function assertNoControlChars(value, label) {
@@ -36,6 +66,11 @@ function escapeXml(value) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&apos;');
+}
+
+function quotePosixSh(value) {
+  assertNoControlChars(value, 'POSIX shell argument');
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
 }
 
 function escapeCmdBatch(value) {
@@ -63,6 +98,24 @@ function quoteSystemdArg(value) {
   return `"${escaped}"`;
 }
 
+function buildMacPath({ nodePath = process.execPath, homedir = os.homedir() } = {}) {
+  const nodeDir = nodePath ? path.dirname(nodePath) : null;
+  const pathCandidates = [
+    nodeDir,
+    homedir ? path.join(homedir, '.nvm', 'current', 'bin') : null,
+    homedir ? path.join(homedir, '.local', 'bin') : null,
+    homedir ? path.join(homedir, '.npm-global', 'bin') : null,
+    '/opt/homebrew/bin',
+    '/opt/homebrew/sbin',
+    '/usr/local/bin',
+    '/usr/bin',
+    '/bin',
+    '/usr/sbin',
+    '/sbin',
+  ].filter((p) => p && !/[\r\n\0:]/.test(p));
+  return [...new Set(pathCandidates)].join(':');
+}
+
 export function readWorkerConfig({ home = panfluenceHome(), filePath = null } = {}) {
   const target = filePath ? path.resolve(filePath) : configFilePath(home);
   if (!existsSync(target)) return null;
@@ -70,6 +123,10 @@ export function readWorkerConfig({ home = panfluenceHome(), filePath = null } = 
     const raw = JSON.parse(readFileSync(target, 'utf8'));
     if (!raw || typeof raw !== 'object') return null;
     if (typeof raw.token !== 'string' || !raw.token.trim()) return null;
+    const rawMaxRenders = raw.maxRenders !== undefined && raw.maxRenders !== null ? Number(raw.maxRenders) : null;
+    const maxRenders = Number.isInteger(rawMaxRenders) && rawMaxRenders >= MIN_CONCURRENT_RENDERS && rawMaxRenders <= MAX_CONCURRENT_RENDERS
+      ? rawMaxRenders
+      : null;
     return {
       version: raw.version || CONFIG_VERSION,
       apiUrl: String(raw.apiUrl || DEFAULT_API_URL).trim().replace(/\/+$/, ''),
@@ -77,6 +134,7 @@ export function readWorkerConfig({ home = panfluenceHome(), filePath = null } = 
       machineName: typeof raw.machineName === 'string' ? raw.machineName.trim() : '',
       pollMs: Number.isFinite(Number(raw.pollMs)) ? Number(raw.pollMs) : DEFAULT_POLL_MS,
       leaseTtlS: Number.isFinite(Number(raw.leaseTtlS)) ? Number(raw.leaseTtlS) : DEFAULT_LEASE_TTL_S,
+      maxRenders,
       bootstrap: raw.bootstrap !== false,
       updatedAt: raw.updatedAt || null,
     };
@@ -92,6 +150,7 @@ export function saveWorkerConfig(
     machineName = '',
     pollMs = DEFAULT_POLL_MS,
     leaseTtlS = DEFAULT_LEASE_TTL_S,
+    maxRenders = null,
     bootstrap = true,
   },
   { home = panfluenceHome(), filePath = null, platform = process.platform } = {},
@@ -111,6 +170,11 @@ export function saveWorkerConfig(
   if (platform !== 'win32') {
     try { chmodSync(dir, 0o700); } catch {}
   }
+  const cleanMaxRenders = Number.isInteger(Number(maxRenders))
+    && Number(maxRenders) >= MIN_CONCURRENT_RENDERS
+    && Number(maxRenders) <= MAX_CONCURRENT_RENDERS
+    ? Number(maxRenders)
+    : null;
   const payload = {
     version: CONFIG_VERSION,
     apiUrl: cleanApi,
@@ -118,6 +182,7 @@ export function saveWorkerConfig(
     machineName: String(machineName || '').trim().slice(0, 120),
     pollMs: Number.isFinite(Number(pollMs)) ? Number(pollMs) : DEFAULT_POLL_MS,
     leaseTtlS: Number.isFinite(Number(leaseTtlS)) ? Number(leaseTtlS) : DEFAULT_LEASE_TTL_S,
+    ...(cleanMaxRenders !== null ? { maxRenders: cleanMaxRenders } : {}),
     bootstrap: Boolean(bootstrap),
     updatedAt: new Date().toISOString(),
   };
@@ -147,72 +212,65 @@ export function linuxSystemdUnitPath(xdgConfigHome = process.env.XDG_CONFIG_HOME
 }
 
 /**
- * Render macOS LaunchAgent plist XML.
- * SECURITY: Never embeds raw worker token in ProgramArguments (reads ~/.panfluence/config.json at runtime).
+ * Copy bin/, src/, package.json into ~/.panfluence/worker-app/ so background services
+ * never break if an ephemeral `npx` cache directory is pruned later.
  */
-export function renderMacPlist({
+export function stageWorkerApp({ home = panfluenceHome(), entryPath = defaultEntryPath() } = {}) {
+  try {
+    const pkgRoot = path.resolve(path.dirname(entryPath), '..');
+    const pkgJson = path.join(pkgRoot, 'package.json');
+    const srcDir = path.join(pkgRoot, 'src');
+    const binDir = path.join(pkgRoot, 'bin');
+    if (!existsSync(pkgJson) || !existsSync(srcDir) || !existsSync(binDir)) {
+      return entryPath;
+    }
+    const destRoot = path.join(home, 'worker-app');
+    if (path.resolve(pkgRoot) === path.resolve(destRoot)) {
+      return entryPath;
+    }
+    mkdirSync(destRoot, { recursive: true });
+    cpSync(pkgJson, path.join(destRoot, 'package.json'), { force: true });
+    cpSync(binDir, path.join(destRoot, 'bin'), { recursive: true, force: true });
+    cpSync(srcDir, path.join(destRoot, 'src'), { recursive: true, force: true });
+    const stagedEntry = path.join(destRoot, 'bin', path.basename(entryPath));
+    return existsSync(stagedEntry) ? stagedEntry : entryPath;
+  } catch {
+    return entryPath;
+  }
+}
+
+/**
+ * Self-contained POSIX runner wrapper (~/.panfluence/run-worker.sh).
+ * Pins the resolved `node` binary path (critical for macOS launchd which has minimal PATH without nvm/homebrew).
+ * SECURITY: Never embeds the worker token; reads ~/.panfluence/config.json at runtime.
+ */
+export function renderRunWorkerSh({
   nodePath = process.execPath,
   entryPath = defaultEntryPath(),
   cfgPath,
-  logsDir,
   homedir = os.homedir(),
   extraArgs = [],
 }) {
   assertNoControlChars(nodePath, 'nodePath');
   assertNoControlChars(entryPath, 'entryPath');
   assertNoControlChars(cfgPath, 'cfgPath');
-  assertNoControlChars(logsDir, 'logsDir');
-  const args = [nodePath, entryPath, '--config', cfgPath, ...extraArgs];
-  for (const a of args) assertNoControlChars(a, 'plist argument');
-  const argLines = args.map((a) => `    <string>${escapeXml(a)}</string>`).join('\n');
-  const stdoutLog = path.join(logsDir, 'worker.stdout.log');
-  const stderrLog = path.join(logsDir, 'worker.stderr.log');
-  const pathCandidates = [
-    path.dirname(nodePath),
-    homedir ? path.join(homedir, '.local', 'bin') : null,
-    homedir ? path.join(homedir, '.npm-global', 'bin') : null,
-    '/opt/homebrew/bin',
-    '/usr/local/bin',
-    '/usr/bin',
-    '/bin',
-    '/usr/sbin',
-    '/sbin',
-  ].filter((p) => p && !/[\r\n\0:]/.test(p));
-  const macPath = [...new Set(pathCandidates)].join(':');
+  const fullPath = buildMacPath({ nodePath, homedir });
+  const args = [entryPath, '--foreground', '--config', cfgPath, ...extraArgs];
+  for (const a of args) assertNoControlChars(a, 'runner argument');
   return [
-    '<?xml version="1.0" encoding="UTF-8"?>',
-    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
-    '<plist version="1.0">',
-    '<dict>',
-    '  <key>Label</key>',
-    `  <string>${escapeXml(LAUNCHD_LABEL)}</string>`,
-    '  <key>ProgramArguments</key>',
-    '  <array>',
-    argLines,
-    '  </array>',
-    '  <key>RunAtLoad</key>',
-    '  <true/>',
-    '  <key>KeepAlive</key>',
-    '  <true/>',
-    '  <key>ThrottleInterval</key>',
-    '  <integer>10</integer>',
-    '  <key>ProcessType</key>',
-    '  <string>Background</string>',
-    '  <key>StandardOutPath</key>',
-    `  <string>${escapeXml(stdoutLog)}</string>`,
-    '  <key>StandardErrorPath</key>',
-    `  <string>${escapeXml(stderrLog)}</string>`,
-    '  <key>EnvironmentVariables</key>',
-    '  <dict>',
-    '    <key>PATH</key>',
-    `    <string>${escapeXml(macPath)}</string>`,
-    '  </dict>',
-    '</dict>',
-    '</plist>',
+    '#!/bin/sh',
+    '# Panfluence local worker background runner (auto-generated; token is read from config.json)',
+    `export PATH=${quotePosixSh(fullPath)}`,
+    'export PANFLUENCE_BACKGROUND_SERVICE=1',
+    `exec ${quotePosixSh(nodePath)} ${args.map(quotePosixSh).join(' ')}`,
     '',
   ].join('\n');
 }
 
+/**
+ * Self-contained Windows runner wrapper (%USERPROFILE%\.panfluence\run-worker.cmd).
+ * Pins the resolved `node.exe` path and runs in foreground mode inside the hidden background host.
+ */
 export function renderWindowsLauncherCmd({
   nodePath = process.execPath,
   entryPath = defaultEntryPath(),
@@ -220,7 +278,7 @@ export function renderWindowsLauncherCmd({
   logFile,
   extraArgs = [],
 }) {
-  const args = [entryPath, '--config', cfgPath, ...extraArgs]
+  const args = [entryPath, '--foreground', '--config', cfgPath, ...extraArgs]
     .map((a) => `"${escapeCmdBatch(a)}"`)
     .join(' ');
   const nodeEsc = escapeCmdBatch(nodePath);
@@ -228,6 +286,7 @@ export function renderWindowsLauncherCmd({
   return [
     '@echo off',
     'setlocal',
+    'set PANFLUENCE_BACKGROUND_SERVICE=1',
     ':loop',
     `"${nodeEsc}" ${args} >> "${logEsc}" 2>&1`,
     'if %ERRORLEVEL% EQU 0 goto :eof',
@@ -246,16 +305,93 @@ export function renderWindowsLauncherVbs({ cmdPath }) {
   ].join('\r\n');
 }
 
+/**
+ * Render macOS LaunchAgent plist XML.
+ * - RunAtLoad: true
+ * - KeepAlive: { SuccessfulExit: false, NetworkState: true }
+ * - StandardOutPath/StandardErrorPath -> ~/.panfluence/worker.log
+ * - Pins clean PATH including resolved node dir, nvm, homebrew, /usr/local/bin.
+ * SECURITY: Never embeds raw worker token in ProgramArguments (reads ~/.panfluence/config.json at runtime).
+ */
+export function renderMacPlist({
+  nodePath = process.execPath,
+  entryPath = defaultEntryPath(),
+  runWorkerSh = null,
+  cfgPath,
+  logsDir = null,
+  logFile = null,
+  homedir = os.homedir(),
+  extraArgs = [],
+}) {
+  assertNoControlChars(nodePath, 'nodePath');
+  assertNoControlChars(entryPath, 'entryPath');
+  assertNoControlChars(cfgPath, 'cfgPath');
+  const resolvedLogFile = logFile || (logsDir ? path.join(logsDir, 'worker.log') : workerLogPath(path.dirname(cfgPath)));
+  assertNoControlChars(resolvedLogFile, 'logFile');
+
+  const args = runWorkerSh
+    ? [runWorkerSh]
+    : [nodePath, entryPath, '--foreground', '--config', cfgPath, ...extraArgs];
+  for (const a of args) assertNoControlChars(a, 'plist argument');
+  const argLines = args.map((a) => `    <string>${escapeXml(a)}</string>`).join('\n');
+  const macPath = buildMacPath({ nodePath, homedir });
+
+  return [
+    '<?xml version="1.0" encoding="UTF-8"?>',
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+    '<plist version="1.0">',
+    '<dict>',
+    '  <key>Label</key>',
+    `  <string>${escapeXml(LAUNCHD_LABEL)}</string>`,
+    '  <key>ProgramArguments</key>',
+    '  <array>',
+    argLines,
+    '  </array>',
+    '  <key>RunAtLoad</key>',
+    '  <true/>',
+    '  <key>KeepAlive</key>',
+    '  <dict>',
+    '    <key>SuccessfulExit</key>',
+    '    <false/>',
+    '    <key>NetworkState</key>',
+    '    <true/>',
+    '  </dict>',
+    '  <key>ThrottleInterval</key>',
+    '  <integer>10</integer>',
+    '  <key>ProcessType</key>',
+    '  <string>Background</string>',
+    '  <key>StandardOutPath</key>',
+    `  <string>${escapeXml(resolvedLogFile)}</string>`,
+    '  <key>StandardErrorPath</key>',
+    `  <string>${escapeXml(resolvedLogFile)}</string>`,
+    '  <key>EnvironmentVariables</key>',
+    '  <dict>',
+    '    <key>PATH</key>',
+    `    <string>${escapeXml(macPath)}</string>`,
+    '    <key>PANFLUENCE_BACKGROUND_SERVICE</key>',
+    '    <string>1</string>',
+    '  </dict>',
+    '</dict>',
+    '</plist>',
+    '',
+  ].join('\n');
+}
+
 export function renderLinuxSystemdUnit({
   nodePath = process.execPath,
   entryPath = defaultEntryPath(),
+  runWorkerSh = null,
   cfgPath,
-  logsDir,
+  logsDir = null,
+  logFile = null,
   extraArgs = [],
 }) {
-  const execParts = [nodePath, entryPath, '--config', cfgPath, ...extraArgs].map(quoteSystemdArg).join(' ');
-  const stdoutLog = escapeSystemdSpecifiers(path.join(logsDir, 'worker.stdout.log'));
-  const stderrLog = escapeSystemdSpecifiers(path.join(logsDir, 'worker.stderr.log'));
+  const execParts = runWorkerSh
+    ? quoteSystemdArg(runWorkerSh)
+    : [nodePath, entryPath, '--foreground', '--config', cfgPath, ...extraArgs].map(quoteSystemdArg).join(' ');
+  const resolvedLog = escapeSystemdSpecifiers(
+    logFile || (logsDir ? path.join(logsDir, 'worker.log') : workerLogPath(path.dirname(cfgPath))),
+  );
   return [
     '[Unit]',
     'Description=Panfluence Local Worker',
@@ -264,16 +400,206 @@ export function renderLinuxSystemdUnit({
     '',
     '[Service]',
     'Type=simple',
+    'Environment=PANFLUENCE_BACKGROUND_SERVICE=1',
     `ExecStart=${execParts}`,
-    'Restart=always',
+    'Restart=on-failure',
     'RestartSec=10',
-    `StandardOutput=append:${stdoutLog}`,
-    `StandardError=append:${stderrLog}`,
+    `StandardOutput=append:${resolvedLog}`,
+    `StandardError=append:${resolvedLog}`,
     '',
     '[Install]',
     'WantedBy=default.target',
     '',
   ].join('\n');
+}
+
+/**
+ * 1-click macOS Desktop launcher (~/Desktop/Panfluence Worker.command).
+ * Created locally by the worker so macOS Gatekeeper NEVER quarantines it!
+ */
+export function renderMacDesktopLauncher({
+  nodePath = process.execPath,
+  entryPath = defaultEntryPath(),
+  cfgPath,
+  plistPath,
+  homedir = os.homedir(),
+}) {
+  assertNoControlChars(nodePath, 'nodePath');
+  assertNoControlChars(entryPath, 'entryPath');
+  assertNoControlChars(cfgPath, 'cfgPath');
+  assertNoControlChars(plistPath, 'plistPath');
+  const macPath = buildMacPath({ nodePath, homedir });
+  return [
+    '#!/bin/sh',
+    '# Panfluence Worker 1-Click Launcher (created locally — zero Gatekeeper quarantine)',
+    `export PATH=${quotePosixSh(macPath)}`,
+    'echo ""',
+    'echo "Panfluence Worker — checking status..."',
+    `UID_NUM="$(id -u)"`,
+    `if launchctl print "gui/$UID_NUM/${LAUNCHD_LABEL}" >/dev/null 2>&1; then`,
+    `  launchctl kickstart -k "gui/$UID_NUM/${LAUNCHD_LABEL}" >/dev/null 2>&1 || true`,
+    'else',
+    `  launchctl bootstrap "gui/$UID_NUM" ${quotePosixSh(plistPath)} >/dev/null 2>&1 || launchctl load -w ${quotePosixSh(plistPath)} >/dev/null 2>&1 || true`,
+    'fi',
+    'sleep 2',
+    `${quotePosixSh(nodePath)} ${quotePosixSh(entryPath)} --status --config ${quotePosixSh(cfgPath)}`,
+    'echo ""',
+    'echo "Panfluence Worker is running quietly in the background."',
+    'echo "You can safely close this window now!"',
+    'echo ""',
+    '',
+  ].join('\n');
+}
+
+/**
+ * 1-click Windows Desktop launcher (%USERPROFILE%\Desktop\Panfluence Worker.cmd).
+ */
+export function renderWindowsDesktopLauncher({
+  nodePath = process.execPath,
+  entryPath = defaultEntryPath(),
+  cfgPath,
+  vbsPath,
+}) {
+  const nodeEsc = escapeCmdBatch(nodePath);
+  const entryEsc = escapeCmdBatch(entryPath);
+  const cfgEsc = escapeCmdBatch(cfgPath);
+  const vbsEsc = escapeCmdBatch(vbsPath);
+  return [
+    '@echo off',
+    'setlocal',
+    'echo.',
+    'echo Panfluence Worker - starting in the background...',
+    `start "" wscript.exe //B //Nologo "${vbsEsc}"`,
+    'timeout /t 2 /nobreak >nul',
+    `"${nodeEsc}" "${entryEsc}" --status --config "${cfgEsc}"`,
+    'echo.',
+    'echo Panfluence Worker is running quietly in the background.',
+    'echo You can safely close this window now!',
+    'echo.',
+    'pause',
+    '',
+  ].join('\r\n');
+}
+
+export function readHeartbeatState({ home = panfluenceHome() } = {}) {
+  const file = heartbeatFilePath(home);
+  if (!existsSync(file)) return null;
+  try {
+    const raw = JSON.parse(readFileSync(file, 'utf8'));
+    if (!raw || typeof raw !== 'object') return null;
+    return raw;
+  } catch {
+    return null;
+  }
+}
+
+export async function waitForBackgroundHeartbeat({
+  home = panfluenceHome(),
+  sinceMs = 0,
+  timeoutMs = 8_000,
+  pollMs = 350,
+} = {}) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() <= deadline) {
+    const hb = readHeartbeatState({ home });
+    const atMs = hb?.at ? Date.parse(hb.at) : 0;
+    if (hb?.ok === true && Number.isFinite(atMs) && atMs >= sinceMs) {
+      return hb;
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+  return null;
+}
+
+function readRunningPid(home) {
+  const file = pidFilePath(home);
+  if (!existsSync(file)) return null;
+  try {
+    const pid = Number(readFileSync(file, 'utf8').trim());
+    if (!Number.isInteger(pid) || pid <= 0) return null;
+    process.kill(pid, 0);
+    return pid;
+  } catch {
+    return null;
+  }
+}
+
+function stopPidDaemon(home) {
+  const file = pidFilePath(home);
+  const pid = readRunningPid(home);
+  if (pid) {
+    try { process.kill(pid, 'SIGTERM'); } catch {}
+  }
+  try { rmSync(file, { force: true }); } catch {}
+  return Boolean(pid);
+}
+
+function spawnDetachedLinuxDaemon({ nodePath, entryPath, cfgPath, extraArgs, home, logFile, spawnFn = spawn }) {
+  stopPidDaemon(home);
+  mkdirSync(path.dirname(logFile), { recursive: true });
+  const fd = openSync(logFile, 'a');
+  try {
+    const child = spawnFn(
+      nodePath,
+      [entryPath, '--foreground', '--config', cfgPath, ...extraArgs],
+      {
+        detached: true,
+        stdio: ['ignore', fd, fd],
+        env: { ...process.env, PANFLUENCE_BACKGROUND_SERVICE: '1' },
+      },
+    );
+    if (child && typeof child.on === 'function') {
+      child.on('error', () => {});
+    }
+    if (child && child.pid) {
+      writeFileSync(pidFilePath(home), `${child.pid}\n`, 'utf8');
+    }
+    if (child && typeof child.unref === 'function') {
+      child.unref();
+    }
+    return child?.pid || null;
+  } finally {
+    try { closeSync(fd); } catch {}
+  }
+}
+
+function maybeCreateDesktopLauncher({
+  home,
+  homedir,
+  platform,
+  nodePath,
+  entryPath,
+  cfgPath,
+  plistPath,
+  vbsPath,
+}) {
+  const target = desktopLauncherPath({ homedir, platform });
+  if (!target) return { created: false, path: null };
+  const desktopDir = path.dirname(target);
+  const marker = desktopLauncherMarkerPath(home);
+  if (!existsSync(desktopDir)) return { created: false, path: null };
+  // Never overwrite if the user customized it, and never recreate if they previously deleted it.
+  if (existsSync(target) || existsSync(marker)) {
+    return { created: false, path: existsSync(target) ? target : null };
+  }
+  try {
+    if (platform === 'darwin') {
+      const content = renderMacDesktopLauncher({ nodePath, entryPath, cfgPath, plistPath, homedir });
+      atomicWriteFile(target, content, { mode: 0o755, platform });
+      try { chmodSync(target, 0o755); } catch {}
+    } else if (platform === 'win32') {
+      const content = renderWindowsDesktopLauncher({ nodePath, entryPath, cfgPath, vbsPath });
+      atomicWriteFile(target, content, { platform });
+    }
+    atomicWriteFile(marker, `${new Date().toISOString()}\n`, { mode: 0o600, platform });
+    return { created: true, path: target };
+  } catch {
+    return { created: false, path: null };
+  }
+}
+
+function getUidString() {
+  return typeof process.getuid === 'function' ? String(process.getuid()) : '';
 }
 
 export async function installAutoStart({
@@ -282,6 +608,7 @@ export async function installAutoStart({
   machineName = '',
   pollMs = DEFAULT_POLL_MS,
   leaseTtlS = DEFAULT_LEASE_TTL_S,
+  maxRenders = null,
   bootstrap = true,
   home = panfluenceHome(),
   configPath = null,
@@ -291,36 +618,98 @@ export async function installAutoStart({
   platform = process.platform,
   nodePath = process.execPath,
   entryPath = defaultEntryPath(),
+  stageApp = true,
+  createDesktopLauncher = true,
   execFileFn = execFileAsync,
+  spawnFn = spawn,
+  uid = getUidString(),
 } = {}) {
   const saved = saveWorkerConfig(
-    { token, apiUrl, machineName, pollMs, leaseTtlS, bootstrap },
+    { token, apiUrl, machineName, pollMs, leaseTtlS, maxRenders, bootstrap },
     { home, filePath: configPath, platform },
   );
-  const logsDir = path.join(home, 'logs');
-  mkdirSync(logsDir, { recursive: true });
-  const extraArgs = bootstrap === false ? ['--no-bootstrap'] : [];
+  const logFile = workerLogPath(home);
+  mkdirSync(home, { recursive: true });
+  const resolvedEntry = stageApp && path.resolve(entryPath) === defaultEntryPath()
+    ? stageWorkerApp({ home, entryPath })
+    : entryPath;
+
+  const extraArgs = [];
+  if (bootstrap === false) extraArgs.push('--no-bootstrap');
+  if (saved.config.maxRenders !== undefined) extraArgs.push(`--max-renders=${saved.config.maxRenders}`);
 
   if (platform === 'darwin') {
+    const shPath = runWorkerShPath(home);
+    const shContent = renderRunWorkerSh({
+      nodePath,
+      entryPath: resolvedEntry,
+      cfgPath: saved.path,
+      homedir,
+      extraArgs,
+    });
+    atomicWriteFile(shPath, shContent, { mode: 0o700, platform });
+    try { chmodSync(shPath, 0o700); } catch {}
+
     const plistFile = macPlistPath(homedir);
     mkdirSync(path.dirname(plistFile), { recursive: true });
-    const xml = renderMacPlist({ nodePath, entryPath, cfgPath: saved.path, logsDir, homedir, extraArgs });
+    const xml = renderMacPlist({
+      nodePath,
+      entryPath: resolvedEntry,
+      runWorkerSh: shPath,
+      cfgPath: saved.path,
+      logFile,
+      homedir,
+      extraArgs,
+    });
     atomicWriteFile(plistFile, xml, { mode: 0o644, platform });
 
-    // Best-effort unload prior agent, then load user-level LaunchAgent (zero sudo).
+    const domain = uid ? `gui/${uid}` : null;
+    // Unload any previous instance cleanly (modern bootout + legacy unload fallback).
+    if (domain) {
+      try {
+        await execFileFn('launchctl', ['bootout', `${domain}/${LAUNCHD_LABEL}`], { timeout: 10_000 });
+      } catch {
+        // ignore if not loaded
+      }
+    }
     try {
       await execFileFn('launchctl', ['unload', '-w', plistFile], { timeout: 10_000 });
     } catch {
-      // ignore if not previously loaded
+      // ignore
     }
+
     let active = false;
     let warning = null;
-    try {
-      await execFileFn('launchctl', ['load', '-w', plistFile], { timeout: 10_000 });
-      active = true;
-    } catch (err) {
-      warning = `Plist written, but launchctl load reported: ${err?.message || String(err)}`;
+    if (domain) {
+      try {
+        await execFileFn('launchctl', ['bootstrap', domain, plistFile], { timeout: 10_000 });
+        active = true;
+      } catch {
+        // fall back to launchctl load -w
+      }
     }
+    if (!active) {
+      try {
+        await execFileFn('launchctl', ['load', '-w', plistFile], { timeout: 10_000 });
+        active = true;
+      } catch (err) {
+        warning = `Plist written, but launchctl could not start it: ${err?.message || String(err)}`;
+      }
+    }
+
+    const desktop = createDesktopLauncher
+      ? maybeCreateDesktopLauncher({
+          home,
+          homedir,
+          platform,
+          nodePath,
+          entryPath: resolvedEntry,
+          cfgPath: saved.path,
+          plistPath: plistFile,
+          vbsPath: null,
+        })
+      : { created: false, path: null };
+
     return {
       ok: true,
       platform,
@@ -328,21 +717,28 @@ export async function installAutoStart({
       installed: true,
       active,
       servicePath: plistFile,
+      runnerPath: shPath,
+      logPath: logFile,
       configPath: saved.path,
+      desktopLauncherPath: desktop.path,
+      desktopLauncherCreated: desktop.created,
       warning,
     };
   }
 
   if (platform === 'win32') {
-    const cmdPath = path.join(home, 'panfluence-worker-launch.cmd');
+    const cmdPath = runWorkerCmdPath(home);
     const vbsPath = path.join(home, 'panfluence-worker-launch.vbs');
-    const logFile = path.join(logsDir, 'worker.log');
     atomicWriteFile(
       cmdPath,
-      renderWindowsLauncherCmd({ nodePath, entryPath, cfgPath: saved.path, logFile, extraArgs }),
+      renderWindowsLauncherCmd({ nodePath, entryPath: resolvedEntry, cfgPath: saved.path, logFile, extraArgs }),
       { platform },
     );
     atomicWriteFile(vbsPath, renderWindowsLauncherVbs({ cmdPath }), { platform });
+
+    let method = 'schtasks';
+    let servicePath = vbsPath;
+    let warning = null;
 
     const taskCmd = `wscript.exe //B //Nologo "${vbsPath}"`;
     try {
@@ -351,51 +747,133 @@ export async function installAutoStart({
         ['/Create', '/F', '/SC', 'ONLOGON', '/TN', WINDOWS_TASK_NAME, '/TR', taskCmd],
         { timeout: 15_000, windowsHide: true },
       );
-      return {
-        ok: true,
-        platform,
-        method: 'schtasks',
-        installed: true,
-        active: true,
-        servicePath: vbsPath,
-        taskName: WINDOWS_TASK_NAME,
-        configPath: saved.path,
-        warning: null,
-      };
     } catch (err) {
-      // Fallback: zero-privilege user Startup folder VBS launcher (works even when schtasks is restricted)
+      method = 'startup-folder';
       const startupVbs = windowsStartupVbsPath(appData, homedir);
       mkdirSync(path.dirname(startupVbs), { recursive: true });
       atomicWriteFile(startupVbs, renderWindowsLauncherVbs({ cmdPath }), { platform });
-      return {
-        ok: true,
-        platform,
-        method: 'startup-folder',
-        installed: true,
-        active: true,
-        servicePath: startupVbs,
-        configPath: saved.path,
-        warning: `schtasks unavailable (${err?.message || 'denied'}); installed user Startup folder launcher instead.`,
-      };
+      servicePath = startupVbs;
+      warning = `schtasks unavailable (${err?.message || 'denied'}); installed user Startup folder launcher instead.`;
     }
+
+    // Immediately launch the background worker detached (zero visible black CMD window).
+    let active = false;
+    const launchDetached = (cmd, args, extraOpts = {}) => new Promise((resolve) => {
+      try {
+        const child = spawnFn(cmd, args, {
+          detached: true,
+          windowsHide: true,
+          stdio: 'ignore',
+          ...extraOpts,
+        });
+        if (!child || typeof child.on !== 'function') {
+          if (child && typeof child.unref === 'function') child.unref();
+          resolve(true);
+          return;
+        }
+        let settled = false;
+        const done = (ok) => {
+          if (settled) return;
+          settled = true;
+          if (ok && typeof child.unref === 'function') child.unref();
+          resolve(ok);
+        };
+        child.once('error', () => done(false));
+        child.once('spawn', () => done(true));
+        setTimeout(() => done(Boolean(child.pid)), 250).unref?.();
+      } catch {
+        resolve(false);
+      }
+    });
+    active = await launchDetached('wscript.exe', ['//B', '//Nologo', vbsPath]);
+    if (!active) {
+      active = await launchDetached(nodePath, [resolvedEntry, '--foreground', '--config', saved.path, ...extraArgs], {
+        env: { ...process.env, PANFLUENCE_BACKGROUND_SERVICE: '1' },
+      });
+      if (!active) {
+        warning = warning || 'Installed auto-start, but immediate background launch could not start.';
+      }
+    }
+
+    const desktop = createDesktopLauncher
+      ? maybeCreateDesktopLauncher({
+          home,
+          homedir,
+          platform,
+          nodePath,
+          entryPath: resolvedEntry,
+          cfgPath: saved.path,
+          plistPath: null,
+          vbsPath,
+        })
+      : { created: false, path: null };
+
+    return {
+      ok: true,
+      platform,
+      method,
+      installed: true,
+      active,
+      servicePath,
+      runnerPath: cmdPath,
+      logPath: logFile,
+      taskName: method === 'schtasks' ? WINDOWS_TASK_NAME : undefined,
+      configPath: saved.path,
+      desktopLauncherPath: desktop.path,
+      desktopLauncherCreated: desktop.created,
+      warning,
+    };
   }
 
-  // Linux (systemd --user with clean fallback)
+  // Linux (systemd --user with clean detached daemon fallback)
+  const shPath = runWorkerShPath(home);
+  const shContent = renderRunWorkerSh({
+    nodePath,
+    entryPath: resolvedEntry,
+    cfgPath: saved.path,
+    homedir,
+    extraArgs,
+  });
+  atomicWriteFile(shPath, shContent, { mode: 0o700, platform });
+  try { chmodSync(shPath, 0o700); } catch {}
+
   const unitFile = linuxSystemdUnitPath(xdgConfigHome, homedir);
   mkdirSync(path.dirname(unitFile), { recursive: true });
-  const unitBody = renderLinuxSystemdUnit({ nodePath, entryPath, cfgPath: saved.path, logsDir, extraArgs });
+  const unitBody = renderLinuxSystemdUnit({
+    nodePath,
+    entryPath: resolvedEntry,
+    runWorkerSh: shPath,
+    cfgPath: saved.path,
+    logFile,
+    extraArgs,
+  });
   atomicWriteFile(unitFile, unitBody, { mode: 0o644, platform });
 
   let active = false;
   let method = 'systemd-user';
   let warning = null;
+  let pid = null;
   try {
     await execFileFn('systemctl', ['--user', 'daemon-reload'], { timeout: 10_000 });
     await execFileFn('systemctl', ['--user', 'enable', '--now', LINUX_SERVICE_NAME], { timeout: 10_000 });
     active = true;
   } catch (err) {
-    method = 'systemd-user-file';
-    warning = `systemd --user unavailable (${err?.message || 'not running'}); unit written to ${unitFile}.`;
+    method = 'detached-daemon';
+    try {
+      pid = spawnDetachedLinuxDaemon({
+        nodePath,
+        entryPath: resolvedEntry,
+        cfgPath: saved.path,
+        extraArgs,
+        home,
+        logFile,
+        spawnFn,
+      });
+      active = Boolean(pid);
+    } catch (spawnErr) {
+      method = 'systemd-user-file';
+      warning = `systemd --user unavailable (${err?.message || 'not running'}) and detached start failed (${spawnErr?.message || 'error'}).`;
+    }
   }
   return {
     ok: true,
@@ -403,10 +881,108 @@ export async function installAutoStart({
     method,
     installed: true,
     active,
+    pid,
     servicePath: unitFile,
+    runnerPath: shPath,
+    logPath: logFile,
     configPath: saved.path,
+    desktopLauncherPath: null,
+    desktopLauncherCreated: false,
     warning,
   };
+}
+
+export async function stopAutoStart({
+  home = panfluenceHome(),
+  homedir = os.homedir(),
+  platform = process.platform,
+  execFileFn = execFileAsync,
+  uid = getUidString(),
+} = {}) {
+  let stopped = false;
+
+  if (platform === 'darwin') {
+    const plistFile = macPlistPath(homedir);
+    const domain = uid ? `gui/${uid}` : null;
+    if (domain) {
+      try {
+        await execFileFn('launchctl', ['bootout', `${domain}/${LAUNCHD_LABEL}`], { timeout: 10_000 });
+        stopped = true;
+      } catch {
+        // fallback below
+      }
+    }
+    if (!stopped) {
+      try {
+        await execFileFn('launchctl', ['unload', '-w', plistFile], { timeout: 10_000 });
+        stopped = true;
+      } catch {
+        // not loaded
+      }
+    }
+  } else if (platform === 'win32') {
+    try {
+      await execFileFn('schtasks.exe', ['/End', '/TN', WINDOWS_TASK_NAME], {
+        timeout: 10_000,
+        windowsHide: true,
+      });
+      stopped = true;
+    } catch {
+      // ignore
+    }
+    if (stopPidDaemon(home)) stopped = true;
+  } else {
+    try {
+      await execFileFn('systemctl', ['--user', 'stop', LINUX_SERVICE_NAME], { timeout: 10_000 });
+      stopped = true;
+    } catch {
+      // ignore
+    }
+    if (stopPidDaemon(home)) stopped = true;
+  }
+
+  return { ok: true, platform, stopped };
+}
+
+export async function restartAutoStart({
+  home = panfluenceHome(),
+  configPath = null,
+  homedir = os.homedir(),
+  appData = process.env.APPDATA || '',
+  xdgConfigHome = process.env.XDG_CONFIG_HOME || '',
+  platform = process.platform,
+  nodePath = process.execPath,
+  entryPath = defaultEntryPath(),
+  execFileFn = execFileAsync,
+  spawnFn = spawn,
+  uid = getUidString(),
+} = {}) {
+  const cfg = readWorkerConfig({ home, filePath: configPath });
+  if (!cfg) {
+    throw new Error('No saved worker configuration found. Run with --token=<TOKEN> first.');
+  }
+  await stopAutoStart({ home, homedir, platform, execFileFn, uid });
+  return installAutoStart({
+    token: cfg.token,
+    apiUrl: cfg.apiUrl,
+    machineName: cfg.machineName,
+    pollMs: cfg.pollMs,
+    leaseTtlS: cfg.leaseTtlS,
+    maxRenders: cfg.maxRenders,
+    bootstrap: cfg.bootstrap,
+    home,
+    configPath,
+    homedir,
+    appData,
+    xdgConfigHome,
+    platform,
+    nodePath,
+    entryPath,
+    createDesktopLauncher: false,
+    execFileFn,
+    spawnFn,
+    uid,
+  });
 }
 
 export async function uninstallAutoStart({
@@ -418,19 +994,26 @@ export async function uninstallAutoStart({
   platform = process.platform,
   execFileFn = execFileAsync,
   keepConfig = false,
+  uid = getUidString(),
 } = {}) {
   const removed = [];
 
   if (platform === 'darwin') {
     const plistFile = macPlistPath(homedir);
+    const domain = uid ? `gui/${uid}` : null;
+    if (domain) {
+      try {
+        await execFileFn('launchctl', ['bootout', `${domain}/${LAUNCHD_LABEL}`], { timeout: 10_000 });
+      } catch {}
+    }
     try {
       await execFileFn('launchctl', ['unload', '-w', plistFile], { timeout: 10_000 });
-    } catch {
-      // ignore if not loaded
-    }
-    if (existsSync(plistFile)) {
-      rmSync(plistFile, { force: true });
-      removed.push(plistFile);
+    } catch {}
+    for (const p of [plistFile, runWorkerShPath(home)]) {
+      if (existsSync(p)) {
+        rmSync(p, { force: true });
+        removed.push(p);
+      }
     }
   } else if (platform === 'win32') {
     try {
@@ -439,11 +1022,11 @@ export async function uninstallAutoStart({
         windowsHide: true,
       });
       removed.push(`schtasks:${WINDOWS_TASK_NAME}`);
-    } catch {
-      // ignore if task did not exist
-    }
+    } catch {}
+    stopPidDaemon(home);
     const candidates = [
       windowsStartupVbsPath(appData, homedir),
+      runWorkerCmdPath(home),
       path.join(home, 'panfluence-worker-launch.cmd'),
       path.join(home, 'panfluence-worker-launch.vbs'),
     ];
@@ -457,17 +1040,22 @@ export async function uninstallAutoStart({
     const unitFile = linuxSystemdUnitPath(xdgConfigHome, homedir);
     try {
       await execFileFn('systemctl', ['--user', 'disable', '--now', LINUX_SERVICE_NAME], { timeout: 10_000 });
-    } catch {
-      // ignore if systemd --user unavailable or not enabled
-    }
-    if (existsSync(unitFile)) {
-      rmSync(unitFile, { force: true });
-      removed.push(unitFile);
+    } catch {}
+    stopPidDaemon(home);
+    for (const p of [unitFile, runWorkerShPath(home)]) {
+      if (existsSync(p)) {
+        rmSync(p, { force: true });
+        removed.push(p);
+      }
     }
     try {
       await execFileFn('systemctl', ['--user', 'daemon-reload'], { timeout: 10_000 });
-    } catch {
-      // ignore
+    } catch {}
+  }
+
+  for (const extra of [heartbeatFilePath(home), pidFilePath(home)]) {
+    if (existsSync(extra)) {
+      rmSync(extra, { force: true });
     }
   }
 
@@ -498,6 +1086,8 @@ export async function getAutoStartStatus({
   const cfgPath = configPath ? path.resolve(configPath) : configFilePath(home);
   const cfg = readWorkerConfig({ home, filePath: configPath });
   const resumableJobs = listResumableJobIds(jobsDir(home));
+  const lastHeartbeat = readHeartbeatState({ home });
+  const desktopPath = desktopLauncherPath({ homedir, platform });
 
   let installed = false;
   let active = false;
@@ -547,7 +1137,17 @@ export async function getAutoStartStatus({
         active = false;
       }
     }
+    if (!active) {
+      const pid = readRunningPid(home);
+      if (pid) {
+        active = true;
+        installed = true;
+        method = 'detached-daemon';
+      }
+    }
   }
+
+  const maxConcurrentRenders = computeMaxConcurrentRenders({ override: cfg?.maxRenders ?? null });
 
   return {
     platform,
@@ -555,11 +1155,16 @@ export async function getAutoStartStatus({
     active,
     method,
     servicePath,
+    logPath: workerLogPath(home),
+    desktopLauncherPath: desktopPath,
+    desktopLauncherExists: Boolean(desktopPath && existsSync(desktopPath)),
     configExists: Boolean(cfg),
     configPath: cfgPath,
     apiUrl: cfg?.apiUrl || null,
     machineName: cfg?.machineName || null,
     tokenRedacted: cfg ? redactToken(cfg.token) : null,
+    maxConcurrentRenders,
+    lastHeartbeat,
     resumableJobs,
   };
 }

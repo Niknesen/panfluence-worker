@@ -2,33 +2,32 @@
 
 Cross-platform local worker CLI for Panfluence (**macOS Apple Silicon/Intel, Windows PowerShell/CMD, Linux** — zero Docker, zero WSL, zero Python, zero API keys).
 
-## Quickstart
+## Quickstart (1-Time Setup — Close Terminal Safely!)
 
 ```bash
 npx -y github:Niknesen/panfluence-worker --token=<YOUR_WORKSPACE_WORKER_TOKEN>
 ```
 
-Or install zero-privilege **auto-start on reboot/logon** (macOS LaunchAgent, Windows logon task/Startup launcher, Linux `systemd --user`):
+That's it! Running this once:
+1. Saves your workspace token securely in `~/.panfluence/config.json` (`0600` permissions).
+2. Installs a quiet native **auto-start background service** (macOS LaunchAgent, Windows logon task/Startup hidden launcher, or Linux `systemd --user`/daemon) — **you can safely close Terminal and it stays online even after you restart your computer**.
+3. Creates a **1-click Desktop launcher** (`Panfluence Worker.command` on Mac, `Panfluence Worker.cmd` on Windows — created locally with zero Gatekeeper quarantine) if you ever want to check or restart it with a double-click.
+
+## Management Commands
 
 ```bash
-npx -y github:Niknesen/panfluence-worker --install --token=<YOUR_WORKSPACE_WORKER_TOKEN>
-npx -y github:Niknesen/panfluence-worker --status
-npx -y github:Niknesen/panfluence-worker --uninstall
+npx -y github:Niknesen/panfluence-worker --status     # Show online status, last heartbeat, and checkpoints
+npx -y github:Niknesen/panfluence-worker --restart    # Restart the background worker
+npx -y github:Niknesen/panfluence-worker --stop       # Stop the background worker
+npx -y github:Niknesen/panfluence-worker --uninstall  # Stop & remove auto-start service + saved config
+npx -y github:Niknesen/panfluence-worker --foreground --token=<TOKEN>  # Run directly in current terminal
 ```
 
-Or with environment variables (macOS/Linux):
+## Hardware Safety & RAM-Aware Render Cap
 
-```bash
-export PANFLUENCE_WORKER_TOKEN="pflw_..."
-npx -y github:Niknesen/panfluence-worker
-```
-
-Windows PowerShell:
-
-```powershell
-$env:PANFLUENCE_WORKER_TOKEN="pflw_..."
-npx -y github:Niknesen/panfluence-worker
-```
+- **RAM-aware concurrency:** Automatically caps active heavy renders to **1** on machines with `<= 18 GB RAM` (8 GB / 16 GB laptops) and **2** on machines with `>= 24 GB RAM` (override with `--max-renders=N`).
+- **80% RAM ceiling guard:** Checks real available memory (`vm_stat` on macOS, `/proc/meminfo` on Linux, `os.freemem()` on Windows) before claiming any render and leaves **>= 20% RAM headroom free** so your computer never freezes or overheats.
+- **Polite background CPU priority:** Runs FFmpeg and Chromium at low background priority (`nice -n 10` on macOS/Linux, `BELOW_NORMAL` on Windows) with FFmpeg `-threads` capped at `<= 75%` of CPU cores.
 
 ## Sleep / Shutdown Resilience & Auto-Continue
 
@@ -41,9 +40,3 @@ npx -y github:Niknesen/panfluence-worker
 - **Primary (English scripts):** `Kokoro-82M` quantized ONNX (`kokoro-js`) running 100% locally on CPU in Node.js — auto-downloads (~80 MB) once into `~/.panfluence/models/` with curated studio voices (`af_heart`, `am_michael`, `am_fenrir`, `bm_george`, `af_bella`).
 - **Multi-language & Fallback:** Free Microsoft `Edge-TTS` neural voices (`en-US-AndrewNeural`, `ru-RU-SvetlanaNeural`, `uk-UA-OstapNeural`, `es-ES-AlvaroNeural`, etc.) with automatic fallback whenever Kokoro is unavailable or a non-English script is requested.
 - **Edit Mode:** Uses the creator's own recorded audio cleanly via local `ffmpeg` (zero TTS call).
-
-## How it works
-
-1. Connects strictly **outbound over HTTPS** to Panfluence using your workspace-scoped worker token (saved with `0600` permissions in `~/.panfluence/config.json` when using `--install`).
-2. Stores isolated runtime dependencies (`~/.panfluence/runtime/`), ONNX voice models (`~/.panfluence/models/`), and checkpointed job workspaces (`~/.panfluence/jobs/`).
-3. Polls for queued `local_worker` jobs in **your workspace only**, downloads signed job inputs, synthesizes/extracts local audio, runs local authoring (`claude` / `codex` with `--resume`), renders `1080x1920` 30fps video locally (`Chromium` + `ffmpeg`), uploads `reel.mp4` via a short-lived signed PUT URL with retry, and cleans up temp files after confirmed completion.

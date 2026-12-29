@@ -1,7 +1,7 @@
 {
   "name": "panfluence-worker",
-  "version": "0.2.0",
-  "description": "Cross-platform local worker for Panfluence (macOS, Windows, Linux \u2014 zero Docker, zero WSL, local Kokoro-82M + Edge-TTS voice engine).",
+  "version": "0.3.0",
+  "description": "Cross-platform local worker for Panfluence (macOS, Windows, Linux — auto-start background service, 1-click launcher, RAM-aware render cap, local Kokoro-82M + Edge-TTS voice engine).",
   "type": "module",
   "license": "MIT",
   "homepage": "https://panfluence.com",

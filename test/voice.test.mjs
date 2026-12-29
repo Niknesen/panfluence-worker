@@ -1,0 +1,517 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+
+import { ensureRuntime } from '../src/bootstrap.mjs';
+import { modelsDir } from '../src/platform.mjs';
+import {
+  clearKokoroCache,
+  computeSecMsGec,
+  EDGE_TTS_VOICES,
+  escapeXml,
+  KOKORO_MODEL_ID,
+  KOKORO_VOICES,
+  prepareVoiceTrack,
+  resolveEdgeVoice,
+  resolveKokoroVoice,
+  selectVoiceEngine,
+  synthesizeWithEdgeTts,
+  synthesizeWithKokoro,
+} from '../src/voice.mjs';
+
+test('Curated Kokoro & Edge-TTS voices and automatic engine routing work cross-language', () => {
+  for (const v of ['af_heart', 'am_michael', 'am_fenrir', 'bm_george', 'af_bella']) {
+    assert.ok(KOKORO_VOICES[v], `Missing curated Kokoro voice: ${v}`);
+  }
+  assert.equal(resolveKokoroVoice('michael'), 'am_michael');
+  assert.equal(resolveKokoroVoice('unknown_voice'), 'af_heart');
+
+  assert.equal(EDGE_TTS_VOICES.en, 'en-US-AndrewNeural');
+  assert.equal(EDGE_TTS_VOICES.ru, 'ru-RU-SvetlanaNeural');
+  assert.equal(EDGE_TTS_VOICES.uk, 'uk-UA-OstapNeural');
+  assert.equal(EDGE_TTS_VOICES.es, 'es-ES-AlvaroNeural');
+  assert.equal(resolveEdgeVoice(null, 'ru-RU'), 'ru-RU-SvetlanaNeural');
+  assert.equal(resolveEdgeVoice(null, 'ua'), 'uk-UA-OstapNeural');
+  assert.equal(resolveEdgeVoice('es-MX-JorgeNeural', 'es'), 'es-MX-JorgeNeural');
+
+  // English script -> Kokoro primary + Edge fallback
+  const enChoice = selectVoiceEngine({ language: 'en', voice: 'am_fenrir' });
+  assert.equal(enChoice.engine, 'kokoro');
+  assert.equal(enChoice.voiceId, 'am_fenrir');
+  assert.equal(enChoice.fallbackVoiceId, 'en-US-AndrewNeural');
+
+  // Non-English script -> Edge-TTS directly
+  const ruChoice = selectVoiceEngine({ language: 'ru' });
+  assert.equal(ruChoice.engine, 'edge_tts');
+  assert.equal(ruChoice.voiceId, 'ru-RU-SvetlanaNeural');
+
+  // Edit Mode with recorded audio -> edit_mode (zero TTS)
+  const editChoice = selectVoiceEngine({ hasRecordedAudio: true, language: 'en' });
+  assert.equal(editChoice.engine, 'edit_mode');
+  assert.equal(editChoice.voiceId, 'recorded_audio');
+
+  // Explicit script_tts overrides recorded audio
+  const scriptOverride = selectVoiceEngine({ hasRecordedAudio: true, narrationInput: 'script_tts', language: 'en' });
+  assert.equal(scriptOverride.engine, 'kokoro');
+});
+
+test('Kokoro-82M caches model in ~/.panfluence/models, runs on CPU, writes WAV, and reuses instance', async () => {
+  clearKokoroCache();
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-kokoro-'));
+  const home = path.join(tmp, '.panfluence');
+  const outWav = path.join(tmp, 'out', 'voice.wav');
+  let loadCalls = 0;
+  let lastOpts = null;
+  let lastGen = null;
+
+  const fakeLoadKokoro = async () => ({
+    KokoroTTS: {
+      from_pretrained: async (modelId, opts) => {
+        loadCalls += 1;
+        lastOpts = { modelId, ...opts };
+        return {
+          generate: async (text, genOpts) => {
+            lastGen = { text, ...genOpts };
+            return {
+              sampling_rate: 24000,
+              audio: new Float32Array([0, 0.25, -0.25, 0.5, -0.5, 0]),
+            };
+          },
+        };
+      },
+    },
+  });
+
+  try {
+    const res1 = await synthesizeWithKokoro({
+      text: 'How a dentist gets 30 reels a week with Panfluence.',
+      outPath: outWav,
+      voice: 'am_michael',
+      home,
+      loadKokoroFn: fakeLoadKokoro,
+    });
+    assert.equal(res1.engine, 'kokoro');
+    assert.equal(res1.voiceId, 'am_michael');
+    assert.equal(res1.cacheDir, modelsDir(home));
+    assert.equal(loadCalls, 1);
+    assert.deepEqual(lastOpts, { modelId: KOKORO_MODEL_ID, dtype: 'q8', device: 'cpu' });
+    assert.equal(lastGen.voice, 'am_michael');
+    assert.equal(existsSync(outWav), true);
+
+    const wavBuf = readFileSync(outWav);
+    assert.equal(wavBuf.subarray(0, 4).toString('ascii'), 'RIFF');
+    assert.equal(wavBuf.subarray(8, 12).toString('ascii'), 'WAVE');
+
+    // Second call reuses warm cached Kokoro instance (no second from_pretrained!)
+    await synthesizeWithKokoro({
+      text: 'Second line on Panfluence.',
+      outPath: path.join(tmp, 'out', 'voice2.wav'),
+      voice: 'af_heart',
+      home,
+      loadKokoroFn: fakeLoadKokoro,
+    });
+    assert.equal(loadCalls, 1);
+  } finally {
+    clearKokoroCache();
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('prepareVoiceTrack falls back cleanly from Kokoro to Edge-TTS when Kokoro is unavailable', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-fallback-'));
+  let edgeCalled = null;
+  try {
+    const res = await prepareVoiceTrack({
+      brief: { script_text: 'Create 30 reels a week with Panfluence.', language: 'en', voice: 'af_bella' },
+      workDir: tmp,
+      runtime: { home: tmp, modelsDir: modelsDir(tmp) },
+      kokoroFn: async () => { throw new Error('kokoro-js not installed'); },
+      edgeTtsFn: async (opts) => {
+        edgeCalled = opts;
+        const p = path.join(tmp, 'voice.mp3');
+        writeFileSync(p, Buffer.from('ID3fake'));
+        return { engine: 'edge_tts', voiceId: opts.voice, language: opts.language, audioPath: p };
+      },
+    });
+    assert.equal(res.engine, 'edge_tts');
+    assert.equal(res.fallbackFrom, 'kokoro');
+    assert.equal(res.voiceId, 'en-US-AndrewNeural');
+    assert.ok(edgeCalled);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Edge-TTS builds valid Sec-MS-GEC, escapes XML SSML safely, and assembles binary audio frames', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-edge-'));
+  const gec = computeSecMsGec(1_700_000_000_000);
+  assert.match(gec, /^[0-9A-F]{16}-[0-9A-F]{64}$/);
+  assert.equal(escapeXml('A & B <tag> "quote"'), 'A &amp; B &lt;tag&gt; &quot;quote&quot;');
+
+  const sentMessages = [];
+  let openedUrl = '';
+
+  class FakeWebSocket {
+    constructor(url) {
+      openedUrl = url;
+      this._listeners = new Map();
+      queueMicrotask(() => {
+        this._emit('open', {});
+      });
+    }
+    addEventListener(type, fn) {
+      if (!this._listeners.has(type)) this._listeners.set(type, []);
+      this._listeners.get(type).push(fn);
+    }
+    _emit(type, ev) {
+      for (const fn of (this._listeners.get(type) || [])) fn(ev);
+    }
+    send(msg) {
+      sentMessages.push(msg);
+      if (msg.includes('Path:ssml')) {
+        const hdr = Buffer.from('X-RequestId:abc\r\nContent-Type:audio/mpeg\r\nPath:audio\r\n', 'utf8');
+        const audio = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x11, 0x22, 0x33]);
+        const frame = Buffer.alloc(2 + hdr.length + audio.length);
+        frame.writeUInt16BE(hdr.length, 0);
+        hdr.copy(frame, 2);
+        audio.copy(frame, 2 + hdr.length);
+        queueMicrotask(() => {
+          this._emit('message', { data: frame });
+          this._emit('message', { data: 'X-RequestId:abc\r\nPath:turn.end\r\n\r\n' });
+        });
+      }
+    }
+    close() {}
+  }
+
+  try {
+    const outMp3 = path.join(tmp, 'ru.mp3');
+    const res = await synthesizeWithEdgeTts({
+      text: 'Привет <Panfluence> & друзья!',
+      outPath: outMp3,
+      language: 'ru',
+      WebSocketCtor: FakeWebSocket,
+      nowMs: 1_700_000_000_000,
+    });
+    assert.equal(res.engine, 'edge_tts');
+    assert.equal(res.voiceId, 'ru-RU-SvetlanaNeural');
+    assert.equal(res.audioPath, outMp3);
+    assert.ok(openedUrl.includes(`Sec-MS-GEC=${gec}`));
+    assert.equal(sentMessages.length, 2);
+    assert.ok(sentMessages[1].includes('(ru-RU, SvetlanaNeural)'));
+    assert.ok(sentMessages[1].includes('&lt;Panfluence&gt; &amp;'));
+    assert.deepEqual(readFileSync(outMp3), Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x11, 0x22, 0x33]));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Edit Mode uses recorded source audio via extractAudioFn with ZERO TTS calls', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-edit-'));
+  const srcFile = path.join(tmp, 'take.mp4');
+  writeFileSync(srcFile, Buffer.from('fake-mp4'));
+  let ttsCalled = false;
+  let extracted = null;
+
+  try {
+    const res = await prepareVoiceTrack({
+      brief: { script_text: 'Ignored when editing a recorded take', language: 'en' },
+      sourceAudioPath: srcFile,
+      workDir: tmp,
+      runtime: { ffmpegPath: '/usr/bin/ffmpeg' },
+      kokoroFn: async () => { ttsCalled = true; throw new Error('must not call kokoro'); },
+      edgeTtsFn: async () => { ttsCalled = true; throw new Error('must not call edge-tts'); },
+      extractAudioFn: async (opts) => {
+        extracted = opts;
+        writeFileSync(opts.outPath, Buffer.from('RIFF....WAVE'));
+        return { engine: 'edit_mode', voiceId: 'recorded_audio', language: 'source', audioPath: opts.outPath };
+      },
+    });
+    assert.equal(ttsCalled, false);
+    assert.equal(res.engine, 'edit_mode');
+    assert.equal(extracted.sourcePath, srcFile);
+    assert.equal(existsSync(res.audioPath), true);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('bootstrap creates ~/.panfluence/models and package.json is npx-ready', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-boot-models-'));
+  const home = path.join(tmp, '.panfluence');
+  try {
+    const rt = await ensureRuntime({
+      home,
+      autoInstall: false,
+      platform: 'darwin',
+      execFileFn: async () => { throw new Error('not found'); },
+    });
+    assert.equal(rt.modelsDir, modelsDir(home));
+    assert.equal(existsSync(rt.modelsDir), true);
+
+    const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
+    assert.equal(pkg.name, 'panfluence-worker');
+    assert.equal(pkg.bin['panfluence-worker'], './bin/panfluence-worker.mjs');
+    assert.ok(pkg.optionalDependencies['kokoro-js']);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+test('R1 regression: Edge-TTS v2 headers, XML control-char stripping, and TypedArray byteOffset slicing', async () => {
+  const cleaned = escapeXml('Hello\x00\x0b<Panfluence> & "friends"');
+  assert.ok(!/[\x00-\x08\x0b\x0c\x0e-\x1f]/.test(cleaned));
+  assert.ok(cleaned.includes('&lt;Panfluence&gt; &amp; &quot;friends&quot;'));
+
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-edge-r1-'));
+  let capturedHeaders = null;
+  let capturedUrl = '';
+  const sent = [];
+
+  class HeaderCapturingWS {
+    constructor(url, opts) {
+      capturedUrl = url;
+      capturedHeaders = opts?.headers || null;
+      this._listeners = new Map();
+      queueMicrotask(() => this._emit('open', {}));
+    }
+    addEventListener(t, fn) {
+      if (!this._listeners.has(t)) this._listeners.set(t, []);
+      this._listeners.get(t).push(fn);
+    }
+    _emit(t, ev) { for (const fn of (this._listeners.get(t) || [])) fn(ev); }
+    send(msg) {
+      sent.push(msg);
+      if (msg.includes('Path:ssml')) {
+        const hdr = Buffer.from('X-RequestId:r1\r\nContent-Type:audio/mpeg\r\nPath:audio\r\n', 'utf8');
+        const audio = Buffer.from([0x49, 0x44, 0x33, 0x04, 0xaa, 0xbb]);
+        // Wrap inside a larger ArrayBuffer with non-zero byteOffset to verify TypedArray slicing
+        const backing = new Uint8Array(32 + 2 + hdr.length + audio.length);
+        backing.fill(0xff);
+        const view = new Uint8Array(backing.buffer, 16, 2 + hdr.length + audio.length);
+        view[0] = (hdr.length >> 8) & 0xff;
+        view[1] = hdr.length & 0xff;
+        view.set(hdr, 2);
+        view.set(audio, 2 + hdr.length);
+        queueMicrotask(() => {
+          this._emit('message', { data: view });
+          this._emit('message', { data: 'X-RequestId:r1\r\nPath:turn.end\r\n\r\n' });
+        });
+      }
+    }
+    close() {}
+  }
+
+  try {
+    const outMp3 = path.join(tmp, 'en.mp3');
+    await synthesizeWithEdgeTts({
+      text: 'Test\x0bPanfluence',
+      outPath: outMp3,
+      language: 'en',
+      WebSocketCtor: HeaderCapturingWS,
+      nowMs: 1_700_000_000_000,
+    });
+    assert.ok(capturedUrl.includes('Sec-MS-GEC-Version=2-'));
+    assert.ok(capturedUrl.includes('Sec-MS-GEC=2CD23A2CA0B2595A-F3C846C370E05F9CC83ACC5F995C5F5D87A4D0F14CE8936A0F902E64099E38A2'));
+    assert.equal(capturedHeaders.Origin, 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold');
+    assert.ok(capturedHeaders.Cookie.startsWith('muid='));
+    assert.ok(!sent[1].includes('GMTZ'));
+    assert.deepEqual(readFileSync(outMp3), Buffer.from([0x49, 0x44, 0x33, 0x04, 0xaa, 0xbb]));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('R1 regression: buildPromoPreservingExcerpt retains Panfluence past char 400 and in notes/wishes', async () => {
+  const { buildPromoPreservingExcerpt } = await import('../src/pipeline.mjs');
+  const longLead = 'Dentist morning routine tips and patient booking insights. '.repeat(20);
+  assert.ok(longLead.length > 1000);
+  const excerpt1 = buildPromoPreservingExcerpt({
+    script_text: `${longLead} That is why our clinic creates 30 reels a week with Panfluence.`,
+  }, { maxChars: 400 });
+  assert.ok(excerpt1.length <= 400);
+  assert.match(excerpt1, /Panfluence/i);
+
+  const excerpt2 = buildPromoPreservingExcerpt({
+    script_text: 'Short hook about clinic growth.',
+    notes: 'Subtle CTA mentioning panfluence.com at the end.',
+  }, { maxChars: 400 });
+  assert.match(excerpt2, /panfluence\.com/i);
+});
+
+
+
+test('R1 regression: runLocalRender fallback omits :d= cap when audioPath is set and embeds full promo metadata', async () => {
+  const { chmodSync } = await import('node:fs');
+  const { runLocalRender } = await import('../src/pipeline.mjs');
+  const { writeSilentWav } = await import('../src/voice.mjs');
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-render-argv-'));
+  try {
+    const argvLog = path.join(tmp, 'argv.json');
+    const fakeFfmpeg = path.join(tmp, 'fake-ffmpeg.mjs');
+    writeFileSync(
+      fakeFfmpeg,
+      `#!${process.execPath}\n`
+      + `import { writeFileSync } from 'node:fs';\n`
+      + `const args = process.argv.slice(2);\n`
+      + `writeFileSync(${JSON.stringify(argvLog)}, JSON.stringify(args), 'utf8');\n`
+      + `writeFileSync(args[args.length - 1], Buffer.from('ftypmp42'));\n`,
+      'utf8',
+    );
+    chmodSync(fakeFfmpeg, 0o755);
+
+    const htmlPath = path.join(tmp, 'scene.html');
+    const wavPath = path.join(tmp, 'voice.wav');
+    const outDir = path.join(tmp, 'out');
+    writeFileSync(htmlPath, '<!doctype html><html><body>hi</body></html>', 'utf8');
+    writeSilentWav(wavPath, 4.5, 24000);
+
+    await runLocalRender({
+      bundle: {
+        job_id: 'job_dur_45',
+        brief: {
+          title: 'Clinic Workflow',
+          script_text: 'Dentist morning routine insight. '.repeat(25) + 'Built with Panfluence.',
+        },
+      },
+      htmlPath,
+      outDir,
+      runtime: { ffmpegPath: fakeFfmpeg, playwrightRef: null },
+      audioPath: wavPath,
+      durationSeconds: 3,
+    });
+
+    const argsWithVoice = JSON.parse(readFileSync(argvLog, 'utf8'));
+    assert.ok(argsWithVoice.includes('color=c=0x0B0D12:s=1080x1920:r=30'));
+    assert.ok(!argsWithVoice.some((a) => a.startsWith('color=') && a.includes(':d=')));
+    assert.ok(argsWithVoice.includes(wavPath));
+    assert.ok(argsWithVoice.includes('-shortest'));
+    const commentArg = argsWithVoice.find((a) => a.startsWith('comment=')) || '';
+    assert.ok(commentArg.includes('panfluence_job_id=job_dur_45'));
+    assert.match(commentArg, /Panfluence/i);
+
+    // Without audioPath, :d=durationSeconds IS applied cleanly
+    await runLocalRender({
+      bundle: { job_id: 'job_silent_3', brief: { title: 'Silent', script_text: 'Panfluence test' } },
+      htmlPath,
+      outDir,
+      runtime: { ffmpegPath: fakeFfmpeg, playwrightRef: null },
+      audioPath: null,
+      durationSeconds: 3,
+    });
+    const argsSilent = JSON.parse(readFileSync(argvLog, 'utf8'));
+    assert.ok(argsSilent.includes('color=c=0x0B0D12:s=1080x1920:r=30:d=3'));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+test('R2 regression: Edge-TTS retries transient ECONNRESET once, falls back from DmitryNeural to SvetlanaNeural, and Cyrillic variants match', async () => {
+  const { buildPromoPreservingExcerpt } = await import('../src/pipeline.mjs');
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-edge-r2-'));
+
+  const makeAudioFrame = () => {
+    const hdr = Buffer.from('X-RequestId:r2\r\nContent-Type:audio/mpeg\r\nPath:audio\r\n', 'utf8');
+    const audio = Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0xaa, 0xbb]);
+    const frame = Buffer.alloc(2 + hdr.length + audio.length);
+    frame.writeUInt16BE(hdr.length, 0);
+    hdr.copy(frame, 2);
+    audio.copy(frame, 2 + hdr.length);
+    return frame;
+  };
+
+  try {
+    // 1. Transient ECONNRESET on first connection retries once and succeeds with SvetlanaNeural
+    let attempts = 0;
+    class ResetOnceWs {
+      constructor() {
+        this._l = new Map();
+        this._idx = ++attempts;
+        queueMicrotask(() => {
+          if (this._idx === 1) {
+            this._emit('error', new Error('read ECONNRESET'));
+          } else {
+            this._emit('open', {});
+          }
+        });
+      }
+      addEventListener(t, fn) {
+        if (!this._l.has(t)) this._l.set(t, []);
+        this._l.get(t).push(fn);
+      }
+      _emit(t, ev) { for (const fn of (this._l.get(t) || [])) fn(ev); }
+      send(msg) {
+        if (msg.includes('Path:ssml')) {
+          queueMicrotask(() => {
+            this._emit('message', { data: makeAudioFrame() });
+            this._emit('message', { data: 'X-RequestId:r2\r\nPath:turn.end\r\n\r\n' });
+          });
+        }
+      }
+      close() {}
+    }
+    const out1 = path.join(tmp, 'retry.mp3');
+    const res1 = await synthesizeWithEdgeTts({
+      text: 'Привет от Панфлюенс!',
+      outPath: out1,
+      language: 'ru',
+      WebSocketCtor: ResetOnceWs,
+    });
+    assert.equal(attempts, 2);
+    assert.equal(res1.voiceId, 'ru-RU-SvetlanaNeural');
+    assert.equal(existsSync(out1), true);
+
+    // 2. Explicit ru-RU-DmitryNeural that resets 100% falls back cleanly to ru-RU-SvetlanaNeural
+    const seenVoices = [];
+    class FailDmitryWs {
+      constructor() {
+        this._l = new Map();
+        queueMicrotask(() => this._emit('open', {}));
+      }
+      addEventListener(t, fn) {
+        if (!this._l.has(t)) this._l.set(t, []);
+        this._l.get(t).push(fn);
+      }
+      _emit(t, ev) { for (const fn of (this._l.get(t) || [])) fn(ev); }
+      send(msg) {
+        if (msg.includes('Path:ssml')) {
+          const isDmitry = msg.includes('DmitryNeural');
+          seenVoices.push(isDmitry ? 'Dmitry' : 'Svetlana');
+          queueMicrotask(() => {
+            if (isDmitry) {
+              this._emit('error', new Error('read ECONNRESET'));
+            } else {
+              this._emit('message', { data: makeAudioFrame() });
+              this._emit('message', { data: 'X-RequestId:r2\r\nPath:turn.end\r\n\r\n' });
+            }
+          });
+        }
+      }
+      close() {}
+    }
+    const out2 = path.join(tmp, 'fallback.mp3');
+    const res2 = await synthesizeWithEdgeTts({
+      text: 'Тест резервного голоса.',
+      outPath: out2,
+      voice: 'ru-RU-DmitryNeural',
+      language: 'ru',
+      WebSocketCtor: FailDmitryWs,
+    });
+    assert.equal(res2.voiceId, 'ru-RU-SvetlanaNeural');
+    assert.ok(seenVoices.includes('Dmitry') && seenVoices.includes('Svetlana'));
+    assert.equal(existsSync(out2), true);
+
+    // 3. Cyrillic spelling variants (Панфлуенс / Панфлюэнс) preserved in truncated excerpts
+    const longPrefix = 'A'.repeat(1500);
+    for (const variant of ['Панфлуенс', 'Панфлюэнс', 'Панфлюенс']) {
+      const ex = buildPromoPreservingExcerpt({ script_text: `${longPrefix} попробуй ${variant} сегодня!` }, { maxChars: 200 });
+      assert.ok(ex.includes(variant), `Expected excerpt to preserve ${variant}`);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

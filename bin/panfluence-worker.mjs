@@ -4,12 +4,16 @@ import {
   getAutoStartStatus,
   installAutoStart,
   readWorkerConfig,
+  restartAutoStart,
+  stopAutoStart,
   uninstallAutoStart,
+  waitForBackgroundHeartbeat,
 } from '../src/autostart.mjs';
 import { ensureRuntime } from '../src/bootstrap.mjs';
 import { parseArgs, redactToken, usageText, WORKER_VERSION } from '../src/cli.mjs';
 import { LocalWorkerClient } from '../src/client.mjs';
-import { collectHostInfo } from '../src/platform.mjs';
+import { collectHostInfo, panfluenceHome } from '../src/platform.mjs';
+import { computeFfmpegThreads, computeMaxConcurrentRenders } from '../src/resources.mjs';
 import { WorkerRunner } from '../src/runner.mjs';
 
 function log(msg) {
@@ -24,6 +28,90 @@ function findConfigPathArg(argv) {
     if (a.startsWith('--config=')) return a.slice('--config='.length).trim();
   }
   return null;
+}
+
+async function runBackgroundSetup(opts, explicitCfgPath) {
+  const setupStartedAt = Date.now() - 1_000;
+  const home = panfluenceHome();
+  log(`Setting up Panfluence Worker v${WORKER_VERSION} in background mode (token=${redactToken(opts.token)}, api=${opts.apiUrl})...`);
+
+  // Verify token & connectivity immediately before installing auto-start so a typo fails fast.
+  const hostInfo = await collectHostInfo({ home });
+  if (opts.machineName) {
+    hostInfo.hostname = opts.machineName.slice(0, 120);
+  }
+  const maxConcurrentRenders = computeMaxConcurrentRenders({
+    totalMemBytes: os.totalmem(),
+    cpuCount: os.cpus().length,
+    override: opts.maxRenders,
+  });
+
+  const client = new LocalWorkerClient({ apiUrl: opts.apiUrl, token: opts.token });
+  try {
+    await client.heartbeat({
+      machine_id: hostInfo.machine_id,
+      hostname: hostInfo.hostname,
+      os_platform: hostInfo.os_platform,
+      arch: hostInfo.arch,
+      cpu_count: hostInfo.cpu_count,
+      ram_gb: hostInfo.ram_gb,
+      gpu_info: hostInfo.gpu_info,
+      has_claude: hostInfo.has_claude,
+      has_codex: hostInfo.has_codex,
+      claude_version: hostInfo.claude_version,
+      codex_version: hostInfo.codex_version,
+      worker_version: hostInfo.worker_version,
+      active_job_id: null,
+      lease_token: null,
+      lease_ttl_s: opts.leaseTtlS,
+      max_concurrent_renders: maxConcurrentRenders,
+      background_service: true,
+    }, { retry: false });
+  } catch (err) {
+    process.stderr.write(`[panfluence-worker] Could not connect to Panfluence: ${err.message}\n`);
+    process.exitCode = 1;
+    return;
+  }
+
+  const res = await installAutoStart({
+    token: opts.token,
+    apiUrl: opts.apiUrl,
+    machineName: opts.machineName || os.hostname(),
+    pollMs: opts.pollMs,
+    leaseTtlS: opts.leaseTtlS,
+    maxRenders: opts.maxRenders,
+    bootstrap: opts.bootstrap,
+    home,
+    configPath: explicitCfgPath || null,
+  });
+
+  if (res.warning) {
+    log(`Note: ${res.warning}`);
+  }
+
+  // Wait up to 8s to confirm the newly launched background service checked in cleanly.
+  const hb = res.active
+    ? await waitForBackgroundHeartbeat({ home, sinceMs: setupStartedAt, timeoutMs: 8_000 })
+    : null;
+
+  const summary = [
+    '',
+    'Your computer is now connected and running quietly in the background! You can safely close this Terminal window — Panfluence will stay online even after you restart your computer.',
+    '',
+    `  Machine:          ${hostInfo.hostname} (${hostInfo.os_platform}/${hostInfo.arch}, ${hostInfo.ram_gb} GB RAM)`,
+    `  Render cap:       ${maxConcurrentRenders} simultaneous render${maxConcurrentRenders === 1 ? '' : 's'} (80% RAM safety guard active)`,
+    `  Background mode:  ${res.method}${hb ? ' (verified live heartbeat)' : (res.active ? ' (starting up)' : ' (installed)')}`,
+    `  Logs:             ${res.logPath}`,
+    ...(res.desktopLauncherPath ? [`  1-Click Launcher: ${res.desktopLauncherPath}`] : []),
+    '',
+    'Useful commands:',
+    '  npx -y github:Niknesen/panfluence-worker --status',
+    '  npx -y github:Niknesen/panfluence-worker --restart',
+    '  npx -y github:Niknesen/panfluence-worker --stop',
+    '  npx -y github:Niknesen/panfluence-worker --uninstall',
+    '',
+  ].join('\n');
+  process.stdout.write(summary);
 }
 
 async function main() {
@@ -49,26 +137,25 @@ async function main() {
     return;
   }
 
-  if (opts.install) {
-    const res = await installAutoStart({
-      token: opts.token,
-      apiUrl: opts.apiUrl,
-      machineName: opts.machineName || os.hostname(),
-      pollMs: opts.pollMs,
-      leaseTtlS: opts.leaseTtlS,
-      bootstrap: opts.bootstrap,
-      configPath: explicitCfgPath || null,
-    });
-    log(`Installed auto-start (${res.platform}/${res.method}): service=${res.servicePath}, config=${res.configPath}, active=${res.active}`);
-    if (res.warning) {
-      log(`Note: ${res.warning}`);
-    }
-    return;
-  }
-
   if (opts.uninstall) {
     const res = await uninstallAutoStart({ configPath: explicitCfgPath || null });
     log(`Uninstalled auto-start (${res.platform}): removed=${res.removed.length} item(s), configRemoved=${res.configRemoved}`);
+    return;
+  }
+
+  if (opts.stop) {
+    const res = await stopAutoStart();
+    log(`Stopped background worker (${res.platform}, stopped=${res.stopped}).`);
+    return;
+  }
+
+  if (opts.restart) {
+    const setupStartedAt = Date.now() - 1_000;
+    const res = await restartAutoStart({ configPath: explicitCfgPath || null });
+    const hb = res.active
+      ? await waitForBackgroundHeartbeat({ sinceMs: setupStartedAt, timeoutMs: 8_000 })
+      : null;
+    log(`Restarted background worker (${res.platform}/${res.method}, active=${res.active}, heartbeat=${Boolean(hb)}).`);
     return;
   }
 
@@ -78,19 +165,34 @@ async function main() {
     return;
   }
 
-  log(`Starting v${WORKER_VERSION} (token=${redactToken(opts.token)}, api=${opts.apiUrl})`);
+  // Default behavior (and --install): set up quiet auto-start background service + 1-click Desktop launcher!
+  // Use --foreground (used by launchd/systemd/Windows wrapper), --once, or --dry-run to run directly in this terminal.
+  const runInBackgroundSetup = opts.install || (!opts.foreground && !opts.once && !opts.dryRun);
+  if (runInBackgroundSetup) {
+    await runBackgroundSetup(opts, explicitCfgPath);
+    return;
+  }
+
+  const home = panfluenceHome();
+  log(`Starting v${WORKER_VERSION} in foreground (token=${redactToken(opts.token)}, api=${opts.apiUrl})`);
   const [hostInfo, runtime] = await Promise.all([
-    collectHostInfo(),
+    collectHostInfo({ home }),
     ensureRuntime({ autoInstall: opts.bootstrap, log }),
   ]);
   if (opts.machineName) {
     hostInfo.hostname = opts.machineName.slice(0, 120);
   }
+  const maxConcurrentRenders = computeMaxConcurrentRenders({
+    totalMemBytes: os.totalmem(),
+    cpuCount: os.cpus().length,
+    override: opts.maxRenders,
+  });
+  const ffmpegThreads = computeFfmpegThreads(hostInfo.cpu_count || os.cpus().length);
 
   log(
     `Machine: ${hostInfo.hostname} (${hostInfo.os_platform}/${hostInfo.arch}, ${hostInfo.cpu_count} CPU, ${hostInfo.ram_gb} GB RAM`
     + (hostInfo.gpu_info ? `, GPU: ${hostInfo.gpu_info}` : '')
-    + `)`,
+    + `, maxRenders=${maxConcurrentRenders}, ffmpegThreads=${ffmpegThreads}, ramGuard=80%)`,
   );
   log(
     `Local tools: claude=${hostInfo.has_claude ? (hostInfo.claude_version || 'found') : 'missing'}, `
@@ -112,6 +214,10 @@ async function main() {
     leaseTtlS: opts.leaseTtlS,
     once: opts.once,
     dryRun: opts.dryRun,
+    maxConcurrentRenders,
+    ffmpegThreads,
+    backgroundService: process.env.PANFLUENCE_BACKGROUND_SERVICE === '1',
+    home,
     log,
   });
 

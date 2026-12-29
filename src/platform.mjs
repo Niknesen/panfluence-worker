@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { WORKER_VERSION } from './cli.mjs';
+import { applyPolitePriority } from './resources.mjs';
 
 const execFileAsync = promisify(execFileCb);
 
@@ -22,6 +23,18 @@ export function jobsDir(home = panfluenceHome()) {
 
 export function modelsDir(home = panfluenceHome()) {
   return path.join(home, 'models');
+}
+
+export function heartbeatFilePath(home = panfluenceHome()) {
+  return path.join(home, 'heartbeat.json');
+}
+
+export function pidFilePath(home = panfluenceHome()) {
+  return path.join(home, 'worker.pid');
+}
+
+export function workerLogPath(home = panfluenceHome()) {
+  return path.join(home, 'worker.log');
 }
 
 /**
@@ -127,18 +140,27 @@ export function quoteWindowsCmdArg(value) {
   return out;
 }
 
-export function buildSpawnSpec(commandPath, args, { platform = process.platform } = {}) {
+export function buildSpawnSpec(commandPath, args, { platform = process.platform, polite = false } = {}) {
   const isWin = platform === 'win32';
   const lower = String(commandPath || '').toLowerCase();
   if (isWin && (lower.endsWith('.cmd') || lower.endsWith('.bat'))) {
     const comspec = process.env.ComSpec || 'cmd.exe';
     const parts = [quoteWindowsCmdArg(commandPath), ...args.map((a) => quoteWindowsCmdArg(a))];
-    // cmd.exe /d /s /c "..." strips the single outer quote pair, executing the quoted command + args intact.
     return {
       command: comspec,
       args: ['/d', '/s', '/c', `"${parts.join(' ')}"`],
       windowsHide: true,
       windowsVerbatimArguments: true,
+      polite: Boolean(polite),
+    };
+  }
+  if (!isWin && polite) {
+    return {
+      command: 'nice',
+      args: ['-n', '10', commandPath, ...args],
+      windowsHide: true,
+      windowsVerbatimArguments: false,
+      polite: true,
     };
   }
   return {
@@ -146,18 +168,25 @@ export function buildSpawnSpec(commandPath, args, { platform = process.platform 
     args,
     windowsHide: true,
     windowsVerbatimArguments: false,
+    polite: Boolean(polite),
   };
 }
 
 export function spawnTool(commandPath, args, options = {}) {
-  const spec = buildSpawnSpec(commandPath, args, { platform: options.platform || process.platform });
-  return spawn(spec.command, spec.args, {
+  const platform = options.platform || process.platform;
+  const polite = Boolean(options.polite);
+  const spec = buildSpawnSpec(commandPath, args, { platform, polite });
+  const child = spawn(spec.command, spec.args, {
     cwd: options.cwd,
     env: options.env || process.env,
     stdio: options.stdio || ['ignore', 'pipe', 'pipe'],
     windowsHide: spec.windowsHide,
     windowsVerbatimArguments: spec.windowsVerbatimArguments,
   });
+  if (polite && child && child.pid) {
+    applyPolitePriority(child.pid, { platform });
+  }
+  return child;
 }
 
 export async function probeCommandVersion(commandPath, {

@@ -1,10 +1,18 @@
-import { listResumableJobIds } from './checkpoint.mjs';
+import { atomicWriteFile, listResumableJobIds } from './checkpoint.mjs';
 import {
   isJobCancelledError,
   isLeaseExpiredError,
   WorkerApiError,
 } from './client.mjs';
 import { executeJob, isResumableJobError } from './pipeline.mjs';
+import { heartbeatFilePath, panfluenceHome } from './platform.mjs';
+import {
+  canStartRenderSlot,
+  computeFfmpegThreads,
+  computeMaxConcurrentRenders,
+  DEFAULT_MAX_RAM_USAGE_RATIO,
+  readMemoryPressure,
+} from './resources.mjs';
 
 export class WorkerRunner {
   constructor({
@@ -16,6 +24,12 @@ export class WorkerRunner {
     leaseTtlS = 180,
     once = false,
     dryRun = false,
+    maxConcurrentRenders = null,
+    maxRamUsageRatio = DEFAULT_MAX_RAM_USAGE_RATIO,
+    backgroundService = process.env.PANFLUENCE_BACKGROUND_SERVICE === '1',
+    home = null,
+    ffmpegThreads = null,
+    readMemoryPressureFn = readMemoryPressure,
     executeJobFn = executeJob,
     log = () => {},
   }) {
@@ -27,6 +41,16 @@ export class WorkerRunner {
     this.leaseTtlS = leaseTtlS;
     this.once = once;
     this.dryRun = dryRun;
+    this.maxConcurrentRenders = computeMaxConcurrentRenders({
+      totalMemBytes: hostInfo?.ram_gb ? hostInfo.ram_gb * (1024 ** 3) : undefined,
+      cpuCount: hostInfo?.cpu_count || undefined,
+      override: maxConcurrentRenders,
+    });
+    this.maxRamUsageRatio = maxRamUsageRatio;
+    this.backgroundService = Boolean(backgroundService);
+    this.home = home || runtime?.home || panfluenceHome();
+    this.ffmpegThreads = ffmpegThreads || computeFfmpegThreads(hostInfo?.cpu_count || undefined);
+    this.readMemoryPressureFn = readMemoryPressureFn;
     this.executeJobFn = executeJobFn;
     this.log = log;
 
@@ -34,17 +58,23 @@ export class WorkerRunner {
     this._sleepResolve = null;
     this._sleepTimer = null;
     this._heartbeatTimer = null;
-    this._activeJob = null;
-    this._pendingResumeJobId = null;
+    this._activeJobs = new Map();
+    this._pendingResumeJobIds = new Set();
+    this._fatalErr = null;
+    this._lastRamLogAt = 0;
   }
 
   stop(signal = 'SIGTERM') {
     if (this.stopping) return;
     this.stopping = true;
     this.log(`Shutting down gracefully (${signal})...`);
-    if (!this._activeJob) {
+    if (this._activeJobs.size === 0) {
       this._stopLeaseHeartbeat();
     }
+    this._wake();
+  }
+
+  _wake() {
     if (this._sleepTimer) {
       clearTimeout(this._sleepTimer);
       this._sleepTimer = null;
@@ -68,7 +98,7 @@ export class WorkerRunner {
     });
   }
 
-  _heartbeatPayload(active = null) {
+  _heartbeatPayload(active = null, memoryPressure = null) {
     return {
       machine_id: this.hostInfo.machine_id,
       hostname: this.hostInfo.hostname,
@@ -85,23 +115,59 @@ export class WorkerRunner {
       active_job_id: active ? active.job_id : null,
       lease_token: active ? active.lease_token : null,
       lease_ttl_s: this.leaseTtlS,
+      max_concurrent_renders: this.maxConcurrentRenders,
+      background_service: this.backgroundService,
+      active_jobs: this._activeJobs.size,
+      ...(memoryPressure && Number.isFinite(memoryPressure.usedRatio)
+        ? { ram_used_pct: Math.round(memoryPressure.usedRatio * 100) }
+        : {}),
     };
   }
 
-  _startLeaseHeartbeat(claim) {
-    this._stopLeaseHeartbeat();
-    const intervalMs = Math.max(5_000, Math.floor((claim.lease_ttl_s || this.leaseTtlS) * 1000 / 3));
+  _recordHeartbeatFile(memoryPressure = null) {
+    try {
+      const payload = {
+        ok: true,
+        at: new Date().toISOString(),
+        pid: process.pid,
+        worker_version: this.hostInfo.worker_version,
+        machine_id: this.hostInfo.machine_id,
+        max_concurrent_renders: this.maxConcurrentRenders,
+        background_service: this.backgroundService,
+        active_jobs: this._activeJobs.size,
+        ...(memoryPressure && Number.isFinite(memoryPressure.usedRatio)
+          ? { ram_used_pct: Math.round(memoryPressure.usedRatio * 100) }
+          : {}),
+      };
+      atomicWriteFile(heartbeatFilePath(this.home), JSON.stringify(payload, null, 2) + '\n', { mode: 0o600 });
+    } catch {
+      // non-fatal status file write
+    }
+  }
+
+  async _sendHeartbeat(active = null, { retry = true, memoryPressure = null } = {}) {
+    const res = await this.client.heartbeat(this._heartbeatPayload(active, memoryPressure), { retry });
+    this._recordHeartbeatFile(memoryPressure);
+    return res;
+  }
+
+  _ensureLeaseHeartbeat() {
+    if (this._heartbeatTimer) return;
+    const intervalMs = Math.max(5_000, Math.floor(this.leaseTtlS * 1000 / 3));
     this._heartbeatTimer = setInterval(() => {
-      if (!this._activeJob) return;
-      this.client.heartbeat(this._heartbeatPayload(claim))
-        .then((res) => {
-          if (res && res.lease_renewed === false) {
-            this.log(`Lease heartbeat noticed lease expired for ${claim.job_id}; will re-claim from checkpoint.`);
-          }
-        })
-        .catch((err) => {
-          this.log(`Lease heartbeat warning: ${err.message}`);
-        });
+      if (this._activeJobs.size === 0) return;
+      for (const entry of this._activeJobs.values()) {
+        const claim = entry.claim;
+        this._sendHeartbeat(claim)
+          .then((res) => {
+            if (res && res.lease_renewed === false) {
+              this.log(`Lease heartbeat noticed lease expired for ${claim.job_id}; will re-claim from checkpoint.`);
+            }
+          })
+          .catch((err) => {
+            this.log(`Lease heartbeat warning: ${err.message}`);
+          });
+      }
     }, intervalMs);
     if (typeof this._heartbeatTimer.unref === 'function') {
       this._heartbeatTimer.unref();
@@ -116,9 +182,66 @@ export class WorkerRunner {
   }
 
   _pickPreferredJobId() {
-    if (this._pendingResumeJobId) return this._pendingResumeJobId;
+    for (const id of this._pendingResumeJobIds) {
+      if (!this._activeJobs.has(id)) return id;
+    }
     const resumable = listResumableJobIds(this.runtime?.jobsDir);
-    return resumable.length ? resumable[0] : null;
+    for (const id of resumable) {
+      if (!this._activeJobs.has(id)) return id;
+    }
+    return null;
+  }
+
+  _launchClaim(claim) {
+    this._ensureLeaseHeartbeat();
+    const runPromise = (async () => {
+      try {
+        await this.executeJobFn({
+          client: this.client,
+          claim,
+          runtime: this.runtime,
+          hostInfo: this.hostInfo,
+          dryRun: this.dryRun,
+          ffmpegThreads: this.ffmpegThreads,
+          log: this.log,
+        });
+        this._pendingResumeJobIds.delete(claim.job_id);
+      } catch (jobErr) {
+        if (isJobCancelledError(jobErr)) {
+          this._pendingResumeJobIds.delete(claim.job_id);
+          this.log(`Job ${claim.job_id} was cancelled; continuing worker loop.`);
+        } else if (isLeaseExpiredError(jobErr) || isResumableJobError(jobErr)) {
+          if (jobErr instanceof WorkerApiError && jobErr.fatal) {
+            this._fatalErr = jobErr;
+            this.stopping = true;
+            return;
+          }
+          this._pendingResumeJobIds.add(claim.job_id);
+          this.log(`Job ${claim.job_id} interrupted (${jobErr.message}); checkpoint kept, will auto-reclaim.`);
+          if (this.once) {
+            this._fatalErr = jobErr;
+          }
+        } else {
+          this._fatalErr = jobErr;
+          if (this.once) {
+            this.stopping = true;
+          } else {
+            this.log(`Job ${claim.job_id} failed: ${jobErr.message}`);
+            this._fatalErr = null;
+          }
+        }
+      } finally {
+        this._activeJobs.delete(claim.job_id);
+        if (this._activeJobs.size === 0) {
+          this._stopLeaseHeartbeat();
+        }
+        await this._sendHeartbeat(null, { retry: false }).catch(() => {});
+        this._wake();
+      }
+    })();
+
+    this._activeJobs.set(claim.job_id, { claim, promise: runPromise });
+    return runPromise;
   }
 
   async run() {
@@ -128,8 +251,9 @@ export class WorkerRunner {
       this.log(`Found ${startupResumable.length} local checkpoint(s) on startup (${startupResumable.join(', ')}); will auto-resume.`);
     }
 
+    const initialMem = await this.readMemoryPressureFn().catch(() => null);
     try {
-      await this.client.heartbeat(this._heartbeatPayload(null));
+      await this._sendHeartbeat(null, { memoryPressure: initialMem });
     } catch (err) {
       if (err instanceof WorkerApiError && err.fatal) {
         throw err;
@@ -138,7 +262,32 @@ export class WorkerRunner {
     }
 
     while (!this.stopping) {
+      if (this._fatalErr) break;
       try {
+        const mem = await this.readMemoryPressureFn().catch(() => null);
+        const slot = canStartRenderSlot({
+          activeCount: this._activeJobs.size,
+          maxConcurrentRenders: this.maxConcurrentRenders,
+          memoryPressure: mem,
+          maxRamUsageRatio: this.maxRamUsageRatio,
+        });
+
+        if (!slot.allowed) {
+          if (slot.reason === 'ram_ceiling') {
+            const now = Date.now();
+            if (now - this._lastRamLogAt >= 15_000) {
+              this._lastRamLogAt = now;
+              const pct = Math.round(slot.usedRatio * 100);
+              const capPct = Math.round(slot.maxRamUsageRatio * 100);
+              this.log(`Memory at ${pct}% (>= ${capPct}% safety ceiling; active=${slot.activeCount}/${slot.maxConcurrentRenders}); leaving RAM headroom before claiming next render.`);
+            }
+          }
+          if (this.once && this._activeJobs.size === 0) break;
+          await this._sendHeartbeat(null, { retry: false, memoryPressure: mem }).catch(() => {});
+          await this._sleep(this.pollMs);
+          continue;
+        }
+
         const preferredJobId = this._pickPreferredJobId();
         const claimPayload = {
           lease_ttl_s: this.leaseTtlS,
@@ -151,53 +300,23 @@ export class WorkerRunner {
         const claim = res?.job || null;
         if (!claim) {
           if (this.once) break;
-          await this.client.heartbeat(this._heartbeatPayload(null), { retry: false }).catch(() => {});
+          await this._sendHeartbeat(null, { retry: false, memoryPressure: mem }).catch(() => {});
           await this._sleep(backoffMs);
           backoffMs = Math.min(this.maxBackoffMs, Math.round(backoffMs * 1.5));
           continue;
         }
 
         backoffMs = this.pollMs;
-        this._activeJob = claim;
-        this._startLeaseHeartbeat(claim);
-        try {
-          await this.executeJobFn({
-            client: this.client,
-            claim,
-            runtime: this.runtime,
-            hostInfo: this.hostInfo,
-            dryRun: this.dryRun,
-            log: this.log,
-          });
-          if (this._pendingResumeJobId === claim.job_id) {
-            this._pendingResumeJobId = null;
-          }
-        } catch (jobErr) {
-          if (isJobCancelledError(jobErr)) {
-            if (this._pendingResumeJobId === claim.job_id) {
-              this._pendingResumeJobId = null;
-            }
-            this.log(`Job ${claim.job_id} was cancelled; continuing worker loop.`);
-          } else if (isLeaseExpiredError(jobErr) || isResumableJobError(jobErr)) {
-            if (jobErr instanceof WorkerApiError && jobErr.fatal) {
-              throw jobErr;
-            }
-            this._pendingResumeJobId = claim.job_id;
-            this.log(`Job ${claim.job_id} interrupted (${jobErr.message}); checkpoint kept, will auto-reclaim.`);
-            if (this.stopping) break;
-            if (this.once) throw jobErr;
-            await this._sleep(Math.min(backoffMs, 2_000));
-            backoffMs = Math.min(this.maxBackoffMs, Math.round(backoffMs * 2));
-            continue;
-          } else {
-            throw jobErr;
-          }
-        } finally {
-          this._stopLeaseHeartbeat();
-          this._activeJob = null;
-          await this.client.heartbeat(this._heartbeatPayload(null)).catch(() => {});
+        const jobPromise = this._launchClaim(claim);
+        if (this.once) {
+          await jobPromise;
+          break;
         }
-        if (this.once) break;
+        // If we have another free render slot (e.g. >=24GB RAM allows 2 concurrent renders),
+        // loop immediately to check RAM headroom and pull another queued reel if safe; otherwise wait cleanly.
+        if (this._activeJobs.size >= this.maxConcurrentRenders) {
+          await this._sleep(this.pollMs);
+        }
       } catch (err) {
         if (err instanceof WorkerApiError && err.fatal) {
           this.log(`Fatal auth error: ${err.message}`);
@@ -209,6 +328,15 @@ export class WorkerRunner {
         backoffMs = Math.min(this.maxBackoffMs, Math.round(backoffMs * 2));
       }
     }
+
+    if (this._activeJobs.size > 0) {
+      await Promise.allSettled([...this._activeJobs.values()].map((e) => e.promise));
+    }
     this._stopLeaseHeartbeat();
+    if (this._fatalErr) {
+      const err = this._fatalErr;
+      this._fatalErr = null;
+      throw err;
+    }
   }
 }

@@ -1,0 +1,526 @@
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, it } from 'node:test';
+import {
+  desktopLauncherPath,
+  getAutoStartStatus,
+  installAutoStart,
+  LAUNCHD_LABEL,
+  macPlistPath,
+  readWorkerConfig,
+  renderMacDesktopLauncher,
+  renderMacPlist,
+  renderRunWorkerSh,
+  renderWindowsDesktopLauncher,
+  renderWindowsLauncherCmd,
+  renderWindowsLauncherVbs,
+  restartAutoStart,
+  runWorkerCmdPath,
+  runWorkerShPath,
+  saveWorkerConfig,
+  stopAutoStart,
+  uninstallAutoStart,
+  WINDOWS_TASK_NAME,
+} from '../src/autostart.mjs';
+import { parseArgs, WORKER_VERSION } from '../src/cli.mjs';
+import { buildSpawnSpec } from '../src/platform.mjs';
+import {
+  applyPolitePriority,
+  canStartRenderSlot,
+  computeFfmpegThreads,
+  computeMaxConcurrentRenders,
+  parseLinuxMeminfo,
+  parseMacVmStat,
+  readMemoryPressure,
+} from '../src/resources.mjs';
+import { WorkerRunner } from '../src/runner.mjs';
+
+const GB = 1024 ** 3;
+
+function tmpDir(prefix = 'pf-v030-') {
+  return mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+describe('v0.3.0 CLI parsing & flags', () => {
+  it('bumps worker version to 0.3.0 and supports management + foreground + max-renders flags', () => {
+    assert.equal(WORKER_VERSION, '0.3.0');
+
+    const fg = parseArgs(['--foreground', '--token=pflw_test_token_123456', '--max-renders=2'], {});
+    assert.equal(fg.foreground, true);
+    assert.equal(fg.maxRenders, 2);
+
+    const st = parseArgs(['--status'], {});
+    assert.equal(st.status, true);
+
+    const stop = parseArgs(['--stop'], {});
+    assert.equal(stop.stop, true);
+
+    const restart = parseArgs(['--restart'], {});
+    assert.equal(restart.restart, true);
+
+    const uninst = parseArgs(['--uninstall'], {});
+    assert.equal(uninst.uninstall, true);
+
+    assert.throws(() => parseArgs(['--token=pflw_abc', '--max-renders=0'], {}), /--max-renders/);
+    assert.throws(() => parseArgs(['--token=pflw_abc', '--max-renders=9'], {}), /--max-renders/);
+    assert.throws(() => parseArgs(['--stop', '--restart'], {}), /Specify at most one/);
+  });
+});
+
+describe('v0.3.0 RAM-aware concurrency cap & 80% RAM headroom guard', () => {
+  it('caps concurrent renders by RAM (8GB/16GB/18GB -> 1, 24GB/32GB/64GB -> 2) with optional override', () => {
+    assert.equal(computeMaxConcurrentRenders({ totalMemBytes: 8 * GB, cpuCount: 8 }), 1);
+    assert.equal(computeMaxConcurrentRenders({ totalMemBytes: 16 * GB, cpuCount: 10 }), 1);
+    assert.equal(computeMaxConcurrentRenders({ totalMemBytes: 18 * GB, cpuCount: 11 }), 1);
+    assert.equal(computeMaxConcurrentRenders({ totalMemBytes: 24 * GB, cpuCount: 10 }), 2);
+    assert.equal(computeMaxConcurrentRenders({ totalMemBytes: 32 * GB, cpuCount: 12 }), 2);
+    assert.equal(computeMaxConcurrentRenders({ totalMemBytes: 64 * GB, cpuCount: 16 }), 2);
+    // Tiny CPU machine stays capped at 1 even with 24GB RAM
+    assert.equal(computeMaxConcurrentRenders({ totalMemBytes: 24 * GB, cpuCount: 4 }), 1);
+    // Explicit --max-renders override respected
+    assert.equal(computeMaxConcurrentRenders({ totalMemBytes: 16 * GB, cpuCount: 8, override: 2 }), 2);
+    assert.equal(computeMaxConcurrentRenders({ totalMemBytes: 64 * GB, cpuCount: 16, override: 1 }), 1);
+  });
+
+  it('caps FFmpeg threads to <= 75% of CPU cores', () => {
+    assert.equal(computeFfmpegThreads(1), 1);
+    assert.equal(computeFfmpegThreads(2), 1);
+    assert.equal(computeFfmpegThreads(4), 3);
+    assert.equal(computeFfmpegThreads(8), 6);
+    assert.equal(computeFfmpegThreads(12), 9);
+    assert.equal(computeFfmpegThreads(16), 12);
+  });
+
+  it('parses macOS vm_stat free+inactive+speculative+purgeable pages accurately', () => {
+    const sample = [
+      'Mach Virtual Memory Statistics: (page size of 16384 bytes)',
+      'Pages free:                               262144.',
+      'Pages active:                             524288.',
+      'Pages inactive:                           262144.',
+      'Pages speculative:                         65536.',
+      'Pages wired down:                         262144.',
+      'Pages purgeable:                           65536.',
+    ].join('\n');
+    // Total available pages = 262144 + 262144 + 65536 + 65536 = 655360 pages * 16384 = 10 GB
+    const res = parseMacVmStat(sample, 32 * GB);
+    assert.ok(res);
+    assert.equal(res.source, 'vm_stat');
+    assert.equal(res.availableBytes, 10 * GB);
+    assert.equal(res.usedBytes, 22 * GB);
+    assert.ok(Math.abs(res.usedRatio - (22 / 32)) < 0.0001);
+  });
+
+  it('parses Linux /proc/meminfo MemAvailable accurately', () => {
+    const sample = [
+      'MemTotal:       16777216 kB',
+      'MemFree:          524288 kB',
+      'MemAvailable:    4194304 kB',
+    ].join('\n');
+    const res = parseLinuxMeminfo(sample, 16 * GB);
+    assert.ok(res);
+    assert.equal(res.source, 'proc_meminfo');
+    assert.equal(res.availableBytes, 4 * GB);
+    assert.ok(Math.abs(res.usedRatio - 0.75) < 0.0001);
+  });
+
+  it('readMemoryPressure uses vm_stat on darwin, /proc/meminfo on linux, os.freemem on win32', async () => {
+    const mac = await readMemoryPressure({
+      platform: 'darwin',
+      totalmemFn: () => 24 * GB,
+      freememFn: () => 1 * GB,
+      execFileFn: async () => ({
+        stdout: 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 393216.\nPages inactive: 393216.\n',
+      }),
+    });
+    assert.equal(mac.source, 'vm_stat');
+    assert.equal(mac.availableBytes, 12 * GB);
+    assert.ok(Math.abs(mac.usedRatio - 0.5) < 0.001);
+
+    const win = await readMemoryPressure({
+      platform: 'win32',
+      totalmemFn: () => 16 * GB,
+      freememFn: () => 2 * GB,
+    });
+    assert.equal(win.source, 'os_freemem');
+    assert.ok(Math.abs(win.usedRatio - 0.875) < 0.001);
+  });
+
+  it('80% RAM headroom guard blocks 2nd slot (and 1st slot) when RAM >= 80%, allows when < 80%', () => {
+    // 24GB machine (cap=2), 1 render active, RAM at 82% -> BLOCK 2nd slot
+    const blocked2nd = canStartRenderSlot({
+      activeCount: 1,
+      maxConcurrentRenders: 2,
+      memoryPressure: { usedRatio: 0.82 },
+    });
+    assert.equal(blocked2nd.allowed, false);
+    assert.equal(blocked2nd.reason, 'ram_ceiling');
+
+    // Exact 80% boundary -> BLOCK
+    const blockedExact = canStartRenderSlot({
+      activeCount: 1,
+      maxConcurrentRenders: 2,
+      memoryPressure: { usedRatio: 0.80 },
+    });
+    assert.equal(blockedExact.allowed, false);
+    assert.equal(blockedExact.reason, 'ram_ceiling');
+
+    // RAM at 74% -> ALLOW 2nd slot
+    const allowed2nd = canStartRenderSlot({
+      activeCount: 1,
+      maxConcurrentRenders: 2,
+      memoryPressure: { usedRatio: 0.74 },
+    });
+    assert.equal(allowed2nd.allowed, true);
+    assert.equal(allowed2nd.reason, null);
+
+    // 2 renders active at cap=2 -> BLOCK by concurrency_cap even with plenty of RAM
+    const capped = canStartRenderSlot({
+      activeCount: 2,
+      maxConcurrentRenders: 2,
+      memoryPressure: { usedRatio: 0.40 },
+    });
+    assert.equal(capped.allowed, false);
+    assert.equal(capped.reason, 'concurrency_cap');
+  });
+
+  it('polite spawn spec wraps POSIX with nice -n 10 and applies BELOW_NORMAL on Windows', () => {
+    const macSpec = buildSpawnSpec('/usr/local/bin/ffmpeg', ['-y', '-i', 'in.mp4'], { platform: 'darwin', polite: true });
+    assert.equal(macSpec.command, 'nice');
+    assert.deepEqual(macSpec.args, ['-n', '10', '/usr/local/bin/ffmpeg', '-y', '-i', 'in.mp4']);
+
+    let setPrioCalled = null;
+    const ok = applyPolitePriority(4242, {
+      platform: 'win32',
+      setPriorityFn: (pid, prio) => { setPrioCalled = { pid, prio }; },
+    });
+    assert.equal(ok, true);
+    assert.equal(setPrioCalled.pid, 4242);
+    assert.equal(setPrioCalled.prio, os.constants.priority.PRIORITY_BELOW_NORMAL);
+  });
+});
+
+describe('v0.3.0 Auto-start plist, runner scripts, 1-click Desktop launcher, and config 0600', () => {
+  it('saves config with 0600 permissions and never leaks token into plist or runner scripts', () => {
+    const root = tmpDir();
+    try {
+      const home = path.join(root, '.panfluence');
+      const token = 'pflw_super_secret_token_do_not_leak_999';
+      const saved = saveWorkerConfig({ token, apiUrl: 'https://panfluence.com', maxRenders: 2 }, { home, platform: 'linux' });
+      const mode = statSync(saved.path).mode & 0o777;
+      assert.equal(mode, 0o600);
+      assert.equal(readWorkerConfig({ home })?.maxRenders, 2);
+
+      const sh = renderRunWorkerSh({
+        nodePath: '/Users/alice/.nvm/versions/node/v22.12.0/bin/node',
+        entryPath: '/Users/alice/.panfluence/worker-app/bin/panfluence-worker.mjs',
+        cfgPath: saved.path,
+        homedir: '/Users/alice',
+      });
+      assert.match(sh, /\/Users\/alice\/\.nvm\/versions\/node\/v22\.12\.0\/bin\/node/);
+      assert.match(sh, /--foreground/);
+      assert.match(sh, /\/opt\/homebrew\/bin/);
+      assert.doesNotMatch(sh, new RegExp(token));
+
+      const plist = renderMacPlist({
+        nodePath: '/Users/alice/.nvm/versions/node/v22.12.0/bin/node',
+        runWorkerSh: runWorkerShPath(home),
+        cfgPath: saved.path,
+        homedir: '/Users/alice',
+      });
+      assert.match(plist, /<key>RunAtLoad<\/key>\s*<true\/>/);
+      assert.match(plist, /<key>SuccessfulExit<\/key>\s*<false\/>/);
+      assert.match(plist, /<key>NetworkState<\/key>\s*<true\/>/);
+      assert.match(plist, /worker\.log/);
+      assert.match(plist, /\/Users\/alice\/\.nvm\/versions\/node\/v22\.12\.0\/bin/);
+      assert.doesNotMatch(plist, new RegExp(token));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('installs macOS LaunchAgent via launchctl bootstrap + creates 1-click Desktop launcher without overwriting', async () => {
+    const root = tmpDir();
+    try {
+      const homedir = path.join(root, 'home');
+      const home = path.join(homedir, '.panfluence');
+      mkdirSync(path.join(homedir, 'Desktop'), { recursive: true });
+
+      const calls = [];
+      const execFileFn = async (cmd, args) => {
+        calls.push([cmd, ...args]);
+        return { stdout: '', stderr: '' };
+      };
+
+      const res = await installAutoStart({
+        token: 'pflw_mac_secret_token_1234567890',
+        home,
+        homedir,
+        platform: 'darwin',
+        nodePath: '/opt/homebrew/bin/node',
+        entryPath: '/tmp/custom/panfluence-worker.mjs',
+        stageApp: false,
+        execFileFn,
+        uid: '501',
+      });
+
+      assert.equal(res.ok, true);
+      assert.equal(res.active, true);
+      assert.equal(res.method, 'launchd');
+      assert.ok(existsSync(res.servicePath));
+      assert.ok(existsSync(res.runnerPath));
+      assert.ok(calls.some((c) => c[0] === 'launchctl' && c[1] === 'bootstrap' && c[2] === 'gui/501'));
+
+      // 1-click Desktop launcher created cleanly with +x
+      const launcher = desktopLauncherPath({ homedir, platform: 'darwin' });
+      assert.equal(res.desktopLauncherCreated, true);
+      assert.equal(res.desktopLauncherPath, launcher);
+      assert.ok(existsSync(launcher));
+      assert.equal(statSync(launcher).mode & 0o111, 0o111);
+      const launcherText = readFileSync(launcher, 'utf8');
+      assert.match(launcherText, new RegExp(LAUNCHD_LABEL));
+      assert.doesNotMatch(launcherText, /pflw_mac_secret_token/);
+
+      // If user deletes Desktop launcher, restart must NOT overwrite/recreate it
+      rmSync(launcher);
+      const restarted = await restartAutoStart({
+        home,
+        homedir,
+        platform: 'darwin',
+        nodePath: '/opt/homebrew/bin/node',
+        entryPath: '/tmp/custom/panfluence-worker.mjs',
+        execFileFn,
+        uid: '501',
+      });
+      assert.equal(restarted.ok, true);
+      assert.equal(existsSync(launcher), false);
+
+      const st = await getAutoStartStatus({ home, homedir, platform: 'darwin', execFileFn });
+      assert.equal(st.installed, true);
+      assert.equal(st.active, true);
+
+      await stopAutoStart({ home, homedir, platform: 'darwin', execFileFn, uid: '501' });
+      const uninst = await uninstallAutoStart({ home, homedir, platform: 'darwin', execFileFn, uid: '501' });
+      assert.equal(uninst.ok, true);
+      assert.equal(uninst.configRemoved, true);
+      assert.equal(existsSync(macPlistPath(homedir)), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('installs Windows ONLOGON task + Startup fallback + hidden VBS + 1-click Desktop .cmd launcher', async () => {
+    const root = tmpDir();
+    try {
+      const homedir = path.join(root, 'winhome');
+      const home = path.join(homedir, '.panfluence');
+      const appData = path.join(homedir, 'AppData', 'Roaming');
+      mkdirSync(path.join(homedir, 'Desktop'), { recursive: true });
+
+      const spawned = [];
+      const spawnFn = (cmd, args, opts) => {
+        spawned.push({ cmd, args, opts });
+        return { unref() {} };
+      };
+      const execFileFn = async (cmd, args) => {
+        if (cmd === 'schtasks.exe' && args[0] === '/Create') {
+          throw new Error('Access denied');
+        }
+        return { stdout: '', stderr: '' };
+      };
+
+      const res = await installAutoStart({
+        token: 'pflw_win_secret_token_1234567890',
+        home,
+        homedir,
+        appData,
+        platform: 'win32',
+        nodePath: 'C:\\Program Files\\nodejs\\node.exe',
+        entryPath: 'C:\\Users\\Alice\\.panfluence\\worker-app\\bin\\panfluence-worker.mjs',
+        stageApp: false,
+        execFileFn,
+        spawnFn,
+      });
+
+      assert.equal(res.ok, true);
+      assert.equal(res.method, 'startup-folder');
+      assert.equal(res.active, true);
+      assert.ok(existsSync(res.servicePath));
+      assert.ok(existsSync(runWorkerCmdPath(home)));
+      const cmdBody = readFileSync(runWorkerCmdPath(home), 'utf8');
+      assert.match(cmdBody, /--foreground/);
+      assert.doesNotMatch(cmdBody, /pflw_win_secret_token/);
+      assert.equal(spawned.length, 1);
+      assert.equal(spawned[0].opts.windowsHide, true);
+
+      const desktopCmd = desktopLauncherPath({ homedir, platform: 'win32' });
+      assert.ok(existsSync(desktopCmd));
+      const desktopBody = readFileSync(desktopCmd, 'utf8');
+      assert.match(desktopBody, /wscript\.exe/);
+      assert.doesNotMatch(desktopBody, /pflw_win_secret_token/);
+
+      const vbs = renderWindowsLauncherVbs({ cmdPath: 'C:\\Users\\Alice\\.panfluence\\run-worker.cmd' });
+      assert.match(vbs, /, 0, False/);
+      assert.ok(renderWindowsLauncherCmd({
+        nodePath: 'C:\\Program Files\\nodejs\\node.exe',
+        entryPath: 'C:\\app\\bin\\panfluence-worker.mjs',
+        cfgPath: 'C:\\Users\\Alice\\.panfluence\\config.json',
+        logFile: 'C:\\Users\\Alice\\.panfluence\\worker.log',
+      }).includes('--foreground'));
+      assert.ok(renderWindowsDesktopLauncher({
+        nodePath: 'C:\\Program Files\\nodejs\\node.exe',
+        entryPath: 'C:\\app\\bin\\panfluence-worker.mjs',
+        cfgPath: 'C:\\Users\\Alice\\.panfluence\\config.json',
+        vbsPath: 'C:\\Users\\Alice\\.panfluence\\panfluence-worker-launch.vbs',
+      }).includes('wscript.exe'));
+      assert.ok(renderMacDesktopLauncher({
+        nodePath: '/opt/homebrew/bin/node',
+        entryPath: '/Users/a/.panfluence/worker-app/bin/panfluence-worker.mjs',
+        cfgPath: '/Users/a/.panfluence/config.json',
+        plistPath: '/Users/a/Library/LaunchAgents/com.panfluence.worker.plist',
+        homedir: '/Users/a',
+      }).includes('launchctl'));
+      assert.equal(WINDOWS_TASK_NAME, 'PanfluenceWorker');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('v0.3.0 WorkerRunner RAM guard & heartbeat telemetry', () => {
+  it('blocks claiming when RAM >= 80% and reports max_concurrent_renders + background_service in heartbeat', async () => {
+    const root = tmpDir();
+    try {
+      const heartbeats = [];
+      let claimCalls = 0;
+      const client = {
+        heartbeat: async (payload) => {
+          heartbeats.push(payload);
+          return { ok: true };
+        },
+        claim: async () => {
+          claimCalls += 1;
+          return { job: null };
+        },
+      };
+      const runner = new WorkerRunner({
+        client,
+        runtime: { home: root, jobsDir: path.join(root, 'jobs') },
+        hostInfo: {
+          machine_id: 'm_test_ram_guard',
+          hostname: 'mbp-test',
+          os_platform: 'darwin',
+          arch: 'arm64',
+          cpu_count: 12,
+          ram_gb: 32,
+          gpu_info: 'Apple M3 Pro',
+          has_claude: true,
+          has_codex: false,
+          claude_version: '1.0',
+          codex_version: '',
+          worker_version: WORKER_VERSION,
+        },
+        pollMs: 50,
+        once: true,
+        backgroundService: true,
+        home: root,
+        readMemoryPressureFn: async () => ({
+          totalBytes: 32 * GB,
+          availableBytes: 4 * GB,
+          usedBytes: 28 * GB,
+          usedRatio: 0.875,
+          freeRatio: 0.125,
+          source: 'vm_stat',
+        }),
+      });
+
+      await runner.run();
+      assert.equal(claimCalls, 0, 'Must NOT claim a render when RAM >= 80%');
+      assert.ok(heartbeats.length >= 1);
+      assert.equal(heartbeats[0].max_concurrent_renders, 2);
+      assert.equal(heartbeats[0].background_service, true);
+      assert.equal(heartbeats[0].ram_used_pct, 88);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('blocks 2nd concurrent render when RAM >= 80% and starts it immediately once RAM drops below 80%', async () => {
+    const root = tmpDir();
+    try {
+      let currentRam = 0.50;
+      const started = [];
+      let releaseJob1;
+      const job1Started = new Promise((r) => { releaseJob1 = r; });
+      let finishJob1;
+      const job1Gate = new Promise((r) => { finishJob1 = r; });
+      let claimIdx = 0;
+      const jobs = [
+        { job_id: 'job_c1', lease_token: 'lease_c1' },
+        { job_id: 'job_c2', lease_token: 'lease_c2' },
+      ];
+      const client = {
+        heartbeat: async () => ({ ok: true }),
+        claim: async () => ({ job: jobs[claimIdx++] || null }),
+      };
+      let runner;
+      runner = new WorkerRunner({
+        client,
+        runtime: { home: root, jobsDir: path.join(root, 'jobs') },
+        hostInfo: {
+          machine_id: 'm_conc_test',
+          hostname: 'mac-studio',
+          os_platform: 'darwin',
+          arch: 'arm64',
+          cpu_count: 12,
+          ram_gb: 32,
+          gpu_info: 'Apple M3 Max',
+          has_claude: true,
+          has_codex: false,
+          claude_version: '1.0',
+          codex_version: '',
+          worker_version: WORKER_VERSION,
+        },
+        pollMs: 25,
+        home: root,
+        readMemoryPressureFn: async () => ({
+          totalBytes: 32 * GB,
+          availableBytes: Math.round(32 * GB * (1 - currentRam)),
+          usedBytes: Math.round(32 * GB * currentRam),
+          usedRatio: currentRam,
+          freeRatio: 1 - currentRam,
+          source: 'vm_stat',
+        }),
+        executeJobFn: async ({ claim }) => {
+          started.push(claim.job_id);
+          if (claim.job_id === 'job_c1') {
+            currentRam = 0.85; // simulate heavy render pushing RAM above 80%
+            releaseJob1();
+            await job1Gate;
+          } else if (claim.job_id === 'job_c2') {
+            runner.stop('TEST_DONE');
+          }
+        },
+      });
+
+      const loop = runner.run();
+      await job1Started;
+      // Wait a couple poll ticks while RAM is 85% — job_c2 MUST NOT start yet
+      await new Promise((r) => setTimeout(r, 90));
+      assert.deepEqual(started, ['job_c1']);
+
+      // Drop RAM below 80% — 2nd concurrent slot MUST now start while job_c1 is still running!
+      currentRam = 0.62;
+      const deadline = Date.now() + 2000;
+      while (started.length < 2 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.deepEqual(started, ['job_c1', 'job_c2']);
+      finishJob1();
+      await loop;
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

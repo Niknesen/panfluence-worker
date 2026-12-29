@@ -1,4 +1,6 @@
-export const WORKER_VERSION = '0.2.0';
+import { MAX_CONCURRENT_RENDERS, MIN_CONCURRENT_RENDERS } from './resources.mjs';
+
+export const WORKER_VERSION = '0.3.0';
 export const DEFAULT_API_URL = 'https://panfluence.com';
 export const DEFAULT_POLL_MS = 5000;
 export const DEFAULT_MAX_BACKOFF_MS = 60000;
@@ -16,21 +18,30 @@ export function usageText() {
     '',
     'Usage:',
     '  npx -y github:Niknesen/panfluence-worker --token=<TOKEN> [options]',
-    '  npx -y github:Niknesen/panfluence-worker --install --token=<TOKEN> [--api=<URL>] [--name=<MACHINE>]',
     '  npx -y github:Niknesen/panfluence-worker --status',
+    '  npx -y github:Niknesen/panfluence-worker --restart',
+    '  npx -y github:Niknesen/panfluence-worker --stop',
     '  npx -y github:Niknesen/panfluence-worker --uninstall',
+    '',
+    'By default, running with --token saves your config securely (0600), installs a quiet',
+    'background service (survives closing Terminal & reboots), creates a 1-click Desktop',
+    'launcher, and confirms your computer is online.',
     '',
     'Options:',
     '  --token=<TOKEN>       Workspace-scoped worker token (or env PANFLUENCE_WORKER_TOKEN)',
     `  --api=<URL>           Panfluence API base URL (default: ${DEFAULT_API_URL}, or env PANFLUENCE_API_URL)`,
     '  --name=<NAME>         Optional display name for this machine (saved in ~/.panfluence/config.json)',
     '  --config=<PATH>       Path to saved config.json (default: ~/.panfluence/config.json)',
-    '  --install             Save config (0600) and install zero-privilege auto-start on boot/logon',
-    '  --uninstall           Remove OS auto-start service and saved worker config',
-    '  --status              Show auto-start status, saved config, and local resumable checkpoints',
+    '  --foreground          Run directly in the current terminal (used by the background service / debugging)',
+    '  --install             Explicitly install/reinstall the auto-start background service (same as default)',
+    '  --status              Show background service status, last heartbeat, and local resumable checkpoints',
+    '  --stop                Stop the background worker service',
+    '  --restart             Restart the background worker service',
+    '  --uninstall           Stop & remove OS auto-start service, wrapper scripts, and saved worker config',
+    `  --max-renders=<N>     Override RAM-aware render concurrency cap (${MIN_CONCURRENT_RENDERS}-${MAX_CONCURRENT_RENDERS})`,
     `  --poll-ms=<MS>        Idle poll interval in milliseconds (default: ${DEFAULT_POLL_MS})`,
     `  --lease-ttl=<SEC>     Requested job lease TTL in seconds (default: ${DEFAULT_LEASE_TTL_S})`,
-    '  --once                Run at most one claim/execute cycle and exit',
+    '  --once                Run at most one claim/execute cycle in foreground and exit',
     '  --no-bootstrap        Skip auto-installing ffmpeg-static / playwright / kokoro-js into ~/.panfluence',
     '  --dry-run             Run local authoring/render in deterministic dry-run mode (for testing)',
     '  --help, -h            Show this help message',
@@ -40,6 +51,13 @@ export function usageText() {
 
 export function parseArgs(argv = process.argv.slice(2), env = process.env, { config = null } = {}) {
   const saved = config && typeof config === 'object' ? config : {};
+  const envMaxRenders = env.PANFLUENCE_MAX_RENDERS !== undefined && env.PANFLUENCE_MAX_RENDERS !== ''
+    ? Number(env.PANFLUENCE_MAX_RENDERS)
+    : null;
+  const savedMaxRenders = saved.maxRenders !== undefined && saved.maxRenders !== null
+    ? Number(saved.maxRenders)
+    : null;
+
   const opts = {
     token: (env.PANFLUENCE_WORKER_TOKEN || saved.token || '').trim(),
     apiUrl: (env.PANFLUENCE_API_URL || saved.apiUrl || DEFAULT_API_URL).trim(),
@@ -48,12 +66,16 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env, { con
     pollMs: Number.isFinite(Number(saved.pollMs)) ? Number(saved.pollMs) : DEFAULT_POLL_MS,
     maxBackoffMs: DEFAULT_MAX_BACKOFF_MS,
     leaseTtlS: Number.isFinite(Number(saved.leaseTtlS)) ? Number(saved.leaseTtlS) : DEFAULT_LEASE_TTL_S,
+    maxRenders: Number.isInteger(envMaxRenders) ? envMaxRenders : (Number.isInteger(savedMaxRenders) ? savedMaxRenders : null),
     once: false,
     bootstrap: saved.bootstrap !== false,
     dryRun: false,
+    foreground: false,
     install: false,
     uninstall: false,
     status: false,
+    stop: false,
+    restart: false,
     help: false,
     version: false,
   };
@@ -70,12 +92,18 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env, { con
       opts.bootstrap = false;
     } else if (arg === '--dry-run') {
       opts.dryRun = true;
+    } else if (arg === '--foreground') {
+      opts.foreground = true;
     } else if (arg === '--install') {
       opts.install = true;
     } else if (arg === '--uninstall') {
       opts.uninstall = true;
     } else if (arg === '--status') {
       opts.status = true;
+    } else if (arg === '--stop') {
+      opts.stop = true;
+    } else if (arg === '--restart') {
+      opts.restart = true;
     } else if (arg === '--token' && i + 1 < argv.length) {
       opts.token = String(argv[++i]).trim();
     } else if (arg.startsWith('--token=')) {
@@ -94,6 +122,10 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env, { con
       opts.configPath = String(argv[++i]).trim();
     } else if (arg.startsWith('--config=')) {
       opts.configPath = arg.slice('--config='.length).trim();
+    } else if (arg === '--max-renders' && i + 1 < argv.length) {
+      opts.maxRenders = Number(argv[++i]);
+    } else if (arg.startsWith('--max-renders=')) {
+      opts.maxRenders = Number(arg.slice('--max-renders='.length));
     } else if (arg === '--poll-ms' && i + 1 < argv.length) {
       opts.pollMs = Number(argv[++i]);
     } else if (arg.startsWith('--poll-ms=')) {
@@ -107,12 +139,25 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env, { con
     }
   }
 
-  const actionCount = Number(opts.install) + Number(opts.uninstall) + Number(opts.status);
+  const actionCount =
+    Number(opts.install)
+    + Number(opts.uninstall)
+    + Number(opts.status)
+    + Number(opts.stop)
+    + Number(opts.restart)
+    + Number(opts.foreground);
   if (actionCount > 1) {
-    throw new Error('Specify at most one of --install, --uninstall, or --status');
+    throw new Error('Specify at most one of --foreground, --install, --uninstall, --status, --stop, or --restart');
   }
 
-  if (!opts.help && !opts.version && !opts.uninstall && !opts.status) {
+  if (opts.maxRenders !== null) {
+    if (!Number.isInteger(opts.maxRenders) || opts.maxRenders < MIN_CONCURRENT_RENDERS || opts.maxRenders > MAX_CONCURRENT_RENDERS) {
+      throw new Error(`--max-renders must be an integer between ${MIN_CONCURRENT_RENDERS} and ${MAX_CONCURRENT_RENDERS}`);
+    }
+  }
+
+  const needsToken = !opts.help && !opts.version && !opts.uninstall && !opts.status && !opts.stop && !opts.restart;
+  if (needsToken) {
     if (!opts.token) {
       throw new Error('Missing required --token=<TOKEN> (or PANFLUENCE_WORKER_TOKEN)');
     }
