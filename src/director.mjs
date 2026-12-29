@@ -959,6 +959,40 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
   return { version: 1, music, sfx };
 }
 
+export const DIRECTOR_TIMEOUT_MS = 1_500_000;
+
+export function isDirectorTimeoutError(err) {
+  return Boolean(err && (err.isProcessTimeout || /timed?\s*out/i.test(String(err.message || ''))));
+}
+
+/**
+ * Truncate each provider failure independently so one verbose error (e.g. Claude auth)
+ * never hides the next provider's real error (e.g. Codex timeout).
+ */
+export function formatProviderFailures(failures, { maxPerProvider = 110, maxTotal = 260 } = {}) {
+  const parts = [];
+  for (const item of failures || []) {
+    const raw = typeof item === 'string'
+      ? item
+      : `${item?.provider || 'provider'}: ${item?.message || ''}`;
+    const clean = String(raw).replace(/\s+/g, ' ').trim();
+    if (!clean) continue;
+    parts.push(clean.length > maxPerProvider ? `${clean.slice(0, maxPerProvider - 1).trimEnd()}…` : clean);
+  }
+  const joined = parts.join(' | ');
+  return joined.length > maxTotal ? `${joined.slice(0, maxTotal - 1).trimEnd()}…` : joined;
+}
+
+function hasPreviewOutputs(workDir) {
+  if (existsSync(path.join(workDir, 'preview_sheet.jpg'))) return true;
+  try {
+    const entries = readdirSync(workDir);
+    return entries.some((name) => /^preview[_-].*\.(jpe?g|png|webp)$/i.test(name));
+  } catch {
+    return false;
+  }
+}
+
 export async function runV2Director({
   bundle,
   downloadedAssets = [],
@@ -974,6 +1008,9 @@ export async function runV2Director({
   resumeSessionId = null,
   resumeProvider = null,
   onSessionId = null,
+  onProgress = null,
+  timeoutMs = DIRECTOR_TIMEOUT_MS,
+  progressPollMs = 15_000,
   runProcessFn,
   isResumableJobErrorFn,
   buildSanitizedPackagingFn,
@@ -1061,124 +1098,184 @@ export async function runV2Director({
   let authoredBy = null;
   let activeSessionId = resumeSessionId || null;
   const failures = [];
+  const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Number(timeoutMs)
+    : DIRECTOR_TIMEOUT_MS;
 
-  for (let idx = 0; idx < providers.length; idx += 1) {
-    const provider = providers[idx];
-    activeSessionId = null;
-    let rawOut = '';
-    let runSucceeded = false;
+  const trySalvageTimeout = (provider, err, { sessionId = null } = {}) => {
+    if (!isDirectorTimeoutError(err) || !isValidHtmlFile(htmlPath)) return false;
+    log(`${provider} Director timed out after writing a valid index.html; salvaging work on disk and proceeding.`);
+    if (sessionId) activeSessionId = sessionId;
+    return true;
+  };
 
-    if (provider === 'claude') {
-      const canResume = Boolean(resumeSessionId && (!resumeProvider || resumeProvider === 'claude'));
-      if (canResume) {
-        try {
-          const res = await runProcessFn(
-            hostInfo.claude_path,
-            [...claudeBaseFlags, '--resume', resumeSessionId],
-            { cwd: workDir, input: resumePrompt, timeoutMs: 600_000, platform },
-          );
-          rawOut = res.stdout || '';
-          activeSessionId = resumeSessionId;
-          runSucceeded = true;
-        } catch (err) {
-          if (isResumableJobErrorFn(err)) throw err;
-          clearDraftOutputs();
-          rawOut = '';
+  let lastProgressPct = 30;
+  const pollAuthoringProgress = () => {
+    if (typeof onProgress !== 'function') return;
+    let next = null;
+    if (existsSync(pkgPath)) {
+      next = { pct: 58, msg: 'Dialing in the soundstage' };
+    } else if (hasPreviewOutputs(workDir)) {
+      next = { pct: 52, msg: 'Reviewing the edit' };
+    } else if (existsSync(htmlPath)) {
+      try {
+        if (statSync(htmlPath).size > 0) {
+          next = { pct: 42, msg: 'Forging your reel' };
         }
-      }
-      if (!runSucceeded || (!isValidHtmlFile(htmlPath) && !extractHtmlFromOutput(rawOut))) {
-        runSucceeded = false;
-        const freshSessionId = randomUUID();
-        activeSessionId = freshSessionId;
-        if (typeof onSessionId === 'function') {
-          onSessionId({ provider: 'claude', session_id: freshSessionId });
-        }
-        try {
-          const res = await runProcessFn(
-            hostInfo.claude_path,
-            [...claudeBaseFlags, '--session-id', freshSessionId],
-            { cwd: workDir, input: prompt, timeoutMs: 600_000, platform },
-          );
-          rawOut = res.stdout || '';
-          runSucceeded = true;
-        } catch (err) {
-          if (isResumableJobErrorFn(err)) throw err;
-          failures.push(`claude: ${err?.message || String(err)}`);
-          clearDraftOutputs();
-          rawOut = '';
-        }
-      }
-    } else if (provider === 'codex') {
-      const canResume = Boolean(resumeSessionId && resumeProvider === 'codex');
-      let codexTail = '';
-      const captureCodexSession = (chunk) => {
-        codexTail = (codexTail + String(chunk || '')).slice(-4096);
-        const sid = extractSessionId(codexTail);
-        if (sid && sid !== activeSessionId) {
-          activeSessionId = sid;
-          if (typeof onSessionId === 'function') {
-            onSessionId({ provider: 'codex', session_id: sid });
+      } catch {}
+    }
+    if (next && next.pct > lastProgressPct) {
+      lastProgressPct = next.pct;
+      Promise.resolve(onProgress(next.pct, next.msg)).catch(() => {});
+    }
+  };
+
+  const pollIntervalMs = Number.isFinite(Number(progressPollMs)) && Number(progressPollMs) > 0
+    ? Number(progressPollMs)
+    : 15_000;
+  const pollTimer = typeof onProgress === 'function'
+    ? setInterval(pollAuthoringProgress, pollIntervalMs)
+    : null;
+  pollTimer?.unref?.();
+
+  try {
+    for (let idx = 0; idx < providers.length; idx += 1) {
+      const provider = providers[idx];
+      activeSessionId = null;
+      let rawOut = '';
+      let runSucceeded = false;
+
+      if (provider === 'claude') {
+        const canResume = Boolean(resumeSessionId && (!resumeProvider || resumeProvider === 'claude'));
+        if (canResume) {
+          try {
+            const res = await runProcessFn(
+              hostInfo.claude_path,
+              [...claudeBaseFlags, '--resume', resumeSessionId],
+              { cwd: workDir, input: resumePrompt, timeoutMs: effectiveTimeoutMs, platform },
+            );
+            rawOut = res.stdout || '';
+            activeSessionId = resumeSessionId;
+            runSucceeded = true;
+          } catch (err) {
+            if (isResumableJobErrorFn(err)) throw err;
+            if (trySalvageTimeout('claude', err, { sessionId: resumeSessionId })) {
+              runSucceeded = true;
+            } else {
+              clearDraftOutputs();
+              rawOut = '';
+            }
           }
         }
-      };
-      if (canResume) {
-        try {
-          const res = await runProcessFn(
-            hostInfo.codex_path,
-            ['exec', 'resume', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '--skip-git-repo-check', resumeSessionId, '-'],
-            { cwd: workDir, input: resumePrompt, timeoutMs: 600_000, platform, onOutput: captureCodexSession },
-          );
-          rawOut = res.stdout || '';
-          activeSessionId = resumeSessionId;
-          runSucceeded = true;
-        } catch (err) {
-          if (isResumableJobErrorFn(err)) throw err;
-          clearDraftOutputs();
-          rawOut = '';
+        if (!runSucceeded || (!isValidHtmlFile(htmlPath) && !extractHtmlFromOutput(rawOut))) {
+          runSucceeded = false;
+          const freshSessionId = randomUUID();
+          activeSessionId = freshSessionId;
+          if (typeof onSessionId === 'function') {
+            onSessionId({ provider: 'claude', session_id: freshSessionId });
+          }
+          try {
+            const res = await runProcessFn(
+              hostInfo.claude_path,
+              [...claudeBaseFlags, '--session-id', freshSessionId],
+              { cwd: workDir, input: prompt, timeoutMs: effectiveTimeoutMs, platform },
+            );
+            rawOut = res.stdout || '';
+            runSucceeded = true;
+          } catch (err) {
+            if (isResumableJobErrorFn(err)) throw err;
+            if (trySalvageTimeout('claude', err, { sessionId: freshSessionId })) {
+              runSucceeded = true;
+            } else {
+              failures.push({ provider: 'claude', message: err?.message || String(err) });
+              clearDraftOutputs();
+              rawOut = '';
+            }
+          }
+        }
+      } else if (provider === 'codex') {
+        const canResume = Boolean(resumeSessionId && resumeProvider === 'codex');
+        let codexTail = '';
+        const captureCodexSession = (chunk) => {
+          codexTail = (codexTail + String(chunk || '')).slice(-4096);
+          const sid = extractSessionId(codexTail);
+          if (sid && sid !== activeSessionId) {
+            activeSessionId = sid;
+            if (typeof onSessionId === 'function') {
+              onSessionId({ provider: 'codex', session_id: sid });
+            }
+          }
+        };
+        if (canResume) {
+          try {
+            const res = await runProcessFn(
+              hostInfo.codex_path,
+              ['exec', 'resume', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '--skip-git-repo-check', resumeSessionId, '-'],
+              { cwd: workDir, input: resumePrompt, timeoutMs: effectiveTimeoutMs, platform, onOutput: captureCodexSession },
+            );
+            rawOut = res.stdout || '';
+            activeSessionId = resumeSessionId;
+            runSucceeded = true;
+          } catch (err) {
+            if (isResumableJobErrorFn(err)) throw err;
+            if (trySalvageTimeout('codex', err, { sessionId: resumeSessionId })) {
+              runSucceeded = true;
+            } else {
+              clearDraftOutputs();
+              rawOut = '';
+            }
+          }
+        }
+        if (!runSucceeded || (!isValidHtmlFile(htmlPath) && !extractHtmlFromOutput(rawOut))) {
+          runSucceeded = false;
+          codexTail = '';
+          activeSessionId = null;
+          try {
+            const res = await runProcessFn(
+              hostInfo.codex_path,
+              ['exec', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '--skip-git-repo-check', '--cd', workDir, '-'],
+              { cwd: workDir, input: prompt, timeoutMs: effectiveTimeoutMs, platform, onOutput: captureCodexSession },
+            );
+            captureCodexSession(`${res.stdout || ''}\n${res.stderr || ''}`);
+            rawOut = res.stdout || '';
+            runSucceeded = true;
+          } catch (err) {
+            if (isResumableJobErrorFn(err)) throw err;
+            if (trySalvageTimeout('codex', err)) {
+              runSucceeded = true;
+            } else {
+              failures.push({ provider: 'codex', message: err?.message || String(err) });
+              clearDraftOutputs();
+              rawOut = '';
+            }
+          }
         }
       }
-      if (!runSucceeded || (!isValidHtmlFile(htmlPath) && !extractHtmlFromOutput(rawOut))) {
-        runSucceeded = false;
-        codexTail = '';
-        activeSessionId = null;
-        try {
-          const res = await runProcessFn(
-            hostInfo.codex_path,
-            ['exec', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '--skip-git-repo-check', '--cd', workDir, '-'],
-            { cwd: workDir, input: prompt, timeoutMs: 600_000, platform, onOutput: captureCodexSession },
-          );
-          captureCodexSession(`${res.stdout || ''}\n${res.stderr || ''}`);
-          rawOut = res.stdout || '';
-          runSucceeded = true;
-        } catch (err) {
-          if (isResumableJobErrorFn(err)) throw err;
-          failures.push(`codex: ${err?.message || String(err)}`);
-          clearDraftOutputs();
-          rawOut = '';
+
+      if (runSucceeded && !isValidHtmlFile(htmlPath)) {
+        const stdoutHtml = extractHtmlFromOutput(rawOut);
+        if (stdoutHtml) {
+          atomicWriteFile(htmlPath, stdoutHtml);
         }
       }
-    }
 
-    if (runSucceeded && !isValidHtmlFile(htmlPath)) {
-      const stdoutHtml = extractHtmlFromOutput(rawOut);
-      if (stdoutHtml) {
-        atomicWriteFile(htmlPath, stdoutHtml);
+      if (runSucceeded && isValidHtmlFile(htmlPath)) {
+        authoredBy = provider;
+        break;
+      }
+
+      clearDraftOutputs();
+      if (idx + 1 < providers.length) {
+        log(`${provider} Director did not produce a valid index.html; falling back automatically to ${providers[idx + 1]}...`);
       }
     }
-
-    if (runSucceeded && isValidHtmlFile(htmlPath)) {
-      authoredBy = provider;
-      break;
-    }
-
-    clearDraftOutputs();
-    if (idx + 1 < providers.length) {
-      log(`${provider} Director did not produce a valid index.html; falling back automatically to ${providers[idx + 1]}...`);
-    }
+  } finally {
+    if (pollTimer) clearInterval(pollTimer);
   }
 
   if (!authoredBy || !isValidHtmlFile(htmlPath)) {
-    const detail = failures.length ? ` (${failures.join('; ').slice(0, 220)})` : '';
+    const formatted = formatProviderFailures(failures);
+    const detail = formatted ? ` (${formatted})` : '';
     const authErr = new Error(`Local AI authoring failed — check your Claude/Codex plan limits${detail}`);
     authErr.isAuthoringError = true;
     throw authErr;

@@ -310,6 +310,7 @@ export async function runLocalAuthoring({
   resumeSessionId = null,
   resumeProvider = null,
   onSessionId = null,
+  onProgress = null,
   runProcessFn = runProcess,
   log = () => {},
 }) {
@@ -328,6 +329,7 @@ export async function runLocalAuthoring({
     resumeSessionId,
     resumeProvider,
     onSessionId,
+    onProgress,
     runProcessFn,
     isResumableJobErrorFn: isResumableJobError,
     buildSanitizedPackagingFn: buildSanitizedPackaging,
@@ -489,7 +491,7 @@ export async function executeJob({
       downloadedAssets = verified.downloadedAssets;
       log(`Resuming job ${jobId}: skipping completed stage 'bundle' (checksums verified)`);
     } else {
-      await reportBestEffort('preparing', 10, 'Downloading V2 job bundle & assets');
+      await reportBestEffort('preparing', 10, 'Setting up the studio');
       bundle = await client.getBundle(jobId, leaseToken);
       const allBundleAssets = collectBundleAssets(bundle);
       downloadedAssets = [];
@@ -531,7 +533,7 @@ export async function executeJob({
       };
       pruneDownstreamStages(checkpoint, 'bundle');
       writeCheckpoint(jobRoot, checkpoint);
-      await reportBestEffort('preparing', 15, 'Job bundle cached', 'bundle');
+      await reportBestEffort('preparing', 15, 'Studio ready', 'bundle');
     }
 
     // ---- Stage 2: voice + exact word timestamps (+ source contact sheet in Edit mode)
@@ -545,7 +547,7 @@ export async function executeJob({
       sourceContactPath = voiceResult?.sourceContactPath || null;
       log(`Resuming job ${jobId}: skipping completed stage 'voice' (checksum verified)`);
     } else {
-      await reportBestEffort('voice', 20, 'Preparing local voice track & word timestamps');
+      await reportBestEffort('voice', 20, 'Voice in the booth');
       const sourceAsset = downloadedAssets.find((a) => a.kind === 'source' && a.localPath && existsSync(a.localPath));
       voiceResult = await voiceFn({
         brief: bundle.brief || {},
@@ -620,7 +622,7 @@ export async function executeJob({
       };
       pruneDownstreamStages(checkpoint, 'voice');
       writeCheckpoint(jobRoot, checkpoint);
-      await reportBestEffort('voice', 28, 'Voice track & word timestamps ready', 'voice');
+      await reportBestEffort('voice', 28, 'Voiceover locked', 'voice');
     }
 
     // ---- Stage 3: V2 Director (agentic multi-turn Claude/Codex + visual self-check)
@@ -634,7 +636,7 @@ export async function executeJob({
       await reportBestEffort(
         'authoring',
         30,
-        resumeSess ? 'Resuming local V2 Director session' : 'Directing animated V2 reel locally',
+        resumeSess ? 'Picking up in the edit bay' : 'Forging your reel',
       );
       authored = await authorFn({
         bundle,
@@ -650,6 +652,9 @@ export async function executeJob({
         log,
         resumeSessionId: resumeSess?.session_id || null,
         resumeProvider: resumeSess?.provider || null,
+        onProgress: (pct, msg) => {
+          reportBestEffort('authoring', pct, msg).catch(() => {});
+        },
         onSessionId: (sess) => {
           if (sess && sess.session_id) {
             checkpoint.author_session = {
@@ -682,7 +687,7 @@ export async function executeJob({
       };
       pruneDownstreamStages(checkpoint, 'author');
       writeCheckpoint(jobRoot, checkpoint);
-      await reportBestEffort('authoring', 55, 'V2 Director composition complete', 'author');
+      await reportBestEffort('authoring', 60, 'Edit locked', 'author');
     }
 
     // ---- Stage 4: 30fps Chromium seek-walk compositor + pro audio mix + quality gate
@@ -692,7 +697,7 @@ export async function executeJob({
       rendered = verified.rendered;
       log(`Resuming job ${jobId}: skipping completed stage 'render' (checksum verified)`);
     } else {
-      await reportBestEffort('rendering', 65, 'Rendering 30fps animated V2 reel locally');
+      await reportBestEffort('rendering', 65, 'Lighting the scene');
       let lastReportedPct = 65;
       rendered = await renderFn({
         bundle,
@@ -711,7 +716,7 @@ export async function executeJob({
           const pct = Math.min(84, 65 + Math.floor((frame / Math.max(1, total)) * 19));
           if (pct >= lastReportedPct + 6) {
             lastReportedPct = pct;
-            reportBestEffort('rendering', pct, `Rendering frame ${frame}/${total} @ 30fps`).catch(() => {});
+            reportBestEffort('rendering', pct, 'Rendering final frames').catch(() => {});
           }
         },
       });
@@ -739,7 +744,7 @@ export async function executeJob({
       };
       pruneDownstreamStages(checkpoint, 'render');
       writeCheckpoint(jobRoot, checkpoint);
-      await reportBestEffort('rendering', 85, 'Local 30fps V2 render verified', 'render');
+      await reportBestEffort('rendering', 85, 'Mastering the soundtrack', 'render');
     }
 
     // ---- Stage 5: upload + complete
@@ -753,7 +758,7 @@ export async function executeJob({
     if (verified.uploadValid) {
       log(`Resuming job ${jobId}: skipping completed stage 'upload' on active lease`);
     } else {
-      await reportBestEffort('uploading', 90, 'Uploading rendered V2 reel');
+      await reportBestEffort('uploading', 90, 'Packing the master cut');
       const filesToRequest = ['reel.mp4'];
       if (hasPosterFile) filesToRequest.push('poster.jpg');
       if (hasPkgFile) filesToRequest.push('packaging.json');
@@ -808,7 +813,7 @@ export async function executeJob({
       };
       pruneDownstreamStages(checkpoint, 'upload');
       writeCheckpoint(jobRoot, checkpoint);
-      await reportBestEffort('uploading', 95, 'Uploaded rendered reel', 'upload');
+      await reportBestEffort('uploading', 95, 'Delivering your reel', 'upload');
     }
 
     const done = await client.completeJob(jobId, {
