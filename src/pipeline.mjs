@@ -191,27 +191,35 @@ function extractSessionId(text) {
 
 const INTERNAL_INSTRUCTION_RE = /(?:^|\n|\|)\s*(?:editing instructions?|director(?:'s)? notes?|reel wishes?|template(?:\s+notes?)?|internal notes?)\s*[:\-].*/gim;
 
+function _pickFirstString(...vals) {
+  for (const v of vals) {
+    if (typeof v === 'string' && v.trim()) return v;
+  }
+  return '';
+}
+
 /**
- * Strip internal template suffixes ("// @gobbi.studio...", "· 20s test", "· edited by ...")
- * and produce a crisp, scroll-stopping social title (<= 90 chars).
+ * Strip internal template suffixes (" // @gobbi.studio...", "· 20s test", "· edited by ...")
+ * and produce a crisp, scroll-stopping social title (<= 90 chars) while preserving URLs.
  */
 export function sanitizeSocialTitle(rawTitle, brief = {}) {
+  const safeBrief = brief && typeof brief === 'object' ? brief : {};
   const cleanCandidate = (val) => {
     let s = _cleanLine(val);
     if (!s) return '';
-    // Strip " // template..." internal separator
-    s = s.replace(/\s*\/\/.*$/, '').trim();
-    // Strip internal test / editor suffixes like "· 20s test", "· edited by claude..."
-    s = s.replace(/\s*[·•|—-]\s*(?:\d+\s*s(?:ec)?\s+test|edited\s+by\b[^·•|]*|local\s+worker\b[^·•|]*|draft\b[^·•|]*)/gi, '').trim();
+    // Strip " // template..." internal separator without harming http:// or https:// URLs
+    s = s.replace(/(?:^|\s)\/\/.*$/, '').trim();
+    // Strip internal test / editor suffixes like "· 20s test", "· edited by claude..." (require spaces around ASCII '-')
+    s = s.replace(/(?:\s*[·•|—]\s*|\s+-\s+)(?:\d+\s*s(?:ec)?\s+test|edited\s+by\b[^·•|]*|local\s+worker\b[^·•|]*|draft\b[^·•|]*)/gi, '').trim();
     // Strip leading/trailing quotes or stray separators
     s = s.replace(/^["'“”«»]+|["'“”«»]+$/g, '').replace(/[·•|\-–—\s]+$/, '').trim();
     return s;
   };
 
   let title = cleanCandidate(rawTitle);
-  if (!title) title = cleanCandidate(brief?.title);
+  if (!title) title = cleanCandidate(safeBrief.title);
   if (!title) {
-    const firstSentence = _cleanLine(brief?.script_text || '').split(/[.!?\n]/)[0] || '';
+    const firstSentence = _cleanLine(safeBrief.script_text || '').split(/[.!?\n]/)[0] || '';
     title = cleanCandidate(firstSentence);
   }
   if (!title) title = 'New Reel';
@@ -220,6 +228,7 @@ export function sanitizeSocialTitle(rawTitle, brief = {}) {
     const lastSpace = cut.lastIndexOf(' ');
     title = (lastSpace > 45 ? cut.slice(0, lastSpace) : cut).replace(/[,;:\-–—]+$/, '').trim();
   }
+  if (!title || !/[\p{L}\p{N}]/u.test(title)) title = 'New Reel';
   return title;
 }
 
@@ -228,10 +237,12 @@ export function sanitizeSocialTitle(rawTitle, brief = {}) {
  * falling back cleanly to a script/Hero-grounded social description when needed.
  */
 export function sanitizeSocialDescription(rawText, brief = {}, fallbackTitle = '') {
+  const safeBrief = brief && typeof brief === 'object' ? brief : {};
   const stripLeaks = (val) => {
     let s = String(val || '').replace(/\r\n?/g, '\n');
     s = s.replace(INTERNAL_INSTRUCTION_RE, '').trim();
-    s = s.replace(/\s*\/\/\s*@?[A-Za-z0-9_.-]+[^\n]*/g, '').trim();
+    // Strip " // @template..." without corrupting http:// or https:// URLs
+    s = s.replace(/(?:^|\s)\/\/\s*@?[A-Za-z0-9_.-]+[^\n]*/g, '').trim();
     s = s.replace(/\s*·\s*edited\s+by\b[^\n]*/gi, '').trim();
     s = s.replace(/\n{3,}/g, '\n\n').trim();
     return s;
@@ -239,9 +250,9 @@ export function sanitizeSocialDescription(rawText, brief = {}, fallbackTitle = '
 
   let text = stripLeaks(rawText);
   if (!text) {
-    const scriptClean = stripLeaks(brief?.script_text || '');
-    const hero = brief?.hero && typeof brief.hero === 'object' ? brief.hero : null;
-    const cta = _cleanLine(hero?.cta?.text || hero?.cta || hero?.offer?.cta || '');
+    const scriptClean = stripLeaks(safeBrief.script_text || '');
+    const hero = safeBrief.hero && typeof safeBrief.hero === 'object' ? safeBrief.hero : null;
+    const cta = _cleanLine(_pickFirstString(hero?.cta?.text, hero?.cta, hero?.offer?.cta));
     const parts = [];
     if (scriptClean) parts.push(scriptClean.slice(0, 360));
     else if (fallbackTitle) parts.push(fallbackTitle);
@@ -250,15 +261,21 @@ export function sanitizeSocialDescription(rawText, brief = {}, fallbackTitle = '
     }
     text = parts.join('\n\n').trim();
   }
-  // Preserve Panfluence signal when promo_only or brief promotes Panfluence
-  const briefPromo = Boolean(brief?.promo_only) || PANFLUENCE_SIGNAL_RE.test(buildPromoPreservingExcerpt(brief, { maxChars: 1200, includeTitle: true }));
-  if (briefPromo && !PANFLUENCE_SIGNAL_RE.test(text)) {
-    text = text ? `${text}\n\nMade with Panfluence.` : 'Made with Panfluence.';
+  if (!text) text = fallbackTitle || 'New Reel';
+
+  const PROMO_SUFFIX = '\n\nMade with Panfluence.';
+  const needsPromo = Boolean(safeBrief.promo_only) && !/panfluence/i.test(text);
+  if (needsPromo) {
+    const maxBody = Math.max(0, 2000 - PROMO_SUFFIX.length);
+    text = `${text.slice(0, maxBody).trimEnd()}${PROMO_SUFFIX}`.trim();
+  } else if (text.length > 2000) {
+    text = text.slice(0, 2000).trim();
   }
-  return text.slice(0, 2000).trim();
+  return text;
 }
 
-export function sanitizeHashtags(rawTags) {
+export function sanitizeHashtags(rawTags, brief = {}) {
+  const safeBrief = brief && typeof brief === 'object' ? brief : {};
   const list = Array.isArray(rawTags)
     ? rawTags
     : typeof rawTags === 'string'
@@ -267,74 +284,90 @@ export function sanitizeHashtags(rawTags) {
   const seen = new Set();
   const out = [];
   for (const item of list) {
-    const cleaned = String(item || '').trim().replace(/^#+/, '').replace(/[^\p{L}\p{N}_]/gu, '');
-    if (!cleaned || cleaned.length > 40) continue;
-    const key = cleaned.toLowerCase();
+    if (typeof item !== 'string') continue;
+    const normalized = item.normalize('NFC');
+    const clean = normalized.replace(/^#+/, '').replace(/[^\p{L}\p{N}_]/gu, '').trim();
+    if (!clean || clean.length > 40) continue;
+    const key = clean.toLowerCase();
     if (seen.has(key)) continue;
     seen.add(key);
-    out.push(`#${cleaned}`);
-    if (out.length >= 15) break;
+    out.push(`#${clean}`);
+    if (out.length >= 10) break;
+  }
+  if (safeBrief.promo_only && !seen.has('panfluence')) {
+    out.push('#Panfluence');
   }
   return out;
 }
 
 /**
- * Extract & strip optional <script type="application/json" id="panfluence-packaging">...</script>
- * from AI-authored HTML so it never interferes with rendering and populates packaging.json cleanly.
+ * Extract and strip optional <script type="application/json" id="panfluence-packaging">...</script>
+ * embedded by local AI authoring so the rendered HTML stays completely clean.
  */
 export function extractAndStripPackaging(html) {
-  const str = String(html || '');
+  const src = String(html || '');
   const re = /<script\b[^>]*\bid\s*=\s*["']panfluence-packaging["'][^>]*>([\s\S]*?)<\/script>/i;
-  const m = re.exec(str);
-  if (!m) return { html: str, packaging: null };
-  let parsed = null;
+  const m = src.match(re);
+  if (!m) return { html: src, packaging: null };
+  let packaging = null;
   try {
-    const obj = JSON.parse(m[1].trim());
-    if (obj && typeof obj === 'object' && !Array.isArray(obj)) parsed = obj;
+    const parsed = JSON.parse(m[1].trim());
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      packaging = parsed;
+    }
   } catch {
-    parsed = null;
+    packaging = null;
   }
-  const stripped = (str.slice(0, m.index) + str.slice(m.index + m[0].length)).trim();
-  return { html: stripped, packaging: parsed };
+  return { html: src.replace(re, '').trim(), packaging };
 }
 
 export function buildHeroContextSummary(brief = {}) {
-  const parts = [];
-  if (brief.brand_name) parts.push(`Brand: ${_cleanLine(brief.brand_name)}`);
-  const hero = brief.hero;
-  if (hero && typeof hero === 'object') {
-    const flat = [];
-    for (const [section, val] of Object.entries(hero)) {
-      if (section === '_meta' || section === 'workspace_profile') continue;
-      const tmp = [];
-      _flattenBriefValue(val, tmp);
-      if (tmp.length) flat.push(`${section}: ${tmp.join(', ').slice(0, 320)}`);
-    }
-    if (flat.length) parts.push(flat.join(' | ').slice(0, 1200));
+  const safeBrief = brief && typeof brief === 'object' ? brief : {};
+  const lines = [];
+  const brand = _cleanLine(safeBrief.brand_name);
+  if (brand) lines.push(`Brand: ${brand}`);
+  const hero = safeBrief.hero && typeof safeBrief.hero === 'object' ? safeBrief.hero : null;
+  if (hero) {
+    const flat = JSON.stringify(hero);
+    if (flat && flat !== '{}') lines.push(`Hero profile: ${flat.slice(0, 1400)}`);
   }
-  return parts.join(' | ').trim();
+  const userInputs = [
+    _cleanLine(safeBrief.notes),
+    _cleanLine(safeBrief.reel_wishes),
+    typeof safeBrief.wishes === 'string'
+      ? _cleanLine(safeBrief.wishes)
+      : safeBrief.wishes && typeof safeBrief.wishes === 'object'
+        ? JSON.stringify(safeBrief.wishes).slice(0, 600)
+        : '',
+  ].filter(Boolean);
+  if (userInputs.length) {
+    lines.push(`User inputs / goals: ${userInputs.join(' | ').slice(0, 800)}`);
+  }
+  return lines.join('\n');
 }
 
 export function buildSanitizedPackaging(aiPackaging, brief = {}) {
-  const rawTitle = aiPackaging && typeof aiPackaging.title === 'string' ? aiPackaging.title : '';
-  const rawText = aiPackaging && typeof aiPackaging.text === 'string'
-    ? aiPackaging.text
-    : (aiPackaging && typeof aiPackaging.description === 'string' ? aiPackaging.description : '');
-  const rawTags = aiPackaging && (Array.isArray(aiPackaging.hashtags) || typeof aiPackaging.hashtags === 'string')
-    ? aiPackaging.hashtags
-    : brief.hashtags;
-  const title = sanitizeSocialTitle(rawTitle, brief);
-  const text = sanitizeSocialDescription(rawText, brief, title);
-  const hashtags = sanitizeHashtags(rawTags);
-  return { title, text, hashtags, version: 1 };
+  const safeBrief = brief && typeof brief === 'object' ? brief : {};
+  const pkg = aiPackaging && typeof aiPackaging === 'object' ? aiPackaging : {};
+  const title = sanitizeSocialTitle(pkg.title, safeBrief);
+  const text = sanitizeSocialDescription(pkg.text || pkg.description || pkg.caption, safeBrief, title);
+  const hashtags = sanitizeHashtags(pkg.hashtags, safeBrief);
+  return { title, text, hashtags };
 }
 
 function extractValidHtmlDocument(rawOutput) {
   const text = String(rawOutput || '');
-  const startIdx = text.search(/<!doctype html|<html/i);
-  const endIdx = text.lastIndexOf('</html>');
-  if (startIdx === -1 || endIdx === -1 || endIdx <= startIdx) return null;
-  return text.slice(startIdx, endIdx + '</html>'.length);
+  const m = text.match(/<!doctype\s+html|<html[\s>]/i);
+  if (!m) return null;
+  const startIdx = m.index;
+  let endIdx = -1;
+  const closeRe = /<\/html\s*>/gi;
+  let cm;
+  while ((cm = closeRe.exec(text)) !== null) {
+    if (cm.index >= startIdx) endIdx = cm.index + cm[0].length;
+  }
+  if (endIdx < 0) return null;
+  return text.slice(startIdx, endIdx).trim();
 }
 
 /**
@@ -415,6 +448,7 @@ export async function runLocalAuthoring({
 
   for (let idx = 0; idx < providers.length; idx += 1) {
     const provider = providers[idx];
+    activeSessionId = null;
     let rawOut = '';
     if (provider === 'claude') {
       const canResume = Boolean(resumeSessionId && (!resumeProvider || resumeProvider === 'claude'));
@@ -479,6 +513,8 @@ export async function runLocalAuthoring({
         }
       }
       if (!extractValidHtmlDocument(rawOut)) {
+        codexTail = '';
+        activeSessionId = null;
         try {
           const res = await runProcessFn(
             hostInfo.codex_path,
@@ -508,7 +544,9 @@ export async function runLocalAuthoring({
 
   if (!validHtml || !authoredBy) {
     const detail = failures.length ? ` (${failures.join('; ').slice(0, 220)})` : '';
-    throw new Error(`Local AI authoring failed — check your Claude/Codex plan limits${detail}`);
+    const authErr = new Error(`Local AI authoring failed — check your Claude/Codex plan limits${detail}`);
+    authErr.isAuthoringError = true;
+    throw authErr;
   }
 
   const { html: cleanHtml, packaging: aiPackaging } = extractAndStripPackaging(validHtml);

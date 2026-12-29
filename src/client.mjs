@@ -45,7 +45,7 @@ export function isLeaseExpiredError(err) {
 }
 
 export function isTransientNetworkError(err) {
-  if (!err || err.isProcessTimeout) return false;
+  if (!err || err.isProcessTimeout || err.isAuthoringError) return false;
   if (err instanceof WorkerApiError) {
     return err.status === 0 || err.status === 408 || err.status === 429 || (err.status >= 500 && err.status <= 599);
   }

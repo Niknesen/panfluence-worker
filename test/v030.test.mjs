@@ -679,7 +679,9 @@ describe('v0.3.0 R1/R2 hardening regressions', () => {
 });
 
 import {
+  buildHeroContextSummary,
   buildSanitizedPackaging,
+  sanitizeHashtags,
   extractAndStripPackaging,
   runLocalAuthoring,
   sanitizeSocialDescription,
@@ -783,5 +785,143 @@ describe('v0.3.0 P0 authoring fallback & smart social packaging', () => {
     assert.match(pkg.text, /Watch how fast this works/);
     assert.match(pkg.text, /Link in bio/);
     assert.equal(extractAndStripPackaging('<!doctype html><html></html>').packaging, null);
+  });
+
+  it('R1b/R2b hardening: preserves URLs, handles non-string hero.cta, keeps promo credit on long captions, NFD hashtags, null brief', () => {
+    assert.equal(
+      sanitizeSocialTitle('Why https://panfluence.com works // @gobbi.studio'),
+      'Why https://panfluence.com works',
+    );
+    assert.equal(
+      sanitizeSocialTitle('My first-draft playbook for reels'),
+      'My first-draft playbook for reels',
+    );
+    assert.equal(sanitizeSocialTitle(','.repeat(95)), 'New Reel');
+
+    const descUrl = sanitizeSocialDescription('Start free at https://panfluence.com/start today! // @tpl', {});
+    assert.equal(descUrl, 'Start free at https://panfluence.com/start today!');
+
+    const descObjCta = sanitizeSocialDescription('', {
+      script_text: 'Hello creators',
+      hero: { cta: { label: 'Join now' } },
+    });
+    assert.equal(descObjCta.includes('[object Object]'), false);
+
+    const longPromo = sanitizeSocialDescription('A'.repeat(2050), { promo_only: true });
+    assert.ok(longPromo.length <= 2000);
+    assert.ok(longPromo.includes('Made with Panfluence.'));
+
+    const tags = sanitizeHashtags(['#Espan\u0303a', '#маркетинг', {}, null, '#Reels'], { promo_only: false });
+    assert.deepEqual(tags, ['#España', '#маркетинг', '#Reels']);
+
+    assert.equal(buildHeroContextSummary(null), '');
+    const nullBriefPkg = buildSanitizedPackaging({ title: 'Clean Hook' }, null);
+    assert.equal(nullBriefPkg.title, 'Clean Hook');
+  });
+
+  it('R1b/R2b hardening: authoring subprocess timeout calls /fail (not transient retry) & provider fallback clears stale session IDs', async () => {
+    const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-worker-r1b-'));
+    try {
+      // 1. Subprocess timeout inside authoring MUST be terminal (isAuthoringError -> isTransientNetworkError === false -> client.failJob called)
+      const bundle = {
+        job_id: 'job_timeout_1',
+        brief: { title: 'Timeout Test', script_text: 'Hello world' },
+        assets: [],
+        upload_targets: {},
+      };
+      const failCalls = [];
+      const fakeClient = {
+        async getBundle() { return bundle; },
+        async reportProgress() {},
+        async failJob(jobId, opts) { failCalls.push({ jobId, leaseToken: opts?.leaseToken, reason: opts?.error || opts?.reason || "" }); },
+        async uploadToSignedUrl() {},
+        async completeJob() { throw new Error('should not complete'); },
+      };
+      await assert.rejects(
+        () => executeJob({
+          client: fakeClient,
+          claim: { job_id: 'job_timeout_1', lease_token: 'lease_t1', upload_targets: {} },
+          hostInfo: { claude_path: '/usr/local/bin/claude', codex_path: null },
+          dryRun: false,
+          runtime: { jobsDir: tmp },
+          voiceFn: async () => ({ audioPath: null }),
+          authoringFn: (opts) => runLocalAuthoring({
+            ...opts,
+            runProcessFn: async () => {
+              const e = new Error('Process timed out after 120000ms: claude');
+              e.isProcessTimeout = true;
+              throw e;
+            },
+          }),
+        }),
+        /Local AI authoring failed/i,
+      );
+      assert.equal(failCalls.length, 1);
+      assert.match(failCalls[0].reason, /Local AI authoring failed/i);
+
+      // 2. Claude fails -> Codex succeeds without printing session_id: must NOT leak Claude UUID!
+      const workDir2 = path.join(tmp, 'fallback-sid');
+      const res2 = await runLocalAuthoring({
+        bundle,
+        workDir: workDir2,
+        hostInfo: { claude_path: '/usr/local/bin/claude', codex_path: '/usr/local/bin/codex' },
+        dryRun: false,
+        runProcessFn: async (cmd) => {
+          if (cmd.includes('claude')) throw new Error('5h limit');
+          return { stdout: '<!doctype html><html><body>OK</body></HTML>', stderr: '' };
+        },
+      });
+      assert.equal(res2.authoredBy, 'codex');
+      assert.equal(res2.sessionId, null);
+
+      // 3. Codex resume fails (emitting old session_id) -> fresh Codex succeeds with new session_id -> onSessionId gets new ID!
+      const workDir3 = path.join(tmp, 'codex-resume-fresh');
+      const seenSessions = [];
+      let codexCalls = 0;
+      const res3 = await runLocalAuthoring({
+        bundle,
+        workDir: workDir3,
+        hostInfo: { claude_path: '/usr/local/bin/claude', codex_path: '/usr/local/bin/codex' },
+        dryRun: false,
+        resumeProvider: 'codex',
+        resumeSessionId: '11111111-1111-4111-8111-111111111111',
+        onSessionId: (s) => seenSessions.push(s),
+        runProcessFn: async (cmd, args, opts) => {
+          assert.ok(cmd.includes('codex'));
+          codexCalls += 1;
+          if (args.includes('resume')) {
+            opts.onOutput?.('session_id: 11111111-1111-4111-8111-111111111111\nresume failed\n');
+            throw new Error('session expired');
+          }
+          opts.onOutput?.('session_id: 22222222-2222-4222-8222-222222222222\n');
+          return { stdout: '<!doctype html><html><body>Fresh Codex</body></html>', stderr: '' };
+        },
+      });
+      assert.equal(codexCalls, 2);
+      assert.equal(res3.authoredBy, 'codex');
+      assert.equal(res3.sessionId, '22222222-2222-4222-8222-222222222222');
+      assert.ok(seenSessions.some((s) => s.provider === 'codex' && s.session_id === '22222222-2222-4222-8222-222222222222'));
+
+      // 4. Codex -> Claude reverse fallback when resumeProvider === 'codex' and Codex fails
+      const workDir4 = path.join(tmp, 'codex-to-claude');
+      const calledProviders = [];
+      const res4 = await runLocalAuthoring({
+        bundle,
+        workDir: workDir4,
+        hostInfo: { claude_path: '/usr/local/bin/claude', codex_path: '/usr/local/bin/codex' },
+        dryRun: false,
+        resumeProvider: 'codex',
+        runProcessFn: async (cmd) => {
+          calledProviders.push(path.basename(cmd));
+          if (cmd.includes('codex')) throw new Error('codex limit reached');
+          return { stdout: '<!doctype html><html><body>Claude Fallback</body></html>', stderr: '' };
+        },
+      });
+      assert.equal(calledProviders[0], 'codex');
+      assert.equal(calledProviders[1], 'claude');
+      assert.equal(res4.authoredBy, 'claude');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
