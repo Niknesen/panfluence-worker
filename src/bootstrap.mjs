@@ -1,7 +1,8 @@
 import { execFile as execFileCb } from 'node:child_process';
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { createRequire } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import {
   buildSpawnSpec,
@@ -36,6 +37,20 @@ async function tryImportPlaywright(rtDir) {
   }
   try {
     await import('playwright');
+    try {
+      const req = createRequire(import.meta.url);
+      const resolved = req.resolve('playwright');
+      if (resolved && existsSync(resolved)) return resolved;
+    } catch {}
+    try {
+      if (typeof import.meta.resolve === 'function') {
+        const resolvedUrl = await import.meta.resolve('playwright');
+        if (resolvedUrl && resolvedUrl.startsWith('file://')) {
+          const fsPath = fileURLToPath(resolvedUrl);
+          if (existsSync(fsPath)) return fsPath;
+        }
+      }
+    } catch {}
     return 'playwright';
   } catch {
     return null;

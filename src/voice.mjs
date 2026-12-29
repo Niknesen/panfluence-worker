@@ -5,6 +5,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { modelsDir, panfluenceHome, runtimeDir, spawnTool } from './platform.mjs';
 import { computeFfmpegThreads } from './resources.mjs';
+import { probeMedia } from './transcribe.mjs';
 
 export const KOKORO_MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
 export const KOKORO_DEFAULT_DTYPE = 'q8';
@@ -1067,6 +1068,20 @@ export async function extractEditModeAudio({
   if (!ffmpegPath) {
     throw new Error('Edit mode audio extraction requires local ffmpeg');
   }
+  try {
+    const probed = await probeMedia(sourcePath, { ffmpegPath, platform });
+    if (!probed.hasAudio) {
+      return {
+        engine: 'edit_mode_silent',
+        voiceId: 'none',
+        language: 'source',
+        audioPath: null,
+        durationS: probed.durationS || 0,
+      };
+    }
+  } catch {
+    // proceed to ffmpeg extraction if probe failed unexpectedly
+  }
   mkdirSync(path.dirname(outPath), { recursive: true });
   await runFfmpeg(
     ffmpegPath,
@@ -1112,6 +1127,20 @@ export async function prepareVoiceTrack({
 
   if (dryRun) {
     if (choice.engine === 'edit_mode') {
+      if (runtime?.ffmpegPath && sourceAudioPath && existsSync(sourceAudioPath)) {
+        try {
+          const probed = await probeMedia(sourceAudioPath, { ffmpegPath: runtime.ffmpegPath, platform });
+          if (!probed.hasAudio) {
+            return {
+              engine: 'edit_mode_silent',
+              voiceId: 'none',
+              language: choice.language,
+              audioPath: null,
+              durationS: probed.durationS || 0,
+            };
+          }
+        } catch {}
+      }
       return { engine: 'edit_mode', voiceId: 'recorded_audio', language: choice.language, audioPath: sourceAudioPath };
     }
     if (!scriptText) {

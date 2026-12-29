@@ -1,9 +1,8 @@
-import { once } from 'node:events';
 import { createReadStream, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { spawnTool } from './platform.mjs';
+import { isPathInsideRoot, spawnTool, terminateProcessTree, WorkerInterruptedError } from './platform.mjs';
 import { applyPolitePriority, computeFfmpegThreads } from './resources.mjs';
 import { probeMedia } from './transcribe.mjs';
 
@@ -50,23 +49,33 @@ function cleanLine(val) {
  * (required for frame-accurate <video> seeking and zero file:// CORS errors in Chromium).
  * Confines logical requests strictly to `workDir` and resolved symlinks strictly to `allowedRoot`.
  */
-export async function startLocalAssetServer(workDir, { allowedRoot = path.dirname(workDir) } = {}) {
-  const workAbs = path.resolve(workDir);
-  const workPrefix = workAbs.endsWith(path.sep) ? workAbs : workAbs + path.sep;
-  const allowedAbs = path.resolve(allowedRoot || workDir);
-  const allowedPrefix = allowedAbs.endsWith(path.sep) ? allowedAbs : allowedAbs + path.sep;
+export async function startLocalAssetServer(workDir, { allowedRoot = null, allowedRoots = null, platform = process.platform } = {}) {
+  const workReal = realpathSync(workDir);
+  const canonicalRoots = [workReal];
+  const rawRoots = Array.isArray(allowedRoots)
+    ? allowedRoots
+    : (allowedRoot ? [allowedRoot] : [path.join(path.dirname(workReal), 'inputs')]);
+  for (const r of rawRoots) {
+    if (!r) continue;
+    try {
+      if (existsSync(r)) {
+        const cr = realpathSync(r);
+        if (!canonicalRoots.includes(cr)) canonicalRoots.push(cr);
+      }
+    } catch {}
+  }
 
   const server = http.createServer((req, res) => {
     try {
       const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
       const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
-      if (rel.includes('\0') || rel.includes('..')) {
+      if (rel.includes('\0') || rel.split(/[\\/]/).some((s) => s === '..')) {
         res.writeHead(403);
         res.end('Forbidden');
         return;
       }
-      const logical = path.resolve(workAbs, rel);
-      if (logical !== workAbs && !logical.startsWith(workPrefix)) {
+      const logical = path.resolve(workReal, rel);
+      if (!isPathInsideRoot(logical, workReal, platform)) {
         res.writeHead(403);
         res.end('Forbidden');
         return;
@@ -77,7 +86,7 @@ export async function startLocalAssetServer(workDir, { allowedRoot = path.dirnam
         return;
       }
       const real = realpathSync(logical);
-      if (real !== workAbs && !real.startsWith(workPrefix) && real !== allowedAbs && !real.startsWith(allowedPrefix)) {
+      if (!canonicalRoots.some((rootDir) => isPathInsideRoot(real, rootDir, platform))) {
         res.writeHead(403);
         res.end('Forbidden');
         return;
@@ -153,7 +162,7 @@ function runFfmpegExec(ffmpegPath, args, { cwd, timeoutMs = 300_000, platform = 
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      try { child.kill('SIGTERM'); } catch {}
+      terminateProcessTree(child, { platform });
       reject(new Error(`ffmpeg timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     if (captureStdout) {
@@ -166,9 +175,13 @@ function runFfmpegExec(ffmpegPath, args, { cwd, timeoutMs = 300_000, platform = 
       clearTimeout(timer);
       reject(err);
     });
-    child.on('close', (code) => {
+    child.on('close', (code, signal) => {
       clearTimeout(timer);
       if (timedOut) return;
+      if (signal === 'SIGTERM' || signal === 'SIGINT' || signal === 'SIGKILL') {
+        reject(new WorkerInterruptedError(`ffmpeg interrupted by ${signal}`));
+        return;
+      }
       if (code === 0) resolve({ stdout: Buffer.concat(outChunks), stderr });
       else reject(new Error(`ffmpeg exited ${code}: ${stderr.slice(-400)}`));
     });
@@ -200,14 +213,18 @@ async function loadChromium(playwrightRef) {
 async function seekPageToTime(page, timeSec) {
   await page.evaluate(async (t) => {
     window.__panfluenceCurrentTime = t;
+    const videos = Array.from(document.querySelectorAll('video'));
+    const prevTimes = videos.map((v) => v.currentTime || 0);
     let handledVideo = false;
     if (typeof window.__panfluenceSeek === 'function') {
       const r = await window.__panfluenceSeek(t);
       if (r === 'video-handled') handledVideo = true;
     } else if (typeof window.renderAt === 'function') {
-      await window.renderAt(t);
+      const r = await window.renderAt(t);
+      if (r === 'video-handled') handledVideo = true;
     } else if (window.__hf && typeof window.__hf.seek === 'function') {
-      await window.__hf.seek(t);
+      const r = await window.__hf.seek(t);
+      if (r === 'video-handled') handledVideo = true;
     }
 
     if (window.gsap?.globalTimeline) {
@@ -226,33 +243,43 @@ async function seekPageToTime(page, timeSec) {
       }
     }
 
-    if (!handledVideo) {
-      const videos = Array.from(document.querySelectorAll('video'));
-      for (const v of videos) {
-        try {
-          v.pause();
-          const start = Number(v.dataset.start || 0);
-          const trim = Number(v.dataset.trimStart || 0);
-          const rate = Number(v.dataset.rate || 1) || 1;
-          const rawTarget = Math.max(0, trim + Math.max(0, t - start) * rate);
-          const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : rawTarget;
-          const target = Math.min(Math.max(0, dur - 0.01), rawTarget);
-          if (Math.abs((v.currentTime || 0) - target) > 0.012 && v.readyState >= 1) {
+    for (let vi = 0; vi < videos.length; vi += 1) {
+      const v = videos[vi];
+      try {
+        v.pause();
+        const customMutated = handledVideo || v.seeking || Math.abs((v.currentTime || 0) - prevTimes[vi]) > 1e-4;
+        if (customMutated) {
+          if (v.seeking) {
             await new Promise((resolve) => {
               let done = false;
-              const finish = () => {
-                if (!done) {
-                  done = true;
-                  resolve();
-                }
-              };
+              const finish = () => { if (!done) { done = true; resolve(); } };
               v.addEventListener('seeked', finish, { once: true });
               setTimeout(finish, 350);
-              v.currentTime = target;
             });
           }
-        } catch {}
-      }
+          continue;
+        }
+        const start = Number(v.dataset.start || 0);
+        const trim = Number(v.dataset.trimStart || 0);
+        const rate = Number(v.dataset.rate || 1) || 1;
+        const rawTarget = Math.max(0, trim + Math.max(0, t - start) * rate);
+        const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : rawTarget;
+        const target = Math.min(Math.max(0, dur - 0.01), rawTarget);
+        if (Math.abs((v.currentTime || 0) - target) > 0.012 && v.readyState >= 1) {
+          await new Promise((resolve) => {
+            let done = false;
+            const finish = () => {
+              if (!done) {
+                done = true;
+                resolve();
+              }
+            };
+            v.addEventListener('seeked', finish, { once: true });
+            setTimeout(finish, 350);
+            v.currentTime = target;
+          });
+        }
+      } catch {}
     }
 
     await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -323,14 +350,22 @@ export async function mixMasterAudio({
     const mIdx = idx;
     inputs.push('-stream_loop', '-1', '-i', musicSpec.resolvedPath);
     idx += 1;
-    const startOff = Math.max(0, Number(musicSpec.start_offset_s) || 0);
-    const volDb = Number.isFinite(Number(musicSpec.volume_db)) ? Number(musicSpec.volume_db) : -16;
-    const fadeIn = Math.max(0, Math.min(safeDur * 0.4, Number(musicSpec.fade_in_s) || 0.35));
-    const fadeOut = Math.max(0, Math.min(safeDur * 0.45, Number(musicSpec.fade_out_s) || 0.9));
+    const parseOptNum = (v, fallback) => {
+      if (v === null || v === undefined || v === '') return fallback;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : fallback;
+    };
+    const startOff = Math.max(0, parseOptNum(musicSpec.start_offset_s, 0));
+    const volDb = parseOptNum(musicSpec.volume_db, -16);
+    const fadeIn = Math.max(0, Math.min(safeDur * 0.4, parseOptNum(musicSpec.fade_in_s, 0.35)));
+    const fadeOut = Math.max(0, Math.min(safeDur * 0.45, parseOptNum(musicSpec.fade_out_s, 0.9)));
     const fadeOutStart = Math.max(0, safeDur - fadeOut);
     const mFilters = [
       `aformat=sample_rates=48000:channel_layouts=stereo`,
       `atrim=start=${startOff.toFixed(3)}:duration=${safeDur.toFixed(3)}`,
+      `asetpts=PTS-STARTPTS`,
+      `apad=whole_dur=${safeDur.toFixed(3)}`,
+      `atrim=0:${safeDur.toFixed(3)}`,
       `asetpts=PTS-STARTPTS`,
       `volume=${volDb}dB`,
     ];
@@ -339,15 +374,20 @@ export async function mixMasterAudio({
     filters.push(`[${mIdx}:a]${mFilters.join(',')}[m_bed]`);
 
     if (hasVoice) {
-      // Split voice into main bus + sidechain key so music ducks smoothly during speech and breathes in pauses
-      filters.push(`[v_raw]asplit=2[v_main][v_key]`);
-      const duckDb = Math.abs(Number(musicSpec.duck_db) || 9);
-      const ratio = Math.max(2, Math.min(12, Math.round(duckDb * 0.65)));
-      filters.push(
-        `[m_bed][v_key]sidechaincompress=threshold=0.025:ratio=${ratio}:attack=25:release=320:makeup=1[m_ducked]`,
-      );
-      mixInputs.push('[v_main]', '[m_ducked]');
-      musicLabel = '[m_ducked]';
+      const duckDb = Math.abs(parseOptNum(musicSpec.duck_db, 9));
+      if (duckDb > 0.01) {
+        // Split voice into main bus + sidechain key so music ducks smoothly during speech and breathes in pauses
+        filters.push(`[v_raw]asplit=2[v_main][v_key]`);
+        const ratio = Math.max(2, Math.min(12, Math.round(duckDb * 0.65)));
+        filters.push(
+          `[m_bed][v_key]sidechaincompress=threshold=0.025:ratio=${ratio}:attack=25:release=320:makeup=1[m_ducked]`,
+        );
+        mixInputs.push('[v_main]', '[m_ducked]');
+        musicLabel = '[m_ducked]';
+      } else {
+        mixInputs.push('[v_raw]', '[m_bed]');
+        musicLabel = '[m_bed]';
+      }
     } else {
       mixInputs.push('[m_bed]');
       musicLabel = '[m_bed]';
@@ -372,11 +412,11 @@ export async function mixMasterAudio({
 
   if (mixInputs.length === 1) {
     filters.push(
-      `${mixInputs[0]}loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.95,atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[a_out]`,
+      `${mixInputs[0]}loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.95,apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[a_out]`,
     );
   } else {
     filters.push(
-      `${mixInputs.join('')}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=0:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.95,atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[a_out]`,
+      `${mixInputs.join('')}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=0:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.95,apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[a_out]`,
     );
   }
 
@@ -576,10 +616,59 @@ export async function verifyRenderedReel({
  * Stage 3 & 4 — True 30fps Deterministic Frame-Accurate Chromium Compositor + Pro Audio Mix + Quality Gate.
  * Streams every rendered frame directly to ffmpeg via image2pipe (flat RAM, zero giant temp frame folders, ZERO -loop 1!).
  */
+function waitForDrainOrExit(stream, ffDone) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => {
+      stream.off('drain', onDrain);
+      stream.off('close', onClose);
+      stream.off('error', onError);
+    };
+    const onDrain = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve();
+    };
+    const onClose = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      ffDone.then(resolve, reject);
+    };
+    const onError = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      ffDone.then(resolve, reject);
+    };
+    stream.once('drain', onDrain);
+    stream.once('close', onClose);
+    stream.once('error', onError);
+    ffDone.then(
+      () => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          resolve();
+        }
+      },
+      (err) => {
+        if (!settled) {
+          settled = true;
+          cleanup();
+          reject(err);
+        }
+      },
+    );
+  });
+}
+
 export async function renderV2Timeline({
   bundle = null,
   htmlPath,
   workDir = null,
+  inputsDir = null,
   outDir,
   runtime,
   audioPath = null,
@@ -624,7 +713,10 @@ export async function renderV2Timeline({
 
   const serveRoot = workDir || path.dirname(htmlPath);
   const relHtml = path.relative(serveRoot, htmlPath).split(path.sep).join('/');
-  const server = await startLocalAssetServer(serveRoot, { allowedRoot: path.dirname(serveRoot) });
+  const allowedDirs = [serveRoot];
+  const candidateInputs = inputsDir || path.join(path.dirname(path.resolve(serveRoot)), 'inputs');
+  if (candidateInputs && existsSync(candidateInputs)) allowedDirs.push(candidateInputs);
+  const server = await startLocalAssetServer(serveRoot, { allowedRoots: allowedDirs, platform });
 
   const videoOnlyPath = path.join(outDir, '.video_only.mp4');
   const masterAudioPath = path.join(outDir, '.master_audio.wav');
@@ -654,6 +746,15 @@ export async function renderV2Timeline({
       deviceScaleFactor: 1,
     });
     const page = await context.newPage();
+
+    // Block all non-loopback network egress so Chromium cannot leak local assets or depend on external CDNs
+    await page.route('**/*', (route) => {
+      const u = route.request().url();
+      if (u.startsWith(`${server.baseUrl}/`) || u === server.baseUrl || u.startsWith('data:') || u.startsWith('blob:') || u.startsWith('about:')) {
+        return route.continue();
+      }
+      return route.abort('blockedbyclient');
+    });
 
     const pageErrors = [];
     page.on('pageerror', (err) => pageErrors.push(err?.message || String(err)));
@@ -714,9 +815,13 @@ export async function renderV2Timeline({
         ffEarlyError = err;
         reject(err);
       });
-      ffmpegChild.once('close', (code) => {
+      ffmpegChild.once('close', (code, signal) => {
         if (code === 0) {
           resolve();
+        } else if (signal === 'SIGTERM' || signal === 'SIGINT' || signal === 'SIGKILL') {
+          const err = new WorkerInterruptedError(`ffmpeg video encode interrupted by ${signal}`);
+          ffEarlyError = err;
+          reject(err);
         } else {
           const err = new Error(`ffmpeg video encode exited ${code}: ${ffStderr.slice(-400)}`);
           ffEarlyError = err;
@@ -759,7 +864,7 @@ export async function renderV2Timeline({
 
       if (ffEarlyError) throw ffEarlyError;
       if (!ffmpegChild.stdin.write(frameBuf)) {
-        await Promise.race([once(ffmpegChild.stdin, 'drain'), ffDone]);
+        await waitForDrainOrExit(ffmpegChild.stdin, ffDone);
       }
 
       if (typeof onProgress === 'function' && (f % targetFps === 0 || f === totalFrames - 1)) {
@@ -780,8 +885,18 @@ export async function renderV2Timeline({
     }
   } finally {
     if (ffmpegChild) {
-      try { ffmpegChild.stdin?.end(); } catch {}
-      try { ffmpegChild.kill('SIGTERM'); } catch {}
+      const childToStop = ffmpegChild;
+      ffmpegChild = null;
+      try { childToStop.stdin?.destroy(); } catch {}
+      terminateProcessTree(childToStop, { platform, graceMs: 1500 });
+      await new Promise((resolve) => {
+        if (childToStop.exitCode !== null || childToStop.signalCode !== null) return resolve();
+        const done = () => resolve();
+        childToStop.once('close', done);
+        const t = setTimeout(done, 3000);
+        if (typeof t.unref === 'function') t.unref();
+      });
+      try { rmSync(videoOnlyPath, { force: true }); } catch {}
     }
     if (browser) {
       try { await browser.close(); } catch {}

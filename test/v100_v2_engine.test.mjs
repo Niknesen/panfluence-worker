@@ -4,13 +4,21 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import {
+  computeFileSha256,
+  createEmptyCheckpoint,
+  verifyCheckpointArtifacts,
+  writeCheckpoint,
+} from '../src/checkpoint.mjs';
 import { LocalWorkerClient } from '../src/client.mjs';
 import {
   buildAnimatedDryRunHtml,
+  buildPreviewHelperScript,
   buildV2DirectorPrompt,
   sanitizeMixManifest,
   stageDirectorWorkspace,
 } from '../src/director.mjs';
+import { safeJobPath } from '../src/platform.mjs';
 import {
   buildHeroContextSummary,
   buildSanitizedPackaging,
@@ -30,9 +38,10 @@ import {
   buildWordsManifest,
   detectSpeechSegments,
   groupWordsIntoPhrases,
+  normalizeTimedWords,
   probeMedia,
 } from '../src/transcribe.mjs';
-import { synthesizeWithEdgeTts, writePcm16Wav } from '../src/voice.mjs';
+import { extractEditModeAudio, synthesizeWithEdgeTts, writePcm16Wav } from '../src/voice.mjs';
 
 function makeTmpDir(prefix = 'pf-v100-') {
   return mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -565,6 +574,324 @@ test('v1.0.0 REAL 30fps Chromium seek-walk compositor + pro audio mix + quality 
     assert.equal(aStream.codec_name, 'aac');
     assert.equal(Number(aStream.sample_rate), 48000);
     assert.match(String(probeJson.format?.tags?.comment || ''), /Panfluence/i);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+test('F586 R1/R2 regressions: symlinked parent dir (macOS /var->/private/var), preview.mjs confinement, and sanitizeMixManifest symlink escape', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-f586-sym-'));
+  try {
+    const realParent = path.join(tmp, 'real_parent');
+    const symParent = path.join(tmp, 'sym_parent');
+    const jobRoot = path.join(realParent, 'job_1');
+    const workDir = path.join(jobRoot, 'work');
+    const inputsDir = path.join(jobRoot, 'inputs');
+    mkdirSync(path.join(workDir, 'assets', 'music'), { recursive: true });
+    mkdirSync(path.join(inputsDir, 'music'), { recursive: true });
+    symlinkSync(realParent, symParent);
+
+    writeFileSync(path.join(workDir, 'index.html'), '<!doctype html><html><body>OK</body></html>', 'utf8');
+    writeFileSync(path.join(jobRoot, 'checkpoint.json'), '{"secret":"checkpoint"}', 'utf8');
+    const validMusic = path.join(inputsDir, 'music', 'track.mp3');
+    writeFileSync(validMusic, Buffer.from('FAKE_MP3_BYTES'));
+    symlinkSync(validMusic, path.join(workDir, 'assets', 'music', 'track.mp3'));
+
+    const secretFile = path.join(tmp, 'host_secret.txt');
+    writeFileSync(secretFile, 'TOP_SECRET', 'utf8');
+    symlinkSync(secretFile, path.join(workDir, 'assets', 'music', 'escape.mp3'));
+    symlinkSync(path.join(jobRoot, 'checkpoint.json'), path.join(workDir, 'assets', 'cp_leak.json'));
+
+    const symWorkDir = path.join(symParent, 'job_1', 'work');
+    const srv = await startLocalAssetServer(symWorkDir);
+    try {
+      const rIdx = await fetch(`${srv.baseUrl}/index.html`);
+      assert.equal(rIdx.status, 200, 'macOS/symlinked workDir must serve index.html 200, not 403');
+      const rMusic = await fetch(`${srv.baseUrl}/assets/music/track.mp3`);
+      assert.equal(rMusic.status, 200, 'Symlink into inputsDir must serve 200');
+      const rEscape = await fetch(`${srv.baseUrl}/assets/music/escape.mp3`);
+      assert.equal(rEscape.status, 403, 'Symlink escaping outside workDir/inputsDir must 403');
+      const rCp = await fetch(`${srv.baseUrl}/assets/cp_leak.json`);
+      assert.equal(rCp.status, 403, 'Symlink to sibling jobRoot/checkpoint.json must 403');
+    } finally {
+      await srv.close();
+    }
+
+    const evilMix = sanitizeMixManifest(
+      {
+        music: { file: 'assets/music/escape.mp3', volume_db: -14 },
+        sfx: [{ file: 'assets/music/escape.mp3', at_s: 0.5 }],
+      },
+      symWorkDir,
+      { music: [], sfx: [] },
+      6.0,
+    );
+    assert.equal(evilMix.music, null, 'Escaping music symlink MUST be rejected');
+    assert.equal(evilMix.sfx.length, 0, 'Escaping SFX symlink MUST be rejected');
+
+    const okMix = sanitizeMixManifest(
+      { music: { file: 'assets/music/track.mp3', volume_db: -16, duck_db: 0, fade_in_s: 0, fade_out_s: 0 } },
+      symWorkDir,
+      { music: [], sfx: [] },
+      6.0,
+    );
+    assert.ok(okMix.music && okMix.music.resolvedPath.endsWith('track.mp3'));
+    assert.equal(okMix.music.duck_db, 0);
+    assert.equal(okMix.music.fade_in_s, 0);
+    assert.equal(okMix.music.fade_out_s, 0);
+
+    const previewScript = buildPreviewHelperScript({ playwrightRef: '/abs/pw/index.mjs', ffmpegPath: 'ffmpeg' });
+    const prevPath = path.join(workDir, 'preview.mjs');
+    writeFileSync(prevPath, previewScript, 'utf8');
+    execFileSync(process.execPath, ['--check', prevPath], { stdio: 'pipe' });
+    assert.match(previewScript, /realpathSync/);
+    assert.match(previewScript, /page\.route/);
+    assert.match(previewScript, /writeHead\(416/);
+    assert.match(previewScript, /windowsHide:\s*true/);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('F586 R2 regressions: failed Claude draft index.html triggers Codex fallback, Codex resume passes --full-auto --skip-git-repo-check, and Bash tool narrowed', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-f586-fallback-'));
+  try {
+    const workDir = path.join(tmp, 'work');
+    mkdirSync(workDir, { recursive: true });
+    const calls = [];
+    const res = await runLocalAuthoring({
+      bundle: {
+        job_id: 'job-draft-fail',
+        render_profile: { width: 1080, height: 1920, fps: 30 },
+        brief: { title: 'Draft crash test', script_text: 'Hello world.' },
+      },
+      downloadedAssets: [],
+      workDir,
+      hostInfo: { claude_path: '/fake/claude', codex_path: '/fake/codex' },
+      dryRun: false,
+      runProcessFn: async (cmd, args) => {
+        calls.push({ cmd, args });
+        if (cmd.includes('claude')) {
+          writeFileSync(path.join(workDir, 'index.html'), '<!doctype html><html><body>HALF_WRITTEN_DRAFT</body></html>', 'utf8');
+          throw new Error('Claude 5h usage limit reached');
+        }
+        assert.equal(existsSync(path.join(workDir, 'index.html')), false, 'Stale draft HTML must be cleared before Codex fallback');
+        writeFileSync(path.join(workDir, 'index.html'), '<!doctype html><html><body>CODEX_FINAL</body></html>', 'utf8');
+        return { stdout: 'session_id: codex-fb-1234\n', stderr: '' };
+      },
+    });
+    assert.equal(res.authoredBy, 'codex', 'Failed Claude with draft HTML must fall back to Codex');
+    assert.equal(calls.length, 2);
+    assert.ok(readFileSync(res.htmlPath, 'utf8').includes('CODEX_FINAL'));
+    const allowedIdx = calls[0].args.indexOf('--allowedTools');
+    assert.ok(allowedIdx >= 0);
+    assert.ok(!calls[0].args[allowedIdx + 1].includes('Bash(node *)'), 'Must not grant overly broad Bash(node *)');
+    assert.ok(calls[0].args[allowedIdx + 1].includes('Bash(node preview.mjs)'));
+
+    const workDir2 = path.join(tmp, 'work2');
+    mkdirSync(workDir2, { recursive: true });
+    const resumeCalls = [];
+    const res2 = await runLocalAuthoring({
+      bundle: {
+        job_id: 'job-codex-resume',
+        render_profile: { width: 1080, height: 1920, fps: 30 },
+        brief: { title: 'Codex resume test', script_text: 'Resume me.' },
+      },
+      downloadedAssets: [],
+      workDir: workDir2,
+      hostInfo: { claude_path: null, codex_path: '/fake/codex' },
+      resumeProvider: 'codex',
+      resumeSessionId: '11111111-1111-4111-8111-111111111111',
+      dryRun: false,
+      runProcessFn: async (cmd, args) => {
+        resumeCalls.push(args);
+        writeFileSync(path.join(workDir2, 'index.html'), '<!doctype html><html><body>RESUMED</body></html>', 'utf8');
+        return { stdout: 'ok', stderr: '' };
+      },
+    });
+    assert.equal(res2.authoredBy, 'codex');
+    assert.equal(resumeCalls.length, 1);
+    assert.ok(resumeCalls[0].includes('resume'));
+    assert.ok(resumeCalls[0].includes('--full-auto'));
+    assert.ok(resumeCalls[0].includes('--skip-git-repo-check'));
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('F586 R1/R2 regressions: no-voice checkpoint resume preserves & verifies wordsManifest/sourceContactPath, mix_sha256 fail-closed, render metrics restored', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-f586-cp-'));
+  try {
+    const jobRoot = path.join(tmp, 'job_novoice');
+    const workDir = path.join(jobRoot, 'work');
+    const outDir = path.join(jobRoot, 'out');
+    mkdirSync(workDir, { recursive: true });
+    mkdirSync(outDir, { recursive: true });
+
+    const bundlePath = path.join(jobRoot, 'bundle.json');
+    writeFileSync(bundlePath, JSON.stringify({ job_id: 'job_novoice', brief: { title: 'Music only' } }), 'utf8');
+    const wordsPath = path.join(workDir, 'words.json');
+    const wordsDoc = { duration_s: 12.5, fps: 30, words: [{ index: 0, word: 'Beat', start: 0, end: 1.0 }], phrases: [] };
+    writeFileSync(wordsPath, JSON.stringify(wordsDoc), 'utf8');
+    const scPath = path.join(workDir, 'source_contact.jpg');
+    writeFileSync(scPath, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]));
+    const htmlPath = path.join(workDir, 'index.html');
+    writeFileSync(htmlPath, '<!doctype html><html><body>Reel</body></html>', 'utf8');
+    const pkgPath = path.join(workDir, 'packaging.json');
+    writeFileSync(pkgPath, '{"title":"T","text":"Body"}', 'utf8');
+    const mixPath = path.join(workDir, 'mix_manifest.json');
+    writeFileSync(mixPath, '{"version":1,"music":null,"sfx":[]}', 'utf8');
+    const reelPath = path.join(outDir, 'reel.mp4');
+    writeFileSync(reelPath, Buffer.from('FAKE_MP4'));
+
+    const cp = createEmptyCheckpoint('job_novoice', 'lease_1');
+    cp.stages.bundle = {
+      completed_at: new Date().toISOString(),
+      bundle_file: 'bundle.json',
+      bundle_sha256: (await computeFileSha256(bundlePath)).sha256,
+      assets: [],
+    };
+    cp.stages.voice = {
+      completed_at: new Date().toISOString(),
+      engine: 'edit_mode_silent',
+      voice_id: 'none',
+      rel_path: null,
+      sha256: null,
+      bytes: 0,
+      words_rel_path: 'work/words.json',
+      words_sha256: (await computeFileSha256(wordsPath)).sha256,
+      source_contact_rel_path: 'work/source_contact.jpg',
+      source_contact_sha256: (await computeFileSha256(scPath)).sha256,
+    };
+    cp.stages.author = {
+      completed_at: new Date().toISOString(),
+      authored_by: 'claude',
+      html_rel_path: 'work/index.html',
+      html_sha256: (await computeFileSha256(htmlPath)).sha256,
+      pkg_rel_path: 'work/packaging.json',
+      pkg_sha256: (await computeFileSha256(pkgPath)).sha256,
+      mix_rel_path: 'work/mix_manifest.json',
+      mix_sha256: (await computeFileSha256(mixPath)).sha256,
+    };
+    cp.stages.render = {
+      completed_at: new Date().toISOString(),
+      reel_rel_path: 'out/reel.mp4',
+      reel_sha256: (await computeFileSha256(reelPath)).sha256,
+      fps: 30,
+      width: 1080,
+      height: 1920,
+      duration_s: 12.5,
+      total_frames: 375,
+      audio_mix: { hasMusic: true, sfxCount: 2 },
+      quality_gate: { maxMotionMad: 18.4 },
+    };
+    writeCheckpoint(jobRoot, cp);
+
+    const v1 = await verifyCheckpointArtifacts(jobRoot, cp, 'lease_1');
+    assert.equal(v1.voiceValid, true);
+    assert.equal(v1.voiceResult.audioPath, null);
+    assert.equal(v1.voiceResult.wordsManifest.duration_s, 12.5);
+    assert.equal(v1.voiceResult.sourceContactPath, scPath);
+    assert.equal(v1.renderValid, true);
+    assert.equal(v1.rendered.durationS, 12.5);
+    assert.equal(v1.rendered.totalFrames, 375);
+    assert.equal(v1.rendered.audioMix.sfxCount, 2);
+    assert.equal(v1.rendered.qualityGate.maxMotionMad, 18.4);
+
+    const cpNoMixSha = structuredClone(cp);
+    cpNoMixSha.stages.author.mix_sha256 = null;
+    const vNoMix = await verifyCheckpointArtifacts(jobRoot, cpNoMixSha, 'lease_1');
+    assert.equal(vNoMix.authorValid, false);
+
+    writeFileSync(wordsPath, '{"duration_s":999}', 'utf8');
+    const vTampered = await verifyCheckpointArtifacts(jobRoot, cp, 'lease_1');
+    assert.equal(vTampered.voiceValid, false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('F586 R1/R2 regressions: muted Edit Mode video, mixMasterAudio explicit 0 + looped MP3 exact duration, client error classification, HTML script escape, normalizeTimedWords clamp', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-f586-misc-'));
+  try {
+    const silentMp4 = path.join(tmp, 'silent_src.mp4');
+    execFileSync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'color=c=blue:s=320x240:d=3.5:r=30',
+      '-an', '-c:v', 'libx264', '-pix_fmt', 'yuv420p', silentMp4,
+    ], { stdio: 'ignore' });
+    const voiceRes = await extractEditModeAudio({
+      sourcePath: silentMp4,
+      outPath: path.join(tmp, 'voice.wav'),
+      ffmpegPath: 'ffmpeg',
+    });
+    assert.equal(voiceRes.audioPath, null);
+    assert.equal(voiceRes.engine, 'edit_mode_silent');
+    assert.ok(voiceRes.durationS >= 3.2 && voiceRes.durationS <= 3.8);
+
+    const wordsRes = await buildWordsManifest({
+      audioPath: null,
+      sourceVideoPath: silentMp4,
+      scriptText: '',
+      workDir: path.join(tmp, 'w_silent'),
+      runtime: { ffmpegPath: 'ffmpeg' },
+    });
+    assert.ok(wordsRes.manifest.duration_s >= 3.2 && wordsRes.manifest.duration_s <= 3.8, `Expected ~3.5s from video, got ${wordsRes.manifest.duration_s}`);
+
+    const shortMp3 = path.join(tmp, 'short_music.mp3');
+    execFileSync('ffmpeg', [
+      '-y', '-f', 'lavfi', '-i', 'sine=frequency=220:sample_rate=44100:duration=1.2',
+      '-c:a', 'libmp3lame', '-b:a', '128k', shortMp3,
+    ], { stdio: 'ignore' });
+    const mixedWav = path.join(tmp, 'mixed_exact.wav');
+    await mixMasterAudio({
+      voicePath: null,
+      mixManifest: {
+        music: { resolvedPath: shortMp3, volume_db: -14, duck_db: 0, fade_in_s: 0, fade_out_s: 0, start_offset_s: 0.4 },
+        sfx: [],
+      },
+      durationS: 5.0,
+      outPath: mixedWav,
+      ffmpegPath: 'ffmpeg',
+    });
+    const mixProbe = await probeMedia(mixedWav, { ffmpegPath: 'ffmpeg' });
+    assert.ok(Math.abs(mixProbe.durationS - 5.0) <= 0.05, `Expected exact 5.0s looped mix, got ${mixProbe.durationS}s`);
+
+    const seenInits = [];
+    const client = new LocalWorkerClient({
+      apiUrl: 'https://api.panfluence.com',
+      token: 'pfw_test',
+      fetchFn: async (url, init) => {
+        seenInits.push({ url, init });
+        return { ok: false, status: 401, text: async () => JSON.stringify({ detail: 'Invalid token' }) };
+      },
+    });
+    await assert.rejects(
+      () => client.downloadFile('/v1/local-worker/jobs/j1/assets/tpl:poster?exp=9&sig=0', path.join(tmp, 'p.jpg'), { leaseToken: 'lt_1' }),
+      (err) => err.status === 401 && err.storage === false && err.fatal === true,
+    );
+    assert.equal(seenInits[0].init.redirect, 'error');
+    await assert.rejects(
+      () => client.downloadFile('file:///etc/passwd', path.join(tmp, 'x.txt')),
+      /Unsupported download URL protocol/,
+    );
+
+    const html = buildAnimatedDryRunHtml({
+      bundle: { brief: { title: 'Hello </script><script>alert(1)</script>' } },
+      wordsManifest: { duration_s: 4, words: [], phrases: [] },
+      staged: { width: 1080, height: 1920, durationS: 4, isEditMode: false, stagedAssets: {} },
+    });
+    assert.ok(!html.includes('</script><script>alert(1)'), 'Must escape </script> inside inline JSON');
+    assert.throws(() => safeJobPath(tmp, 'foo./bar.mp4'), /Path traversal segment refused/);
+    assert.throws(() => safeJobPath(tmp, 'foo /bar.mp4'), /Path traversal segment refused/);
+
+    const denseWords = Array.from({ length: 60 }, (_, i) => ({ word: `w${i}`, start: i * 0.05, end: i * 0.05 + 0.05 }));
+    const norm = normalizeTimedWords(denseWords, 1.0);
+    assert.equal(norm.length, 60);
+    assert.ok(norm[norm.length - 1].end <= 1.0, `Expected last word end <= 1.0, got ${norm[norm.length - 1].end}`);
+    for (let i = 1; i < norm.length; i += 1) {
+      assert.ok(norm[i].start >= norm[i - 1].end - 0.002);
+    }
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

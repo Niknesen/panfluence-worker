@@ -195,6 +195,9 @@ export class LocalWorkerClient {
     const raw = String(signedUrl || '').trim();
     if (!raw) throw new Error('Empty download URL');
     const resolved = new URL(raw, `${this.apiUrl}/`);
+    if (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') {
+      throw new Error(`Unsupported download URL protocol: ${resolved.protocol}`);
+    }
     const apiBase = new URL(`${this.apiUrl}/`);
     const isSameApiAsset = (
       resolved.origin === apiBase.origin
@@ -208,7 +211,7 @@ export class LocalWorkerClient {
         headers['X-RF-Lease-Token'] = String(leaseToken);
       }
     }
-    return { url: resolved.href, headers };
+    return { url: resolved.href, headers, isSameApiAsset };
   }
 
   async downloadFile(signedUrl, destPath, { leaseToken = null } = {}) {
@@ -219,10 +222,31 @@ export class LocalWorkerClient {
       );
       try {
         const req = this._resolveDownloadRequest(signedUrl, leaseToken);
-        const init = Object.keys(req.headers).length > 0 ? { method: 'GET', headers: req.headers } : { method: 'GET' };
+        const init = {
+          method: 'GET',
+          ...(Object.keys(req.headers).length > 0 ? { headers: req.headers } : {}),
+          ...(req.isSameApiAsset ? { redirect: 'error' } : {}),
+        };
         const res = await this.fetchFn(req.url, init);
         if (!res.ok) {
-          throw new WorkerApiError(`Asset download failed (HTTP ${res.status})`, { status: res.status, storage: true });
+          let detail = `Asset download failed (HTTP ${res.status})`;
+          let code = '';
+          if (req.isSameApiAsset) {
+            try {
+              const txt = await res.text();
+              const parsed = txt ? JSON.parse(txt) : null;
+              if (parsed && typeof parsed === 'object') {
+                if (typeof parsed.detail === 'string' && parsed.detail) detail = parsed.detail;
+                if (typeof parsed.code === 'string') code = parsed.code;
+              }
+            } catch {}
+          }
+          throw new WorkerApiError(detail, {
+            status: res.status,
+            fatal: req.isSameApiAsset && res.status === 401,
+            storage: !req.isSameApiAsset,
+            code,
+          });
         }
         if (res.body) {
           const nodeStream = Readable.fromWeb(res.body);

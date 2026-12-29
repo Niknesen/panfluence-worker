@@ -291,44 +291,46 @@ export async function verifyCheckpointArtifacts(jobRoot, checkpoint, { currentLe
   // 2. Voice stage (requires valid bundle)
   if (result.bundleValid && stages.voice && typeof stages.voice === 'object') {
     const vMeta = stages.voice;
-    if (!vMeta.rel_path) {
-      result.voiceValid = true;
-      result.voiceResult = {
-        audioPath: null,
-        engine: vMeta.engine || 'none',
-        voiceId: vMeta.voice_id || '',
-      };
-    } else {
+    let audioOk = true;
+    let audioFullPath = null;
+    if (vMeta.rel_path) {
       const vFile = await verifyArtifactFile(jobRoot, vMeta.rel_path, vMeta.sha256);
-      if (vFile.valid) {
-        let wordsOk = true;
-        let wordsPath = null;
-        let wordsManifest = null;
-        if (vMeta.words_rel_path) {
-          const wFile = await verifyArtifactFile(jobRoot, vMeta.words_rel_path, vMeta.words_sha256);
-          if (!wFile.valid) {
-            wordsOk = false;
-          } else {
-            wordsPath = wFile.fullPath;
-            try { wordsManifest = JSON.parse(readFileSync(wordsPath, 'utf8')); } catch { wordsOk = false; }
-          }
+      audioOk = vFile.valid;
+      audioFullPath = vFile.fullPath;
+    }
+    if (audioOk) {
+      let wordsOk = true;
+      let wordsPath = null;
+      let wordsManifest = null;
+      if (vMeta.words_rel_path) {
+        const wFile = await verifyArtifactFile(jobRoot, vMeta.words_rel_path, vMeta.words_sha256);
+        if (!wFile.valid) {
+          wordsOk = false;
+        } else {
+          wordsPath = wFile.fullPath;
+          try { wordsManifest = JSON.parse(readFileSync(wordsPath, 'utf8')); } catch { wordsOk = false; }
         }
-        if (wordsOk) {
-          let sourceContactPath = null;
-          if (vMeta.source_contact_rel_path && vMeta.source_contact_sha256) {
-            const sc = await verifyArtifactFile(jobRoot, vMeta.source_contact_rel_path, vMeta.source_contact_sha256);
-            if (sc.valid) sourceContactPath = sc.fullPath;
-          }
-          result.voiceValid = true;
-          result.voiceResult = {
-            audioPath: vFile.fullPath,
-            engine: vMeta.engine || 'local',
-            voiceId: vMeta.voice_id || '',
-            wordsPath,
-            wordsManifest,
-            sourceContactPath,
-          };
+      }
+      let scOk = true;
+      let sourceContactPath = null;
+      if (vMeta.source_contact_rel_path) {
+        const sc = await verifyArtifactFile(jobRoot, vMeta.source_contact_rel_path, vMeta.source_contact_sha256);
+        if (!sc.valid) {
+          scOk = false;
+        } else {
+          sourceContactPath = sc.fullPath;
         }
+      }
+      if (wordsOk && scOk) {
+        result.voiceValid = true;
+        result.voiceResult = {
+          audioPath: audioFullPath,
+          engine: vMeta.engine || (audioFullPath ? 'local' : 'none'),
+          voiceId: vMeta.voice_id || '',
+          wordsPath,
+          wordsManifest,
+          sourceContactPath,
+        };
       }
     }
   }
@@ -356,7 +358,7 @@ export async function verifyCheckpointArtifacts(jobRoot, checkpoint, { currentLe
       let mixOk = true;
       let mixPath = null;
       let mixManifest = null;
-      if (aMeta.mix_rel_path && aMeta.mix_sha256) {
+      if (aMeta.mix_rel_path) {
         const mFile = await verifyArtifactFile(jobRoot, aMeta.mix_rel_path, aMeta.mix_sha256);
         if (!mFile.valid) {
           mixOk = false;
@@ -395,6 +397,13 @@ export async function verifyCheckpointArtifacts(jobRoot, checkpoint, { currentLe
       result.rendered = {
         reelPath: reelCheck.fullPath,
         posterPath: posterFullPath,
+        fps: rMeta.fps || 30,
+        width: rMeta.width || 1080,
+        height: rMeta.height || 1920,
+        durationS: Number(rMeta.duration_s || 0),
+        totalFrames: Number(rMeta.total_frames || 0),
+        audioMix: rMeta.audio_mix || null,
+        qualityGate: rMeta.quality_gate || null,
       };
     }
   }

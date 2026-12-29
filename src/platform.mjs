@@ -53,7 +53,7 @@ export function safeJobPath(jobDir, relativeName) {
   }
   const normalized = relativeName.replace(/\\/g, '/');
   const parts = normalized.split('/');
-  if (parts.some((seg) => !seg || seg === '.' || seg === '..')) {
+  if (parts.some((seg) => !seg || seg === '.' || seg === '..' || /[ .]$/.test(seg))) {
     throw new Error(`Path traversal segment refused: ${relativeName}`);
   }
   const rootResolved = path.resolve(jobDir);
@@ -302,4 +302,46 @@ export async function collectHostInfo({
     codex_version: codexVersion,
     worker_version: WORKER_VERSION,
   };
+}
+
+export class WorkerInterruptedError extends Error {
+  constructor(message = 'Worker interrupted before job completion') {
+    super(message);
+    this.name = 'WorkerInterruptedError';
+    this.interrupted = true;
+  }
+}
+
+export function isPathInsideRoot(targetPath, rootPath, platform = process.platform) {
+  if (!targetPath || !rootPath) return false;
+  const norm = (val) => (platform === 'win32' ? String(val).toLowerCase() : String(val));
+  const target = norm(path.resolve(targetPath));
+  const rootDir = norm(path.resolve(rootPath));
+  const prefix = rootDir.endsWith(path.sep) ? rootDir : rootDir + path.sep;
+  return target === rootDir || target.startsWith(prefix);
+}
+
+export function terminateProcessTree(child, { platform = process.platform, graceMs = 2000 } = {}) {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  const pid = child.pid;
+  if (platform === 'win32' && pid) {
+    try {
+      const killer = spawn('taskkill', ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      killer.on('error', () => {});
+    } catch {}
+    try { child.kill(); } catch {}
+    return;
+  }
+  try { child.kill('SIGTERM'); } catch {}
+  if (graceMs > 0) {
+    const t = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGKILL'); } catch {}
+      }
+    }, graceMs);
+    if (typeof t.unref === 'function') t.unref();
+  }
 }

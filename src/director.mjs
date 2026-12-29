@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, unlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './checkpoint.mjs';
-import { safeJobPath } from './platform.mjs';
+import { isPathInsideRoot, safeJobPath } from './platform.mjs';
 
 function cleanLine(val) {
   return String(val || '').replace(/[\r\n\x00]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -18,12 +18,12 @@ function escapeHtml(str) {
 
 function linkOrCopyAsset(src, dest) {
   mkdirSync(path.dirname(dest), { recursive: true });
-  if (existsSync(dest)) {
-    try { unlinkSync(dest); } catch {}
-  }
+  // Always unlink first so dangling symlinks (where existsSync returns false) do not cause EEXIST or copy-through
+  try { unlinkSync(dest); } catch {}
   try {
     symlinkSync(path.resolve(src), dest);
   } catch {
+    try { unlinkSync(dest); } catch {}
     copyFileSync(src, dest);
   }
 }
@@ -31,25 +31,75 @@ function linkOrCopyAsset(src, dest) {
 export function buildPreviewHelperScript({
   playwrightRef = 'playwright',
   ffmpegPath = 'ffmpeg',
+  chromiumExecutablePath = null,
+  inputsDir = null,
   width = 1080,
   height = 1920,
   durationS = 10,
 } = {}) {
   const pwRefJson = JSON.stringify(playwrightRef || 'playwright');
   const ffPathJson = JSON.stringify(ffmpegPath || 'ffmpeg');
+  const execPathJson = JSON.stringify(chromiumExecutablePath || '');
+  const inputsDirJson = JSON.stringify(inputsDir ? path.resolve(inputsDir) : '');
   return `#!/usr/bin/env node
-import { createReadStream, existsSync, mkdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { createReadStream, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 const WORK_DIR = process.cwd();
-const JOB_ROOT = path.dirname(WORK_DIR);
+const WORK_REAL = realpathSync(WORK_DIR);
+const INPUTS_CANDIDATE = ${inputsDirJson} || path.join(path.dirname(WORK_REAL), 'inputs');
+const ALLOWED_REALS = [WORK_REAL];
+if (INPUTS_CANDIDATE && existsSync(INPUTS_CANDIDATE)) {
+  try {
+    const r = realpathSync(INPUTS_CANDIDATE);
+    if (!ALLOWED_REALS.includes(r)) ALLOWED_REALS.push(r);
+  } catch {}
+}
 const PLAYWRIGHT_REF = ${pwRefJson};
 const FFMPEG_PATH = ${ffPathJson};
+const CHROMIUM_EXEC = ${execPathJson};
 const WIDTH = ${Math.round(Number(width) || 1080)};
 const HEIGHT = ${Math.round(Number(height) || 1920)};
+const IS_WIN = process.platform === 'win32';
+
+function isInsideRoot(targetPath, rootPath) {
+  const norm = (v) => (IS_WIN ? String(v).toLowerCase() : String(v));
+  const t = norm(path.resolve(targetPath));
+  const r = norm(path.resolve(rootPath));
+  const prefix = r.endsWith(path.sep) ? r : r + path.sep;
+  return t === r || t.startsWith(prefix);
+}
+
+function quoteWinArg(val) {
+  const s = String(val ?? '');
+  let out = '"';
+  let bs = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === '\\\\') { bs += 1; continue; }
+    if (ch === '"') { out += '\\\\'.repeat(bs * 2 + 1) + '"'; bs = 0; continue; }
+    if (bs > 0) { out += '\\\\'.repeat(bs); bs = 0; }
+    out += ch;
+  }
+  if (bs > 0) out += '\\\\'.repeat(bs * 2);
+  return out + '"';
+}
+
+function runFfmpegSync(bin, args) {
+  if (IS_WIN && /\\.(cmd|bat)$/i.test(bin)) {
+    const comspec = process.env.ComSpec || 'cmd.exe';
+    const cmdLine = [bin, ...args].map(quoteWinArg).join(' ');
+    return spawnSync(comspec, ['/d', '/s', '/c', \`"\${cmdLine}"\`], {
+      encoding: 'utf8',
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+    });
+  }
+  return spawnSync(bin, args, { encoding: 'utf8', windowsHide: true });
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -73,11 +123,11 @@ const MIME = {
 
 let durationS = ${Number(durationS) || 10};
 try {
-  const wordsDoc = JSON.parse(readFileSync(path.join(WORK_DIR, 'words.json'), 'utf8'));
+  const wordsDoc = JSON.parse(readFileSync(path.join(WORK_REAL, 'words.json'), 'utf8'));
   if (Number(wordsDoc.duration_s) > 0.5) durationS = Number(wordsDoc.duration_s);
 } catch {}
 
-const htmlPath = path.join(WORK_DIR, 'index.html');
+const htmlPath = path.join(WORK_REAL, 'index.html');
 if (!existsSync(htmlPath)) {
   console.error('ERROR: index.html not found in workspace');
   process.exit(1);
@@ -87,38 +137,68 @@ const server = http.createServer((req, res) => {
   try {
     const reqPath = decodeURIComponent((req.url || '/').split('?')[0]);
     const rel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\\/+/, '');
-    const logical = path.resolve(WORK_DIR, rel);
-    const workPrefix = path.resolve(WORK_DIR) + path.sep;
-    const jobPrefix = path.resolve(JOB_ROOT) + path.sep;
-    if (logical !== path.resolve(WORK_DIR) && !logical.startsWith(workPrefix)) {
+    if (rel.includes('\\0') || rel.split(/[\\\\/]/).some((s) => s === '..')) {
       res.writeHead(403);
       res.end('Forbidden');
       return;
     }
-    if (!existsSync(logical) || !statSync(logical).isFile()) {
+    const logical = path.resolve(WORK_REAL, rel);
+    if (!isInsideRoot(logical, WORK_REAL)) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+    if (!existsSync(logical)) {
       res.writeHead(404);
       res.end('Not found');
       return;
     }
-    const stat = statSync(logical);
-    const ext = path.extname(logical).toLowerCase();
+    const real = realpathSync(logical);
+    if (!ALLOWED_REALS.some((rootDir) => isInsideRoot(real, rootDir))) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+    const stat = statSync(real);
+    if (!stat.isFile()) {
+      res.writeHead(404);
+      res.end('Not found');
+      return;
+    }
+    const ext = path.extname(real).toLowerCase();
     const ct = MIME[ext] || 'application/octet-stream';
     const range = req.headers.range;
     if (range) {
-      const m = range.match(/bytes=(\\d*)-(\\d*)/);
-      const start = m && m[1] ? Number(m[1]) : 0;
-      const end = m && m[2] ? Math.min(stat.size - 1, Number(m[2])) : stat.size - 1;
+      const m = String(range).match(/^bytes=(\\d*)-(\\d*)$/);
+      if (!m || stat.size <= 0 || (!m[1] && !m[2])) {
+        res.writeHead(416, { 'Content-Range': \`bytes */\${stat.size}\` });
+        res.end();
+        return;
+      }
+      const start = m[1] ? Number(m[1]) : Math.max(0, stat.size - Number(m[2]));
+      const end = m[1] && m[2] ? Math.min(stat.size - 1, Number(m[2])) : stat.size - 1;
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start > end || start >= stat.size) {
+        res.writeHead(416, { 'Content-Range': \`bytes */\${stat.size}\` });
+        res.end();
+        return;
+      }
       res.writeHead(206, {
         'Content-Type': ct,
         'Accept-Ranges': 'bytes',
         'Content-Range': \`bytes \${start}-\${end}/\${stat.size}\`,
         'Content-Length': String(end - start + 1),
+        'Cache-Control': 'no-store',
       });
-      createReadStream(logical, { start, end }).pipe(res);
+      createReadStream(real, { start, end }).pipe(res);
       return;
     }
-    res.writeHead(200, { 'Content-Type': ct, 'Content-Length': String(stat.size), 'Accept-Ranges': 'bytes' });
-    createReadStream(logical).pipe(res);
+    res.writeHead(200, {
+      'Content-Type': ct,
+      'Content-Length': String(stat.size),
+      'Accept-Ranges': 'bytes',
+      'Cache-Control': 'no-store',
+    });
+    createReadStream(real).pipe(res);
   } catch (err) {
     res.writeHead(500);
     res.end(String(err?.message || err));
@@ -133,24 +213,41 @@ const mod = PLAYWRIGHT_REF === 'playwright'
   ? await import('playwright')
   : await import(pathToFileURL(PLAYWRIGHT_REF).href);
 const chromium = mod.chromium || mod.default?.chromium;
-const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined;
+const executablePath = CHROMIUM_EXEC || process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined;
 const browser = await chromium.launch({
   headless: true,
   ...(executablePath ? { executablePath } : {}),
   args: ['--autoplay-policy=no-user-gesture-required', '--ignore-gpu-blocklist'],
 });
 
-const previewDir = path.join(WORK_DIR, 'preview');
+const previewDir = path.join(WORK_REAL, 'preview');
 mkdirSync(previewDir, { recursive: true });
 const errors = [];
 
 try {
   const page = await browser.newPage({ viewport: { width: WIDTH, height: HEIGHT }, deviceScaleFactor: 1 });
+  // Block all non-loopback network egress so composition HTML stays 100% self-contained
+  await page.route('**/*', (route) => {
+    const u = route.request().url();
+    if (u.startsWith(\`\${baseUrl}/\`) || u === baseUrl || u.startsWith('data:') || u.startsWith('blob:') || u.startsWith('about:')) {
+      return route.continue();
+    }
+    return route.abort('blockedbyclient');
+  });
   page.on('pageerror', (e) => errors.push(\`pageerror: \${e.message}\`));
   page.on('console', (m) => { if (m.type() === 'error') errors.push(\`console.error: \${m.text()}\`); });
   await page.goto(\`\${baseUrl}/index.html\`, { waitUntil: 'load', timeout: 30_000 });
   await page.evaluate(async () => {
     try { await document.fonts?.ready; } catch {}
+    const vids = Array.from(document.querySelectorAll('video'));
+    await Promise.all(vids.map((v) => new Promise((resolve) => {
+      v.pause();
+      if (v.readyState >= 2) return resolve();
+      const done = () => resolve();
+      v.addEventListener('loadeddata', done, { once: true });
+      v.addEventListener('error', done, { once: true });
+      setTimeout(done, 4000);
+    })));
   });
 
   const times = [
@@ -167,28 +264,56 @@ try {
   for (let i = 0; i < times.length; i += 1) {
     const t = times[i];
     await page.evaluate(async (timeSec) => {
-      if (typeof window.__panfluenceSeek === 'function') await window.__panfluenceSeek(timeSec);
-      else if (typeof window.renderAt === 'function') await window.renderAt(timeSec);
-      else if (window.__hf && typeof window.__hf.seek === 'function') await window.__hf.seek(timeSec);
+      window.__panfluenceCurrentTime = timeSec;
+      const videos = Array.from(document.querySelectorAll('video'));
+      const prevTimes = videos.map((v) => v.currentTime || 0);
+      let handledVideo = false;
+      if (typeof window.__panfluenceSeek === 'function') {
+        const r = await window.__panfluenceSeek(timeSec);
+        if (r === 'video-handled') handledVideo = true;
+      } else if (typeof window.renderAt === 'function') {
+        const r = await window.renderAt(timeSec);
+        if (r === 'video-handled') handledVideo = true;
+      } else if (window.__hf && typeof window.__hf.seek === 'function') {
+        const r = await window.__hf.seek(timeSec);
+        if (r === 'video-handled') handledVideo = true;
+      }
       if (window.gsap?.globalTimeline) {
-        try { window.gsap.globalTimeline.pause(timeSec); } catch {}
+        try { window.gsap.globalTimeline.pause(timeSec, false); } catch {}
       }
       if (typeof document.getAnimations === 'function') {
         for (const a of document.getAnimations()) {
           try { a.pause(); a.currentTime = timeSec * 1000; } catch {}
         }
       }
-      for (const v of document.querySelectorAll('video')) {
+      for (let vi = 0; vi < videos.length; vi += 1) {
+        const v = videos[vi];
         try {
           v.pause();
+          const customMutated = handledVideo || v.seeking || Math.abs((v.currentTime || 0) - prevTimes[vi]) > 1e-4;
+          if (customMutated) {
+            if (v.seeking) {
+              await new Promise((res) => {
+                let done = false;
+                const finish = () => { if (!done) { done = true; res(); } };
+                v.addEventListener('seeked', finish, { once: true });
+                setTimeout(finish, 400);
+              });
+            }
+            continue;
+          }
           const start = Number(v.dataset.start || 0);
           const trim = Number(v.dataset.trimStart || 0);
-          const target = Math.max(0, trim + Math.max(0, timeSec - start));
-          if (Math.abs((v.currentTime || 0) - target) > 0.01) {
+          const rate = Number(v.dataset.rate || 1) || 1;
+          const rawTarget = Math.max(0, trim + Math.max(0, timeSec - start) * rate);
+          const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : rawTarget;
+          const target = Math.min(Math.max(0, dur - 0.01), rawTarget);
+          if (Math.abs((v.currentTime || 0) - target) > 0.012 && v.readyState >= 1) {
             await new Promise((res) => {
-              const done = () => res();
-              v.addEventListener('seeked', done, { once: true });
-              setTimeout(done, 400);
+              let done = false;
+              const finish = () => { if (!done) { done = true; res(); } };
+              v.addEventListener('seeked', finish, { once: true });
+              setTimeout(finish, 400);
               v.currentTime = target;
             });
           }
@@ -203,16 +328,16 @@ try {
     sizes.push(buf.length);
   }
 
-  const sheetPath = path.join(WORK_DIR, 'preview_sheet.jpg');
+  const sheetPath = path.join(WORK_REAL, 'preview_sheet.jpg');
   const inputs = framePaths.flatMap((p) => ['-i', p]);
-  const ff = spawnSync(FFMPEG_PATH, [
+  const ff = runFfmpegSync(FFMPEG_PATH, [
     '-y',
     ...inputs,
     '-filter_complex', 'xstack=inputs=6:layout=0_0|w0_0|w0+w1_0|0_h0|w0_h0|w0+w1_h0,scale=1080:-2',
     '-frames:v', '1',
     '-q:v', '4',
     sheetPath,
-  ], { encoding: 'utf8' });
+  ]);
 
   console.log(JSON.stringify({
     ok: ff.status === 0 && existsSync(sheetPath),
@@ -236,6 +361,7 @@ export function stageDirectorWorkspace({
   wordsManifest = null,
   sourceContactPath = null,
   workDir,
+  inputsDir = null,
   runtime = null,
 }) {
   mkdirSync(workDir, { recursive: true });
@@ -346,6 +472,8 @@ export function stageDirectorWorkspace({
       buildPreviewHelperScript({
         playwrightRef: runtime.playwrightRef,
         ffmpegPath: runtime.ffmpegPath,
+        chromiumExecutablePath: runtime.chromiumExecutablePath || null,
+        inputsDir: inputsDir || path.join(path.dirname(path.resolve(workDir)), 'inputs'),
         width,
         height,
         durationS,
@@ -421,7 +549,7 @@ export function buildV2DirectorPrompt({
     'Deliverables to write in this directory:',
     `1. \`index.html\` (${width}x${height} @ ${fps} fps, duration ${durationS}s):`,
     '   - Self-contained animated HTML5/CSS/JS/SVG/Canvas/WebGL composition with ZERO external network calls (use local `assets/fonts/*` or system fonts, local `assets/*` media).',
-    '   - Expose `window.__panfluenceSeek(timeSec)` (deterministic pure seek function for any `timeSec` in `[0, duration_s]`) so every frame `0 .. totalFrames-1` animates smoothly in exact lockstep with `words.json` (kinetic scene beats, camera/parallax motion, visual transitions, and word-timed captions when `brief.captions` is true).',
+    '   - Expose `window.__panfluenceSeek(timeSec)` (deterministic pure seek function for any `timeSec` in `[0, duration_s]`) so every frame `0 .. totalFrames-1` animates smoothly in exact lockstep with `words.json` (kinetic scene beats, camera/parallax motion, visual transitions, and word-timed captions when `brief.captions` is true). If `window.__panfluenceSeek(timeSec)` sets `<video>.currentTime` directly (for jump cuts, B-roll timing, or speed ramps), return `"video-handled"` so the compositor preserves your exact video seek.',
     '   - NEVER use rounded pill bubbles, chip badges, bordered eyebrow pills, or circular number bubbles around text labels or captions; use clean typographic hierarchy.',
     '2. `mix_manifest.json`:',
     '   - Choose one fitting track from `assets/music/` (when available) with ducking + fade settings, plus timestamped SFX hits from `assets/sfx/` aligned to visual cuts/beats:',
@@ -452,7 +580,10 @@ export function buildAnimatedDryRunHtml({ bundle, wordsManifest, staged }) {
     : '#159CFF';
   const words = Array.isArray(wordsManifest?.words) ? wordsManifest.words : [];
   const phrases = Array.isArray(wordsManifest?.phrases) ? wordsManifest.phrases : [];
-  const dataJson = JSON.stringify({ durationS, words, phrases, title: brief.title || 'Panfluence Studio', accent });
+  const dataJson = JSON.stringify({ durationS, words, phrases, title: brief.title || 'Panfluence Studio', accent })
+    .replace(/</g, '\\u003c')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
   const sourceVideoTag = isEditMode && stagedAssets?.source?.file
     ? `<video id="srcVid" src="${escapeHtml(stagedAssets.source.file)}" muted playsinline preload="auto" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover;opacity:0.86;"></video>`
     : '';
@@ -748,17 +879,43 @@ function clampNum(val, min, max, fallback) {
   return Math.max(min, Math.min(max, n));
 }
 
-export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, durationS) {
+function resolveConfinedAudioFile(workDir, relFile, allowedRoots) {
+  const logical = safeJobPath(workDir, relFile);
+  if (!existsSync(logical)) return null;
+  const real = realpathSync(logical);
+  if (!allowedRoots.some((rootDir) => isPathInsideRoot(real, rootDir))) {
+    return null;
+  }
+  const st = statSync(real);
+  if (!st.isFile()) return null;
+  return real;
+}
+
+export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, durationS, { inputsDir = null } = {}) {
   const fallback = buildDefaultMixManifest(stagedAssets, durationS);
   const doc = rawManifest && typeof rawManifest === 'object' ? rawManifest : {};
+  const allowedRoots = [];
+  try {
+    allowedRoots.push(realpathSync(workDir));
+  } catch {
+    allowedRoots.push(path.resolve(workDir));
+  }
+  const candidateInputs = inputsDir || path.join(path.dirname(path.resolve(workDir)), 'inputs');
+  if (candidateInputs && existsSync(candidateInputs)) {
+    try {
+      const realInputs = realpathSync(candidateInputs);
+      if (!allowedRoots.includes(realInputs)) allowedRoots.push(realInputs);
+    } catch {}
+  }
+
   let music = null;
   if (doc.music && typeof doc.music === 'object' && typeof doc.music.file === 'string' && doc.music.file.trim()) {
     try {
-      const resolved = safeJobPath(workDir, doc.music.file.trim());
-      if (existsSync(resolved)) {
+      const realPath = resolveConfinedAudioFile(workDir, doc.music.file.trim(), allowedRoots);
+      if (realPath) {
         music = {
           file: doc.music.file.trim(),
-          resolvedPath: resolved,
+          resolvedPath: realPath,
           volume_db: clampNum(doc.music.volume_db, -36, -6, -16),
           duck_db: clampNum(doc.music.duck_db, -24, 0, -9),
           fade_in_s: clampNum(doc.music.fade_in_s, 0, 3, 0.35),
@@ -771,9 +928,9 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
     }
   } else if (doc.music !== null && fallback.music) {
     try {
-      const resolved = safeJobPath(workDir, fallback.music.file);
-      if (existsSync(resolved)) {
-        music = { ...fallback.music, resolvedPath: resolved };
+      const realPath = resolveConfinedAudioFile(workDir, fallback.music.file, allowedRoots);
+      if (realPath) {
+        music = { ...fallback.music, resolvedPath: realPath };
       }
     } catch {
       music = null;
@@ -785,12 +942,12 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
   for (const item of rawSfx.slice(0, 24)) {
     if (!item || typeof item !== 'object' || typeof item.file !== 'string' || !item.file.trim()) continue;
     try {
-      const resolved = safeJobPath(workDir, item.file.trim());
-      if (!existsSync(resolved)) continue;
+      const realPath = resolveConfinedAudioFile(workDir, item.file.trim(), allowedRoots);
+      if (!realPath) continue;
       const atS = clampNum(item.at_s, 0, Math.max(0, durationS - 0.05), 0);
       sfx.push({
         file: item.file.trim(),
-        resolvedPath: resolved,
+        resolvedPath: realPath,
         at_s: Math.round(atS * 1000) / 1000,
         volume_db: clampNum(item.volume_db, -36, 0, -10),
       });
@@ -809,6 +966,7 @@ export async function runV2Director({
   wordsManifest = null,
   sourceContactPath = null,
   workDir,
+  inputsDir = null,
   runtime = null,
   hostInfo,
   dryRun = false,
@@ -831,6 +989,7 @@ export async function runV2Director({
     wordsManifest,
     sourceContactPath,
     workDir,
+    inputsDir,
     runtime,
   });
 
@@ -884,7 +1043,7 @@ export async function runV2Director({
     'Run `node preview.mjs` and inspect `preview_sheet.jpg` to verify visual craft and motion before finishing.',
   ].join('\n');
 
-  const claudeAllowedTools = 'Read,Write,Edit,Glob,Grep,Bash(node *),Bash(ls *),Bash(cat *),Bash(ffprobe *)';
+  const claudeAllowedTools = 'Read,Write,Edit,Glob,Grep,Bash(node preview.mjs),Bash(node ./preview.mjs),Bash(ls *),Bash(cat *),Bash(ffprobe *)';
   const claudeBaseFlags = [
     '--print',
     '--tools', 'Bash,Read,Write,Edit,Glob,Grep',
@@ -892,6 +1051,12 @@ export async function runV2Director({
     '--allowedTools', claudeAllowedTools,
     '--disable-slash-commands',
   ];
+
+  const clearDraftOutputs = () => {
+    for (const f of [htmlPath, mixPath]) {
+      try { unlinkSync(f); } catch {}
+    }
+  };
 
   let authoredBy = null;
   let activeSessionId = resumeSessionId || null;
@@ -901,6 +1066,7 @@ export async function runV2Director({
     const provider = providers[idx];
     activeSessionId = null;
     let rawOut = '';
+    let runSucceeded = false;
 
     if (provider === 'claude') {
       const canResume = Boolean(resumeSessionId && (!resumeProvider || resumeProvider === 'claude'));
@@ -913,12 +1079,15 @@ export async function runV2Director({
           );
           rawOut = res.stdout || '';
           activeSessionId = resumeSessionId;
+          runSucceeded = true;
         } catch (err) {
           if (isResumableJobErrorFn(err)) throw err;
+          clearDraftOutputs();
           rawOut = '';
         }
       }
-      if (!isValidHtmlFile(htmlPath) && !extractHtmlFromOutput(rawOut)) {
+      if (!runSucceeded || (!isValidHtmlFile(htmlPath) && !extractHtmlFromOutput(rawOut))) {
+        runSucceeded = false;
         const freshSessionId = randomUUID();
         activeSessionId = freshSessionId;
         if (typeof onSessionId === 'function') {
@@ -931,9 +1100,11 @@ export async function runV2Director({
             { cwd: workDir, input: prompt, timeoutMs: 600_000, platform },
           );
           rawOut = res.stdout || '';
+          runSucceeded = true;
         } catch (err) {
           if (isResumableJobErrorFn(err)) throw err;
           failures.push(`claude: ${err?.message || String(err)}`);
+          clearDraftOutputs();
           rawOut = '';
         }
       }
@@ -954,17 +1125,20 @@ export async function runV2Director({
         try {
           const res = await runProcessFn(
             hostInfo.codex_path,
-            ['exec', 'resume', resumeSessionId, '-'],
+            ['exec', 'resume', '--full-auto', '--skip-git-repo-check', resumeSessionId, '-'],
             { cwd: workDir, input: resumePrompt, timeoutMs: 600_000, platform, onOutput: captureCodexSession },
           );
           rawOut = res.stdout || '';
           activeSessionId = resumeSessionId;
+          runSucceeded = true;
         } catch (err) {
           if (isResumableJobErrorFn(err)) throw err;
+          clearDraftOutputs();
           rawOut = '';
         }
       }
-      if (!isValidHtmlFile(htmlPath) && !extractHtmlFromOutput(rawOut)) {
+      if (!runSucceeded || (!isValidHtmlFile(htmlPath) && !extractHtmlFromOutput(rawOut))) {
+        runSucceeded = false;
         codexTail = '';
         activeSessionId = null;
         try {
@@ -975,26 +1149,29 @@ export async function runV2Director({
           );
           captureCodexSession(`${res.stdout || ''}\n${res.stderr || ''}`);
           rawOut = res.stdout || '';
+          runSucceeded = true;
         } catch (err) {
           if (isResumableJobErrorFn(err)) throw err;
           failures.push(`codex: ${err?.message || String(err)}`);
+          clearDraftOutputs();
           rawOut = '';
         }
       }
     }
 
-    if (!isValidHtmlFile(htmlPath)) {
+    if (runSucceeded && !isValidHtmlFile(htmlPath)) {
       const stdoutHtml = extractHtmlFromOutput(rawOut);
       if (stdoutHtml) {
         atomicWriteFile(htmlPath, stdoutHtml);
       }
     }
 
-    if (isValidHtmlFile(htmlPath)) {
+    if (runSucceeded && isValidHtmlFile(htmlPath)) {
       authoredBy = provider;
       break;
     }
 
+    clearDraftOutputs();
     if (idx + 1 < providers.length) {
       log(`${provider} Director did not produce a valid index.html; falling back automatically to ${providers[idx + 1]}...`);
     }
@@ -1017,7 +1194,7 @@ export async function runV2Director({
   atomicWriteFile(pkgPath, JSON.stringify(packaging, null, 2) + '\n');
 
   const diskMix = readJsonSafe(mixPath);
-  const mixManifest = sanitizeMixManifest(diskMix, workDir, staged.stagedAssets, staged.durationS);
+  const mixManifest = sanitizeMixManifest(diskMix, workDir, staged.stagedAssets, staged.durationS, { inputsDir });
   atomicWriteFile(mixPath, JSON.stringify(mixManifest, null, 2) + '\n');
 
   return {

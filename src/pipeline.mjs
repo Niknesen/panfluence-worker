@@ -18,7 +18,7 @@ import {
   WorkerApiError,
 } from './client.mjs';
 import { runV2Director } from './director.mjs';
-import { safeJobPath, spawnTool } from './platform.mjs';
+import { safeJobPath, spawnTool, terminateProcessTree, WorkerInterruptedError } from './platform.mjs';
 import { renderV2Timeline } from './render.mjs';
 import { computeFfmpegThreads } from './resources.mjs';
 import { buildWordsManifest, extractSourceContactSheet } from './transcribe.mjs';
@@ -40,13 +40,7 @@ export async function fileHashes(filePath) {
   };
 }
 
-export class WorkerInterruptedError extends Error {
-  constructor(message = 'Worker interrupted before job completion') {
-    super(message);
-    this.name = 'WorkerInterruptedError';
-    this.interrupted = true;
-  }
-}
+export { WorkerInterruptedError };
 
 export function isResumableJobError(err) {
   if (!err) return false;
@@ -115,7 +109,7 @@ export function runProcess(cmdPath, args, { cwd, input = null, timeoutMs = 180_0
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
-      try { child.kill('SIGTERM'); } catch {}
+      terminateProcessTree(child, { platform });
       const timeoutErr = new Error(`Process timed out after ${timeoutMs}ms: ${path.basename(cmdPath)}`);
       timeoutErr.isProcessTimeout = true;
       reject(timeoutErr);
@@ -562,6 +556,7 @@ export async function executeJob({
       const scriptText = String(bundle?.brief?.script_text || '').trim();
       const wordsRes = await transcribeFn({
         audioPath: voiceResult?.audioPath || null,
+        sourceVideoPath: sourceAsset ? sourceAsset.localPath : null,
         scriptText,
         nativeWordTimings: voiceResult?.wordTimings || null,
         language: bundle?.brief?.language || voiceResult?.language || 'en',
@@ -699,6 +694,7 @@ export async function executeJob({
         bundle,
         htmlPath: authored.htmlPath,
         workDir,
+        inputsDir,
         outDir,
         runtime,
         audioPath: voiceResult?.audioPath || null,
@@ -729,6 +725,13 @@ export async function executeJob({
         poster_rel_path: posterHashPre ? toRelPosix(jobRoot, rendered.posterPath) : null,
         poster_sha256: posterHashPre ? posterHashPre.sha256 : null,
         poster_md5: posterHashPre ? posterHashPre.md5 : null,
+        fps: rendered.fps || 30,
+        width: rendered.width || 1080,
+        height: rendered.height || 1920,
+        duration_s: Number(rendered.durationS || 0),
+        total_frames: Number(rendered.totalFrames || 0),
+        audio_mix: rendered.audioMix || null,
+        quality_gate: rendered.qualityGate || null,
       };
       pruneDownstreamStages(checkpoint, 'render');
       writeCheckpoint(jobRoot, checkpoint);

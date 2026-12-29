@@ -87,8 +87,10 @@ export async function probeMedia(filePath, {
         const streams = Array.isArray(doc.streams) ? doc.streams : [];
         const vStream = streams.find((s) => s.codec_type === 'video') || null;
         const aStream = streams.find((s) => s.codec_type === 'audio') || null;
-        const rawDur = Number(doc?.format?.duration ?? vStream?.duration ?? aStream?.duration);
-        const durationS = Number.isFinite(rawDur) && rawDur > 0 ? Math.round(rawDur * 1000) / 1000 : 0;
+        const durCandidates = [doc?.format?.duration, vStream?.duration, aStream?.duration]
+          .map((v) => Number(v))
+          .filter((n) => Number.isFinite(n) && n > 0);
+        const durationS = durCandidates.length > 0 ? Math.round(durCandidates[0] * 1000) / 1000 : 0;
         const fps = parseFpsFraction(vStream?.avg_frame_rate) || parseFpsFraction(vStream?.r_frame_rate) || null;
         return {
           durationS,
@@ -277,17 +279,26 @@ export function groupWordsIntoPhrases(words, { maxWords = 4, maxChars = 30, maxG
 
 export function normalizeTimedWords(rawWords, durationS) {
   const maxDur = Math.max(0.5, Number(durationS) || 0.5);
+  const filtered = (Array.isArray(rawWords) ? rawWords : [])
+    .map((item) => ({ item, word: String(item?.word || item?.text || '').trim() }))
+    .filter((entry) => Boolean(entry.word));
+  if (filtered.length === 0) return [];
+  const minStep = Math.min(0.04, maxDur / (filtered.length + 1));
   const out = [];
   let prevEnd = 0;
-  for (const item of (Array.isArray(rawWords) ? rawWords : [])) {
-    const word = String(item?.word || item?.text || '').trim();
-    if (!word) continue;
+  for (let i = 0; i < filtered.length; i += 1) {
+    const { item, word } = filtered[i];
+    const remaining = filtered.length - i;
+    const latestStart = Math.max(prevEnd, maxDur - remaining * minStep);
     let start = Number(item?.start);
     let end = Number(item?.end);
     if (!Number.isFinite(start)) start = prevEnd;
-    if (!Number.isFinite(end)) end = start + 0.15;
-    start = Math.max(prevEnd, Math.min(maxDur - 0.04, start));
-    end = Math.max(start + 0.04, Math.min(maxDur, end));
+    if (!Number.isFinite(end)) end = start + Math.max(minStep, 0.15);
+    start = Math.max(prevEnd, Math.min(latestStart, start));
+    const latestEnd = Math.max(start + minStep, maxDur - (remaining - 1) * minStep);
+    end = Math.max(start + minStep, Math.min(latestEnd, end));
+    end = Math.min(maxDur, end);
+    start = Math.min(start, end);
     out.push({
       index: out.length,
       word,
@@ -423,6 +434,7 @@ export async function tryLocalWhisper({
 
 export async function buildWordsManifest({
   audioPath = null,
+  sourceVideoPath = null,
   scriptText = '',
   nativeWordTimings = null,
   language = 'en',
@@ -438,12 +450,15 @@ export async function buildWordsManifest({
   const ffmpegPath = runtime?.ffmpegPath || null;
 
   let durationS = fallbackDurationS;
-  if (audioPath && existsSync(audioPath) && ffmpegPath) {
+  const probeTarget = (audioPath && existsSync(audioPath))
+    ? audioPath
+    : ((sourceVideoPath && existsSync(sourceVideoPath)) ? sourceVideoPath : null);
+  if (probeTarget && ffmpegPath) {
     try {
-      const probed = await probeMedia(audioPath, { ffmpegPath, platform });
+      const probed = await probeMedia(probeTarget, { ffmpegPath, platform });
       if (probed.durationS > 0.2) durationS = probed.durationS;
     } catch (err) {
-      log(`Audio probe warning: ${err?.message || String(err)}`);
+      log(`Media duration probe warning: ${err?.message || String(err)}`);
     }
   }
   durationS = Math.max(1.0, round3(durationS));
