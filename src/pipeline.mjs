@@ -392,10 +392,10 @@ export async function runLocalRender({
       : ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', String(durationSeconds)];
     await runProcess(runtime.ffmpegPath, [
       '-y',
-      ...threadArgs,
       '-loop', '1',
       '-i', posterPath,
       ...audioInputArgs,
+      ...threadArgs,
       '-r', '30',
       '-vf', 'scale=1080:1920:force_original_aspect_ratio=decrease,pad=1080:1920:(ow-iw)/2:(oh-ih)/2,format=yuv420p',
       '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '21', '-pix_fmt', 'yuv420p',
@@ -414,9 +414,9 @@ export async function runLocalRender({
       : ['-f', 'lavfi', '-i', `anullsrc=r=48000:cl=stereo:d=${durationSeconds}`];
     await runProcess(runtime.ffmpegPath, [
       '-y',
-      ...threadArgs,
       '-f', 'lavfi', '-i', videoSrc,
       ...audioInputArgs,
+      ...threadArgs,
       '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p',
       '-c:a', 'aac', '-b:a', '160k',
       ...metaArgs,
@@ -668,6 +668,7 @@ export async function executeJob({
         outDir,
         runtime,
         audioPath: voiceResult?.audioPath || null,
+        ffmpegThreads,
         dryRun,
       });
       const reelHashPre = await fileHashes(rendered.reelPath);

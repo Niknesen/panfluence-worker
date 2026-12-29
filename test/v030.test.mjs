@@ -138,6 +138,16 @@ describe('v0.3.0 RAM-aware concurrency cap & 80% RAM headroom guard', () => {
     assert.equal(mac.availableBytes, 12 * GB);
     assert.ok(Math.abs(mac.usedRatio - 0.5) < 0.001);
 
+    const lin = await readMemoryPressure({
+      platform: 'linux',
+      totalmemFn: () => 16 * GB,
+      freememFn: () => 1 * GB,
+      readFileFn: () => 'MemTotal:       16777216 kB\nMemAvailable:    8388608 kB\n',
+    });
+    assert.equal(lin.source, 'proc_meminfo');
+    assert.equal(lin.availableBytes, 8 * GB);
+    assert.ok(Math.abs(lin.usedRatio - 0.5) < 0.001);
+
     const win = await readMemoryPressure({
       platform: 'win32',
       totalmemFn: () => 16 * GB,
@@ -357,7 +367,7 @@ describe('v0.3.0 Auto-start plist, runner scripts, 1-click Desktop launcher, and
       const desktopCmd = desktopLauncherPath({ homedir, platform: 'win32' });
       assert.ok(existsSync(desktopCmd));
       const desktopBody = readFileSync(desktopCmd, 'utf8');
-      assert.match(desktopBody, /wscript\.exe/);
+      assert.match(desktopBody, /--restart/);
       assert.doesNotMatch(desktopBody, /pflw_win_secret_token/);
 
       const vbs = renderWindowsLauncherVbs({ cmdPath: 'C:\\Users\\Alice\\.panfluence\\run-worker.cmd' });
@@ -373,7 +383,7 @@ describe('v0.3.0 Auto-start plist, runner scripts, 1-click Desktop launcher, and
         entryPath: 'C:\\app\\bin\\panfluence-worker.mjs',
         cfgPath: 'C:\\Users\\Alice\\.panfluence\\config.json',
         vbsPath: 'C:\\Users\\Alice\\.panfluence\\panfluence-worker-launch.vbs',
-      }).includes('wscript.exe'));
+      }).includes('--restart'));
       assert.ok(renderMacDesktopLauncher({
         nodePath: '/opt/homebrew/bin/node',
         entryPath: '/Users/a/.panfluence/worker-app/bin/panfluence-worker.mjs',
@@ -519,6 +529,149 @@ describe('v0.3.0 WorkerRunner RAM guard & heartbeat telemetry', () => {
       assert.deepEqual(started, ['job_c1', 'job_c2']);
       finishJob1();
       await loop;
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+import { WorkerApiError } from '../src/client.mjs';
+import { executeJob } from '../src/pipeline.mjs';
+import { stopSentinelPath } from '../src/autostart.mjs';
+
+describe('v0.3.0 R1/R2 hardening regressions', () => {
+  it('R1: rejects double quotes in VBS/schtasks paths and stops Windows worker via stop sentinel + taskkill', async () => {
+    assert.throws(() => renderWindowsLauncherVbs({ cmdPath: 'C:\\bad"path\\run.cmd' }), /double-quote/);
+
+    const root = tmpDir();
+    try {
+      const home = path.join(root, '.panfluence');
+      mkdirSync(home, { recursive: true });
+      writeFileSync(path.join(home, 'worker.pid'), '43210\n', 'utf8');
+      const calls = [];
+      const execFileFn = async (cmd, args) => {
+        calls.push([cmd, ...args]);
+        return { stdout: '', stderr: '' };
+      };
+      const res = await stopAutoStart({ home, homedir: root, platform: 'win32', execFileFn });
+      assert.equal(res.stopped, true);
+      assert.ok(existsSync(stopSentinelPath(home)), 'Stop sentinel must exist to halt run-worker.cmd loop');
+      assert.ok(calls.some((c) => c[0] === 'taskkill.exe' && c.includes('43210')));
+      const cmdScript = renderWindowsLauncherCmd({
+        nodePath: 'C:\\Program Files\\nodejs\\node.exe',
+        entryPath: 'C:\\app\\bin\\panfluence-worker.mjs',
+        cfgPath: path.join(home, 'config.json'),
+        logFile: path.join(home, 'worker.log'),
+        stopFile: stopSentinelPath(home),
+      });
+      assert.match(cmdScript, /if exist .*\.stop.* goto :eof/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('R1: executeJob forwards ffmpegThreads to renderFn and pipeline places -threads AFTER -i', async () => {
+    const root = tmpDir();
+    try {
+      let receivedThreads = null;
+      const client = {
+        getBundle: async () => ({ job_id: 'job_thr_1', brief: { title: 'T', script_text: '' }, assets: [] }),
+        reportProgress: async () => ({ ok: true }),
+        getUploadUrls: async () => ({ uploads: { 'reel.mp4': { url: 'https://example.invalid/r', content_type: 'video/mp4' } } }),
+        uploadFile: async () => 10,
+        completeJob: async () => ({ status: 'completed' }),
+      };
+      await executeJob({
+        client,
+        claim: { job_id: 'job_thr_1', lease_token: 'lease_thr_1' },
+        runtime: { jobsDir: path.join(root, 'jobs') },
+        hostInfo: { cpu_count: 8 },
+        dryRun: true,
+        ffmpegThreads: 6,
+        authorFn: async ({ workDir }) => {
+          const htmlPath = path.join(workDir, 'scene.html');
+          const pkgPath = path.join(workDir, 'packaging.json');
+          writeFileSync(htmlPath, '<!doctype html><html></html>');
+          writeFileSync(pkgPath, '{}');
+          return { htmlPath, pkgPath, authoredBy: 'dry-run', sessionId: null };
+        },
+        voiceFn: async () => ({ engine: 'none', voiceId: null, audioPath: null }),
+        renderFn: async (opts) => {
+          receivedThreads = opts.ffmpegThreads;
+          const reelPath = path.join(opts.outDir, 'reel.mp4');
+          writeFileSync(reelPath, 'MP4_FAKE');
+          return { reelPath, posterPath: null };
+        },
+      });
+      assert.equal(receivedThreads, 6);
+
+      // Verify -threads placement in src/pipeline.mjs is AFTER -i inputs (output encoder option)
+      const pipeSrc = readFileSync(new URL('../src/pipeline.mjs', import.meta.url), 'utf8');
+      assert.ok(pipeSrc.indexOf("'-i', posterPath") < pipeSrc.indexOf('...threadArgs', pipeSrc.indexOf("'-i', posterPath")));
+      assert.ok(pipeSrc.indexOf("'-f', 'lavfi', '-i', videoSrc") < pipeSrc.indexOf('...threadArgs', pipeSrc.indexOf("'-f', 'lavfi', '-i', videoSrc")));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('R2: concurrent non-fatal job error never clobbers sibling fatal auth error, sync throw never leaks slot, and active heartbeats preserve active_job_id', async () => {
+    const root = tmpDir();
+    try {
+      const heartbeats = [];
+      let claimIdx = 0;
+      const jobs = [
+        { job_id: 'job_auth', lease_token: 'lease_auth' },
+        { job_id: 'job_nonfatal', lease_token: 'lease_nf' },
+      ];
+      const client = {
+        heartbeat: async (p) => { heartbeats.push(p); return { ok: true }; },
+        claim: async () => ({ job: jobs[claimIdx++] || null }),
+      };
+      const runner = new WorkerRunner({
+        client,
+        runtime: { home: root, jobsDir: path.join(root, 'jobs') },
+        hostInfo: {
+          machine_id: 'm_r2', hostname: 'h', os_platform: 'darwin', arch: 'arm64',
+          cpu_count: 12, ram_gb: 32, gpu_info: '', has_claude: false, has_codex: false,
+          claude_version: '', codex_version: '', worker_version: WORKER_VERSION,
+        },
+        pollMs: 25,
+        home: root,
+        readMemoryPressureFn: async () => ({ totalBytes: 32 * GB, availableBytes: 24 * GB, usedBytes: 8 * GB, usedRatio: 0.25, freeRatio: 0.75, source: 'vm_stat' }),
+        executeJobFn: async ({ claim }) => {
+          if (claim.job_id === 'job_auth') {
+            await new Promise((r) => setTimeout(r, 20));
+            throw new WorkerApiError('Unauthorized', { status: 401, fatal: true });
+          }
+          await new Promise((r) => setTimeout(r, 50));
+          throw new Error('Normal render error');
+        },
+      });
+      await assert.rejects(() => runner.run(), /Unauthorized/);
+      // While job_auth finished first and job_nonfatal was still active, the intermediate heartbeat must keep active_job_id='job_nonfatal' (not null)
+      assert.ok(heartbeats.some((h) => h.active_job_id === 'job_nonfatal'));
+
+      // Synchronous throw in executeJobFn must NOT leak a slot in _activeJobs
+      let syncClaims = 0;
+      const syncRunner = new WorkerRunner({
+        client: {
+          heartbeat: async () => ({ ok: true }),
+          claim: async () => (syncClaims++ === 0 ? { job: { job_id: 'job_sync', lease_token: 'l1' } } : { job: null }),
+        },
+        runtime: { home: root, jobsDir: path.join(root, 'jobs') },
+        hostInfo: {
+          machine_id: 'm_sync', hostname: 'h', os_platform: 'linux', arch: 'x64',
+          cpu_count: 8, ram_gb: 16, gpu_info: '', has_claude: false, has_codex: false,
+          claude_version: '', codex_version: '', worker_version: WORKER_VERSION,
+        },
+        pollMs: 20,
+        once: true,
+        home: root,
+        readMemoryPressureFn: async () => ({ totalBytes: 16 * GB, availableBytes: 12 * GB, usedBytes: 4 * GB, usedRatio: 0.25, freeRatio: 0.75, source: 'proc_meminfo' }),
+        executeJobFn: () => { throw new Error('sync boom'); },
+      });
+      await assert.rejects(() => syncRunner.run(), /sync boom/);
+      assert.equal(syncRunner._activeJobs.size, 0);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

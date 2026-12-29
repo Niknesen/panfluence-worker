@@ -748,7 +748,9 @@ function buildEdgeSsml({ text, voice, rate = '+0%', pitch = '+0Hz' }) {
 }
 
 function runFfmpeg(ffmpegPath, args, { cwd, platform = process.platform, timeoutMs = 120_000 } = {}) {
-  const fullArgs = args.includes('-threads') ? args : ['-threads', String(computeFfmpegThreads()), ...args];
+  const fullArgs = args.includes('-threads') || args.length === 0
+    ? args
+    : [...args.slice(0, -1), '-threads', String(computeFfmpegThreads()), args[args.length - 1]];
   return new Promise((resolve, reject) => {
     const child = spawnTool(ffmpegPath, fullArgs, {
       cwd,

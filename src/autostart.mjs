@@ -42,6 +42,10 @@ export function desktopLauncherMarkerPath(home = panfluenceHome()) {
   return path.join(home, '.desktop-launcher-created');
 }
 
+export function stopSentinelPath(home = panfluenceHome()) {
+  return path.join(home, '.stop');
+}
+
 export function defaultEntryPath() {
   return path.resolve(fileURLToPath(new URL('../bin/panfluence-worker.mjs', import.meta.url)));
 }
@@ -84,7 +88,11 @@ function escapeCmdBatch(value) {
 
 function escapeVbsString(value) {
   assertNoControlChars(value, 'VBScript string');
-  return String(value).replace(/"/g, '""');
+  const s = String(value);
+  if (s.includes('"')) {
+    throw new Error('Refusing double-quote character in VBScript path');
+  }
+  return s;
 }
 
 function escapeSystemdSpecifiers(value) {
@@ -276,6 +284,7 @@ export function renderWindowsLauncherCmd({
   entryPath = defaultEntryPath(),
   cfgPath,
   logFile,
+  stopFile = stopSentinelPath(path.dirname(cfgPath)),
   extraArgs = [],
 }) {
   const args = [entryPath, '--foreground', '--config', cfgPath, ...extraArgs]
@@ -283,14 +292,18 @@ export function renderWindowsLauncherCmd({
     .join(' ');
   const nodeEsc = escapeCmdBatch(nodePath);
   const logEsc = escapeCmdBatch(logFile);
+  const stopEsc = escapeCmdBatch(stopFile);
   return [
     '@echo off',
     'setlocal',
     'set PANFLUENCE_BACKGROUND_SERVICE=1',
     ':loop',
+    `if exist "${stopEsc}" goto :eof`,
     `"${nodeEsc}" ${args} >> "${logEsc}" 2>&1`,
     'if %ERRORLEVEL% EQU 0 goto :eof',
+    `if exist "${stopEsc}" goto :eof`,
     'timeout /t 10 /nobreak >nul',
+    `if exist "${stopEsc}" goto :eof`,
     'goto :loop',
     '',
   ].join('\r\n');
@@ -458,19 +471,16 @@ export function renderWindowsDesktopLauncher({
   nodePath = process.execPath,
   entryPath = defaultEntryPath(),
   cfgPath,
-  vbsPath,
 }) {
   const nodeEsc = escapeCmdBatch(nodePath);
   const entryEsc = escapeCmdBatch(entryPath);
   const cfgEsc = escapeCmdBatch(cfgPath);
-  const vbsEsc = escapeCmdBatch(vbsPath);
   return [
     '@echo off',
     'setlocal',
     'echo.',
     'echo Panfluence Worker - starting in the background...',
-    `start "" wscript.exe //B //Nologo "${vbsEsc}"`,
-    'timeout /t 2 /nobreak >nul',
+    `"${nodeEsc}" "${entryEsc}" --restart --config "${cfgEsc}"`,
     `"${nodeEsc}" "${entryEsc}" --status --config "${cfgEsc}"`,
     'echo.',
     'echo Panfluence Worker is running quietly in the background.',
@@ -677,6 +687,8 @@ export async function installAutoStart({
     } catch {
       // ignore
     }
+    try { rmSync(heartbeatFilePath(home), { force: true }); } catch {}
+    const startedAtMs = Date.now();
 
     let active = false;
     let warning = null;
@@ -722,16 +734,23 @@ export async function installAutoStart({
       configPath: saved.path,
       desktopLauncherPath: desktop.path,
       desktopLauncherCreated: desktop.created,
+      startedAtMs,
       warning,
     };
   }
 
   if (platform === 'win32') {
+    // Stop any previously running Windows background instance cleanly before re-launching (single-instance guarantee).
+    await stopAutoStart({ home, homedir, platform, execFileFn, uid }).catch(() => {});
+    try { rmSync(stopSentinelPath(home), { force: true }); } catch {}
+    try { rmSync(heartbeatFilePath(home), { force: true }); } catch {}
+
     const cmdPath = runWorkerCmdPath(home);
     const vbsPath = path.join(home, 'panfluence-worker-launch.vbs');
+    const stopFile = stopSentinelPath(home);
     atomicWriteFile(
       cmdPath,
-      renderWindowsLauncherCmd({ nodePath, entryPath: resolvedEntry, cfgPath: saved.path, logFile, extraArgs }),
+      renderWindowsLauncherCmd({ nodePath, entryPath: resolvedEntry, cfgPath: saved.path, logFile, stopFile, extraArgs }),
       { platform },
     );
     atomicWriteFile(vbsPath, renderWindowsLauncherVbs({ cmdPath }), { platform });
@@ -740,7 +759,8 @@ export async function installAutoStart({
     let servicePath = vbsPath;
     let warning = null;
 
-    const taskCmd = `wscript.exe //B //Nologo "${vbsPath}"`;
+    const safeVbsPath = escapeVbsString(vbsPath);
+    const taskCmd = `wscript.exe //B //Nologo "${safeVbsPath}"`;
     try {
       await execFileFn(
         'schtasks.exe',
@@ -757,6 +777,7 @@ export async function installAutoStart({
     }
 
     // Immediately launch the background worker detached (zero visible black CMD window).
+    const startedAtMs = Date.now();
     let active = false;
     const launchDetached = (cmd, args, extraOpts = {}) => new Promise((resolve) => {
       try {
@@ -821,6 +842,7 @@ export async function installAutoStart({
       configPath: saved.path,
       desktopLauncherPath: desktop.path,
       desktopLauncherCreated: desktop.created,
+      startedAtMs,
       warning,
     };
   }
@@ -849,13 +871,17 @@ export async function installAutoStart({
   });
   atomicWriteFile(unitFile, unitBody, { mode: 0o644, platform });
 
+  stopPidDaemon(home);
+  try { rmSync(heartbeatFilePath(home), { force: true }); } catch {}
+  const startedAtMs = Date.now();
   let active = false;
   let method = 'systemd-user';
   let warning = null;
   let pid = null;
   try {
     await execFileFn('systemctl', ['--user', 'daemon-reload'], { timeout: 10_000 });
-    await execFileFn('systemctl', ['--user', 'enable', '--now', LINUX_SERVICE_NAME], { timeout: 10_000 });
+    await execFileFn('systemctl', ['--user', 'enable', LINUX_SERVICE_NAME], { timeout: 10_000 });
+    await execFileFn('systemctl', ['--user', 'restart', LINUX_SERVICE_NAME], { timeout: 10_000 });
     active = true;
   } catch (err) {
     method = 'detached-daemon';
@@ -888,6 +914,7 @@ export async function installAutoStart({
     configPath: saved.path,
     desktopLauncherPath: null,
     desktopLauncherCreated: false,
+    startedAtMs,
     warning,
   };
 }
@@ -922,6 +949,10 @@ export async function stopAutoStart({
     }
   } else if (platform === 'win32') {
     try {
+      mkdirSync(home, { recursive: true });
+      atomicWriteFile(stopSentinelPath(home), `${new Date().toISOString()}\n`, { platform });
+    } catch {}
+    try {
       await execFileFn('schtasks.exe', ['/End', '/TN', WINDOWS_TASK_NAME], {
         timeout: 10_000,
         windowsHide: true,
@@ -930,7 +961,22 @@ export async function stopAutoStart({
     } catch {
       // ignore
     }
-    if (stopPidDaemon(home)) stopped = true;
+    const winPidFile = pidFilePath(home);
+    if (existsSync(winPidFile)) {
+      const pidVal = Number(readFileSync(winPidFile, 'utf8').trim());
+      if (Number.isInteger(pidVal) && pidVal > 0) {
+        try {
+          await execFileFn('taskkill.exe', ['/F', '/T', '/PID', String(pidVal)], {
+            timeout: 10_000,
+            windowsHide: true,
+          });
+          stopped = true;
+        } catch {
+          if (stopPidDaemon(home)) stopped = true;
+        }
+      }
+      try { rmSync(winPidFile, { force: true }); } catch {}
+    }
   } else {
     try {
       await execFileFn('systemctl', ['--user', 'stop', LINUX_SERVICE_NAME], { timeout: 10_000 });
@@ -1016,6 +1062,7 @@ export async function uninstallAutoStart({
       }
     }
   } else if (platform === 'win32') {
+    await stopAutoStart({ home, homedir, platform, execFileFn, uid }).catch(() => {});
     try {
       await execFileFn('schtasks.exe', ['/Delete', '/F', '/TN', WINDOWS_TASK_NAME], {
         timeout: 15_000,
@@ -1023,10 +1070,10 @@ export async function uninstallAutoStart({
       });
       removed.push(`schtasks:${WINDOWS_TASK_NAME}`);
     } catch {}
-    stopPidDaemon(home);
     const candidates = [
       windowsStartupVbsPath(appData, homedir),
       runWorkerCmdPath(home),
+      stopSentinelPath(home),
       path.join(home, 'panfluence-worker-launch.cmd'),
       path.join(home, 'panfluence-worker-launch.vbs'),
     ];
@@ -1108,19 +1155,21 @@ export async function getAutoStartStatus({
     }
   } else if (platform === 'win32') {
     const startupVbs = windowsStartupVbsPath(appData, homedir);
+    const hbFresh = Boolean(lastHeartbeat?.ok && lastHeartbeat?.at && (Date.now() - Date.parse(lastHeartbeat.at) < 120_000));
+    const livePid = Boolean(readRunningPid(home));
     try {
       await execFileFn('schtasks.exe', ['/Query', '/TN', WINDOWS_TASK_NAME], {
         timeout: 5_000,
         windowsHide: true,
       });
       installed = true;
-      active = true;
+      active = livePid || hbFresh;
       method = 'schtasks';
       servicePath = path.join(home, 'panfluence-worker-launch.vbs');
     } catch {
       if (existsSync(startupVbs)) {
         installed = true;
-        active = true;
+        active = livePid || hbFresh;
         method = 'startup-folder';
         servicePath = startupVbs;
       }

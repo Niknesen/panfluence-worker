@@ -31,7 +31,6 @@ function findConfigPathArg(argv) {
 }
 
 async function runBackgroundSetup(opts, explicitCfgPath) {
-  const setupStartedAt = Date.now() - 1_000;
   const home = panfluenceHome();
   log(`Setting up Panfluence Worker v${WORKER_VERSION} in background mode (token=${redactToken(opts.token)}, api=${opts.apiUrl})...`);
 
@@ -89,9 +88,9 @@ async function runBackgroundSetup(opts, explicitCfgPath) {
     log(`Note: ${res.warning}`);
   }
 
-  // Wait up to 8s to confirm the newly launched background service checked in cleanly.
+  // Wait up to 8s to confirm the newly launched background service checked in cleanly (strictly after stop+start).
   const hb = res.active
-    ? await waitForBackgroundHeartbeat({ home, sinceMs: setupStartedAt, timeoutMs: 8_000 })
+    ? await waitForBackgroundHeartbeat({ home, sinceMs: res.startedAtMs || Date.now(), timeoutMs: 8_000 })
     : null;
 
   const summary = [
@@ -150,10 +149,9 @@ async function main() {
   }
 
   if (opts.restart) {
-    const setupStartedAt = Date.now() - 1_000;
     const res = await restartAutoStart({ configPath: explicitCfgPath || null });
     const hb = res.active
-      ? await waitForBackgroundHeartbeat({ sinceMs: setupStartedAt, timeoutMs: 8_000 })
+      ? await waitForBackgroundHeartbeat({ sinceMs: res.startedAtMs || Date.now(), timeoutMs: 8_000 })
       : null;
     log(`Restarted background worker (${res.platform}/${res.method}, active=${res.active}, heartbeat=${Boolean(hb)}).`);
     return;
@@ -233,4 +231,7 @@ async function main() {
   }
 }
 
-main();
+main().catch((err) => {
+  process.stderr.write(`[panfluence-worker] Error: ${err?.message || String(err)}\n`);
+  process.exitCode = 1;
+});

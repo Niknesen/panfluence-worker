@@ -1,3 +1,4 @@
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { atomicWriteFile, listResumableJobIds } from './checkpoint.mjs';
 import {
   isJobCancelledError,
@@ -5,7 +6,7 @@ import {
   WorkerApiError,
 } from './client.mjs';
 import { executeJob, isResumableJobError } from './pipeline.mjs';
-import { heartbeatFilePath, panfluenceHome } from './platform.mjs';
+import { heartbeatFilePath, panfluenceHome, pidFilePath } from './platform.mjs';
 import {
   canStartRenderSlot,
   computeFfmpegThreads,
@@ -62,6 +63,8 @@ export class WorkerRunner {
     this._pendingResumeJobIds = new Set();
     this._fatalErr = null;
     this._lastRamLogAt = 0;
+    this._resumableBackoffMs = 0;
+    this._resumableDelayUntil = 0;
   }
 
   stop(signal = 'SIGTERM') {
@@ -96,6 +99,33 @@ export class WorkerRunner {
         resolve();
       }, ms);
     });
+  }
+
+  _currentActiveClaim() {
+    const first = this._activeJobs.values().next();
+    return first.done ? null : first.value.claim;
+  }
+
+  _writePidFile() {
+    if (this.once || !this.home) return;
+    try {
+      mkdirSync(this.home, { recursive: true });
+      writeFileSync(pidFilePath(this.home), `${process.pid}\n`, 'utf8');
+    } catch {
+      // non-fatal
+    }
+  }
+
+  _cleanupPidFile() {
+    if (this.once || !this.home) return;
+    try {
+      const p = pidFilePath(this.home);
+      if (existsSync(p) && readFileSync(p, 'utf8').trim() === String(process.pid)) {
+        rmSync(p, { force: true });
+      }
+    } catch {
+      // non-fatal
+    }
   }
 
   _heartbeatPayload(active = null, memoryPressure = null) {
@@ -193,7 +223,12 @@ export class WorkerRunner {
   }
 
   _launchClaim(claim) {
+    // R2 fix #2: Register active job entry BEFORE invoking executeJobFn synchronously
+    // so sync throws or sync stop() calls cannot leak a slot or cancel active lease heartbeats.
+    const entry = { claim, promise: null };
+    this._activeJobs.set(claim.job_id, entry);
     this._ensureLeaseHeartbeat();
+
     const runPromise = (async () => {
       try {
         await this.executeJobFn({
@@ -206,28 +241,39 @@ export class WorkerRunner {
           log: this.log,
         });
         this._pendingResumeJobIds.delete(claim.job_id);
+        this._resumableBackoffMs = 0;
+        this._resumableDelayUntil = 0;
       } catch (jobErr) {
         if (isJobCancelledError(jobErr)) {
           this._pendingResumeJobIds.delete(claim.job_id);
+          this._resumableBackoffMs = 0;
+          this._resumableDelayUntil = 0;
           this.log(`Job ${claim.job_id} was cancelled; continuing worker loop.`);
         } else if (isLeaseExpiredError(jobErr) || isResumableJobError(jobErr)) {
           if (jobErr instanceof WorkerApiError && jobErr.fatal) {
-            this._fatalErr = jobErr;
+            if (!this._fatalErr) this._fatalErr = jobErr;
             this.stopping = true;
             return;
           }
           this._pendingResumeJobIds.add(claim.job_id);
           this.log(`Job ${claim.job_id} interrupted (${jobErr.message}); checkpoint kept, will auto-reclaim.`);
           if (this.once) {
-            this._fatalErr = jobErr;
+            if (!this._fatalErr) this._fatalErr = jobErr;
+          } else {
+            // R2 fix #5: Bounded backoff on repeated resumable errors prevents 0ms /claim spin-loop.
+            const nextDelay = this._resumableBackoffMs
+              ? Math.min(this.maxBackoffMs, this._resumableBackoffMs * 2)
+              : Math.min(this.pollMs, 2_000);
+            this._resumableBackoffMs = Math.max(50, nextDelay);
+            this._resumableDelayUntil = Date.now() + this._resumableBackoffMs;
           }
         } else {
-          this._fatalErr = jobErr;
+          // R2 fix #1: In daemon mode, never overwrite or null a sibling job's fatal auth error.
           if (this.once) {
+            if (!this._fatalErr) this._fatalErr = jobErr;
             this.stopping = true;
           } else {
             this.log(`Job ${claim.job_id} failed: ${jobErr.message}`);
-            this._fatalErr = null;
           }
         }
       } finally {
@@ -235,108 +281,122 @@ export class WorkerRunner {
         if (this._activeJobs.size === 0) {
           this._stopLeaseHeartbeat();
         }
-        await this._sendHeartbeat(null, { retry: false }).catch(() => {});
+        // R2 fix #3: Never clobber active_job_id to null while a sibling job is still active.
+        await this._sendHeartbeat(this._currentActiveClaim(), { retry: false }).catch(() => {});
         this._wake();
       }
     })();
 
-    this._activeJobs.set(claim.job_id, { claim, promise: runPromise });
+    entry.promise = runPromise;
     return runPromise;
   }
 
   async run() {
     let backoffMs = this.pollMs;
-    const startupResumable = listResumableJobIds(this.runtime?.jobsDir);
-    if (startupResumable.length) {
-      this.log(`Found ${startupResumable.length} local checkpoint(s) on startup (${startupResumable.join(', ')}); will auto-resume.`);
-    }
+    this._writePidFile();
 
-    const initialMem = await this.readMemoryPressureFn().catch(() => null);
     try {
-      await this._sendHeartbeat(null, { memoryPressure: initialMem });
-    } catch (err) {
-      if (err instanceof WorkerApiError && err.fatal) {
-        throw err;
+      const startupResumable = listResumableJobIds(this.runtime?.jobsDir);
+      if (startupResumable.length) {
+        this.log(`Found ${startupResumable.length} local checkpoint(s) on startup (${startupResumable.join(', ')}); will auto-resume.`);
       }
-      this.log(`Initial heartbeat failed (will retry): ${err.message}`);
-    }
 
-    while (!this.stopping) {
-      if (this._fatalErr) break;
+      const initialMem = await this.readMemoryPressureFn().catch(() => null);
       try {
-        const mem = await this.readMemoryPressureFn().catch(() => null);
-        const slot = canStartRenderSlot({
-          activeCount: this._activeJobs.size,
-          maxConcurrentRenders: this.maxConcurrentRenders,
-          memoryPressure: mem,
-          maxRamUsageRatio: this.maxRamUsageRatio,
-        });
-
-        if (!slot.allowed) {
-          if (slot.reason === 'ram_ceiling') {
-            const now = Date.now();
-            if (now - this._lastRamLogAt >= 15_000) {
-              this._lastRamLogAt = now;
-              const pct = Math.round(slot.usedRatio * 100);
-              const capPct = Math.round(slot.maxRamUsageRatio * 100);
-              this.log(`Memory at ${pct}% (>= ${capPct}% safety ceiling; active=${slot.activeCount}/${slot.maxConcurrentRenders}); leaving RAM headroom before claiming next render.`);
-            }
-          }
-          if (this.once && this._activeJobs.size === 0) break;
-          await this._sendHeartbeat(null, { retry: false, memoryPressure: mem }).catch(() => {});
-          await this._sleep(this.pollMs);
-          continue;
-        }
-
-        const preferredJobId = this._pickPreferredJobId();
-        const claimPayload = {
-          lease_ttl_s: this.leaseTtlS,
-          worker_version: this.hostInfo.worker_version,
-        };
-        if (preferredJobId) {
-          claimPayload.preferred_job_id = preferredJobId;
-        }
-        const res = await this.client.claim(claimPayload);
-        const claim = res?.job || null;
-        if (!claim) {
-          if (this.once) break;
-          await this._sendHeartbeat(null, { retry: false, memoryPressure: mem }).catch(() => {});
-          await this._sleep(backoffMs);
-          backoffMs = Math.min(this.maxBackoffMs, Math.round(backoffMs * 1.5));
-          continue;
-        }
-
-        backoffMs = this.pollMs;
-        const jobPromise = this._launchClaim(claim);
-        if (this.once) {
-          await jobPromise;
-          break;
-        }
-        // If we have another free render slot (e.g. >=24GB RAM allows 2 concurrent renders),
-        // loop immediately to check RAM headroom and pull another queued reel if safe; otherwise wait cleanly.
-        if (this._activeJobs.size >= this.maxConcurrentRenders) {
-          await this._sleep(this.pollMs);
-        }
+        await this._sendHeartbeat(null, { memoryPressure: initialMem });
       } catch (err) {
         if (err instanceof WorkerApiError && err.fatal) {
-          this.log(`Fatal auth error: ${err.message}`);
           throw err;
         }
-        this.log(`Worker loop error (backing off ${backoffMs}ms): ${err.message}`);
-        if (this.once) throw err;
-        await this._sleep(backoffMs);
-        backoffMs = Math.min(this.maxBackoffMs, Math.round(backoffMs * 2));
+        this.log(`Initial heartbeat failed (will retry): ${err.message}`);
       }
-    }
 
-    if (this._activeJobs.size > 0) {
-      await Promise.allSettled([...this._activeJobs.values()].map((e) => e.promise));
-    }
-    this._stopLeaseHeartbeat();
-    if (this._fatalErr) {
-      const err = this._fatalErr;
-      this._fatalErr = null;
-      throw err;
+      while (!this.stopping) {
+        if (this._fatalErr) break;
+        try {
+          if (this._resumableDelayUntil > Date.now()) {
+            await this._sleep(this._resumableDelayUntil - Date.now());
+            if (this.stopping || this._fatalErr) break;
+          }
+
+          const mem = await this.readMemoryPressureFn().catch(() => null);
+          const slot = canStartRenderSlot({
+            activeCount: this._activeJobs.size,
+            maxConcurrentRenders: this.maxConcurrentRenders,
+            memoryPressure: mem,
+            maxRamUsageRatio: this.maxRamUsageRatio,
+          });
+
+          if (!slot.allowed) {
+            if (slot.reason === 'ram_ceiling') {
+              const now = Date.now();
+              if (now - this._lastRamLogAt >= 15_000) {
+                this._lastRamLogAt = now;
+                const pct = Math.round(slot.usedRatio * 100);
+                const capPct = Math.round(slot.maxRamUsageRatio * 100);
+                this.log(`Memory at ${pct}% (>= ${capPct}% safety ceiling; active=${slot.activeCount}/${slot.maxConcurrentRenders}); leaving RAM headroom before claiming next render.`);
+              }
+            }
+            if (this.once && this._activeJobs.size === 0) break;
+            // R2 fix #3: Only send idle heartbeat when truly idle (when active, _ensureLeaseHeartbeat renews leases without clobbering active_job_id).
+            if (this._activeJobs.size === 0) {
+              await this._sendHeartbeat(null, { retry: false, memoryPressure: mem }).catch(() => {});
+            }
+            await this._sleep(this.pollMs);
+            continue;
+          }
+
+          const preferredJobId = this._pickPreferredJobId();
+          const claimPayload = {
+            lease_ttl_s: this.leaseTtlS,
+            worker_version: this.hostInfo.worker_version,
+          };
+          if (preferredJobId) {
+            claimPayload.preferred_job_id = preferredJobId;
+          }
+          const res = await this.client.claim(claimPayload);
+          const claim = res?.job || null;
+          if (!claim) {
+            if (this.once) break;
+            await this._sendHeartbeat(this._currentActiveClaim(), { retry: false, memoryPressure: mem }).catch(() => {});
+            await this._sleep(backoffMs);
+            backoffMs = Math.min(this.maxBackoffMs, Math.round(backoffMs * 1.5));
+            continue;
+          }
+
+          backoffMs = this.pollMs;
+          const jobPromise = this._launchClaim(claim);
+          if (this.once) {
+            await jobPromise;
+            break;
+          }
+          if (this._activeJobs.size >= this.maxConcurrentRenders) {
+            await this._sleep(this.pollMs);
+          }
+        } catch (err) {
+          if (err instanceof WorkerApiError && err.fatal) {
+            this.log(`Fatal auth error: ${err.message}`);
+            throw err;
+          }
+          this.log(`Worker loop error (backing off ${backoffMs}ms): ${err.message}`);
+          if (this.once) throw err;
+          await this._sleep(backoffMs);
+          backoffMs = Math.min(this.maxBackoffMs, Math.round(backoffMs * 2));
+        }
+      }
+
+      if (this._activeJobs.size > 0) {
+        await Promise.allSettled([...this._activeJobs.values()].map((e) => e.promise));
+      }
+      this._stopLeaseHeartbeat();
+      if (this._fatalErr) {
+        const err = this._fatalErr;
+        this._fatalErr = null;
+        throw err;
+      }
+    } finally {
+      this._stopLeaseHeartbeat();
+      this._cleanupPidFile();
     }
   }
 }
