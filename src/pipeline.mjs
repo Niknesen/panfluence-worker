@@ -189,9 +189,159 @@ function extractSessionId(text) {
   return m ? m[1] : null;
 }
 
+const INTERNAL_INSTRUCTION_RE = /(?:^|\n|\|)\s*(?:editing instructions?|director(?:'s)? notes?|reel wishes?|template(?:\s+notes?)?|internal notes?)\s*[:\-].*/gim;
+
+/**
+ * Strip internal template suffixes ("// @gobbi.studio...", "· 20s test", "· edited by ...")
+ * and produce a crisp, scroll-stopping social title (<= 90 chars).
+ */
+export function sanitizeSocialTitle(rawTitle, brief = {}) {
+  const cleanCandidate = (val) => {
+    let s = _cleanLine(val);
+    if (!s) return '';
+    // Strip " // template..." internal separator
+    s = s.replace(/\s*\/\/.*$/, '').trim();
+    // Strip internal test / editor suffixes like "· 20s test", "· edited by claude..."
+    s = s.replace(/\s*[·•|—-]\s*(?:\d+\s*s(?:ec)?\s+test|edited\s+by\b[^·•|]*|local\s+worker\b[^·•|]*|draft\b[^·•|]*)/gi, '').trim();
+    // Strip leading/trailing quotes or stray separators
+    s = s.replace(/^["'“”«»]+|["'“”«»]+$/g, '').replace(/[·•|\-–—\s]+$/, '').trim();
+    return s;
+  };
+
+  let title = cleanCandidate(rawTitle);
+  if (!title) title = cleanCandidate(brief?.title);
+  if (!title) {
+    const firstSentence = _cleanLine(brief?.script_text || '').split(/[.!?\n]/)[0] || '';
+    title = cleanCandidate(firstSentence);
+  }
+  if (!title) title = 'New Reel';
+  if (title.length > 90) {
+    const cut = title.slice(0, 89);
+    const lastSpace = cut.lastIndexOf(' ');
+    title = (lastSpace > 45 ? cut.slice(0, lastSpace) : cut).replace(/[,;:\-–—]+$/, '').trim();
+  }
+  return title;
+}
+
+/**
+ * Strip raw internal editing instructions and template markers from a social caption,
+ * falling back cleanly to a script/Hero-grounded social description when needed.
+ */
+export function sanitizeSocialDescription(rawText, brief = {}, fallbackTitle = '') {
+  const stripLeaks = (val) => {
+    let s = String(val || '').replace(/\r\n?/g, '\n');
+    s = s.replace(INTERNAL_INSTRUCTION_RE, '').trim();
+    s = s.replace(/\s*\/\/\s*@?[A-Za-z0-9_.-]+[^\n]*/g, '').trim();
+    s = s.replace(/\s*·\s*edited\s+by\b[^\n]*/gi, '').trim();
+    s = s.replace(/\n{3,}/g, '\n\n').trim();
+    return s;
+  };
+
+  let text = stripLeaks(rawText);
+  if (!text) {
+    const scriptClean = stripLeaks(brief?.script_text || '');
+    const hero = brief?.hero && typeof brief.hero === 'object' ? brief.hero : null;
+    const cta = _cleanLine(hero?.cta?.text || hero?.cta || hero?.offer?.cta || '');
+    const parts = [];
+    if (scriptClean) parts.push(scriptClean.slice(0, 360));
+    else if (fallbackTitle) parts.push(fallbackTitle);
+    if (cta && !parts.join(' ').toLowerCase().includes(cta.toLowerCase())) {
+      parts.push(cta);
+    }
+    text = parts.join('\n\n').trim();
+  }
+  // Preserve Panfluence signal when promo_only or brief promotes Panfluence
+  const briefPromo = Boolean(brief?.promo_only) || PANFLUENCE_SIGNAL_RE.test(buildPromoPreservingExcerpt(brief, { maxChars: 1200, includeTitle: true }));
+  if (briefPromo && !PANFLUENCE_SIGNAL_RE.test(text)) {
+    text = text ? `${text}\n\nMade with Panfluence.` : 'Made with Panfluence.';
+  }
+  return text.slice(0, 2000).trim();
+}
+
+export function sanitizeHashtags(rawTags) {
+  const list = Array.isArray(rawTags)
+    ? rawTags
+    : typeof rawTags === 'string'
+      ? rawTags.split(/[\s,]+/)
+      : [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const cleaned = String(item || '').trim().replace(/^#+/, '').replace(/[^\p{L}\p{N}_]/gu, '');
+    if (!cleaned || cleaned.length > 40) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(`#${cleaned}`);
+    if (out.length >= 15) break;
+  }
+  return out;
+}
+
+/**
+ * Extract & strip optional <script type="application/json" id="panfluence-packaging">...</script>
+ * from AI-authored HTML so it never interferes with rendering and populates packaging.json cleanly.
+ */
+export function extractAndStripPackaging(html) {
+  const str = String(html || '');
+  const re = /<script\b[^>]*\bid\s*=\s*["']panfluence-packaging["'][^>]*>([\s\S]*?)<\/script>/i;
+  const m = re.exec(str);
+  if (!m) return { html: str, packaging: null };
+  let parsed = null;
+  try {
+    const obj = JSON.parse(m[1].trim());
+    if (obj && typeof obj === 'object' && !Array.isArray(obj)) parsed = obj;
+  } catch {
+    parsed = null;
+  }
+  const stripped = (str.slice(0, m.index) + str.slice(m.index + m[0].length)).trim();
+  return { html: stripped, packaging: parsed };
+}
+
+export function buildHeroContextSummary(brief = {}) {
+  const parts = [];
+  if (brief.brand_name) parts.push(`Brand: ${_cleanLine(brief.brand_name)}`);
+  const hero = brief.hero;
+  if (hero && typeof hero === 'object') {
+    const flat = [];
+    for (const [section, val] of Object.entries(hero)) {
+      if (section === '_meta' || section === 'workspace_profile') continue;
+      const tmp = [];
+      _flattenBriefValue(val, tmp);
+      if (tmp.length) flat.push(`${section}: ${tmp.join(', ').slice(0, 320)}`);
+    }
+    if (flat.length) parts.push(flat.join(' | ').slice(0, 1200));
+  }
+  return parts.join(' | ').trim();
+}
+
+export function buildSanitizedPackaging(aiPackaging, brief = {}) {
+  const rawTitle = aiPackaging && typeof aiPackaging.title === 'string' ? aiPackaging.title : '';
+  const rawText = aiPackaging && typeof aiPackaging.text === 'string'
+    ? aiPackaging.text
+    : (aiPackaging && typeof aiPackaging.description === 'string' ? aiPackaging.description : '');
+  const rawTags = aiPackaging && (Array.isArray(aiPackaging.hashtags) || typeof aiPackaging.hashtags === 'string')
+    ? aiPackaging.hashtags
+    : brief.hashtags;
+  const title = sanitizeSocialTitle(rawTitle, brief);
+  const text = sanitizeSocialDescription(rawText, brief, title);
+  const hashtags = sanitizeHashtags(rawTags);
+  return { title, text, hashtags, version: 1 };
+}
+
+function extractValidHtmlDocument(rawOutput) {
+  const text = String(rawOutput || '');
+  const startIdx = text.search(/<!doctype html|<html/i);
+  const endIdx = text.lastIndexOf('</html>');
+  if (startIdx === -1 || endIdx === -1 || endIdx <= startIdx) return null;
+  return text.slice(startIdx, endIdx + '</html>'.length);
+}
+
 /**
  * Local authoring step using the user's own local Claude or Codex CLI (never server AI credentials).
- * Persists local session ID before execution and resumes via `--resume <sessionId>` if interrupted mid-authoring.
+ * - Automatically falls back from Claude -> Codex (and vice versa) if one CLI fails or hits its usage limit.
+ * - NEVER silently falls back to a static black text slide in real runs (!dryRun): fails cleanly instead.
+ * - Crafts social-adapted marketing packaging from (1) reel content/script, (2) Hero/brand context, and (3) user inputs.
  */
 export async function runLocalAuthoring({
   bundle,
@@ -203,132 +353,167 @@ export async function runLocalAuthoring({
   resumeProvider = null,
   onSessionId = null,
   runProcessFn = runProcess,
+  log = () => {},
 }) {
   mkdirSync(workDir, { recursive: true });
   const htmlPath = path.join(workDir, 'scene.html');
   const pkgPath = path.join(workDir, 'packaging.json');
   const brief = bundle?.brief || {};
 
-  const packaging = {
-    title: brief.title || 'Untitled Reel',
-    text: buildPromoPreservingExcerpt(brief, { maxChars: 2000, includeTitle: false }) || _cleanLine(brief.title || ''),
-    hashtags: Array.isArray(brief.hashtags) ? brief.hashtags.slice(0, 20) : [],
-    version: 1,
-  };
-
-  if (dryRun || (!hostInfo?.claude_path && !hostInfo?.codex_path)) {
+  if (dryRun) {
+    const packaging = buildSanitizedPackaging(null, brief);
     atomicWriteFile(htmlPath, defaultSceneHtml(bundle));
     atomicWriteFile(pkgPath, JSON.stringify(packaging, null, 2));
-    return { htmlPath, pkgPath, authoredBy: dryRun ? 'dry-run' : 'fallback', sessionId: null };
+    return { htmlPath, pkgPath, authoredBy: 'dry-run', sessionId: null };
   }
 
+  const providers = [];
+  if (resumeProvider === 'codex') {
+    if (hostInfo?.codex_path) providers.push('codex');
+    if (hostInfo?.claude_path) providers.push('claude');
+  } else {
+    if (hostInfo?.claude_path) providers.push('claude');
+    if (hostInfo?.codex_path) providers.push('codex');
+  }
+
+  if (providers.length === 0) {
+    throw new Error('Local AI authoring failed — install Claude Code or Codex CLI and check your plan limits.');
+  }
+
+  const heroSummary = buildHeroContextSummary(brief);
+  const userInputs = [brief.reel_wishes, brief.notes, brief.director_notes]
+    .map((v) => _cleanLine(v))
+    .filter(Boolean)
+    .join(' | ')
+    .slice(0, 1200);
+  const cleanHintTitle = sanitizeSocialTitle(brief.title, brief);
+
   const prompt = [
-    'Generate a single self-contained 1080x1920 vertical HTML5 document (only valid HTML starting with <!doctype html>) for a short-form reel.',
-    'Do not use external network fonts or rounded pill/bubble boxes around text labels; use clean typography.',
-    `Title: ${brief.title || ''}`,
-    `Script: ${(brief.script_text || '').slice(0, 2000)}`,
-    `Notes: ${(brief.notes || brief.director_notes || '').slice(0, 1000)}`,
+    'Generate a single self-contained 1080x1920 vertical HTML5 document (valid HTML starting with <!doctype html> and ending with </html>) for a studio-grade short-form reel.',
+    'Do not use external network fonts or rounded pill/bubble boxes around text labels; use crisp, high-contrast typography and dynamic visual layout.',
+    'Also embed a JSON block inside <head> using <script type="application/json" id="panfluence-packaging">{"title":"...","text":"...","hashtags":["#..."]}</script> containing platform-adapted social marketing packaging:',
+    '  - title: crisp, scroll-stopping social hook (<= 90 chars, NEVER any "// template" suffix or internal run labels)',
+    '  - text: punchy social media caption tailored from (1) the reel script/content, (2) the creator Hero/brand context, and (3) any user inputs below (NEVER include raw editing instructions or internal notes)',
+    '  - hashtags: 3-8 relevant social hashtags.',
+    `Topic / Hook Hint: ${cleanHintTitle}`,
+    `Script / Content: ${(brief.script_text || '').slice(0, 2400)}`,
+    ...(heroSummary ? [`Hero & Brand Context: ${heroSummary}`] : []),
+    ...(userInputs ? [`User Inputs / Direction: ${userInputs}`] : []),
+    ...(brief.promo_only ? ['Promo Mode: Naturally feature or credit Panfluence in the social caption.'] : []),
     `Accent: ${brief.accent || '#159CFF'}`,
   ].join('\n');
 
   const resumePrompt = [
-    'Continue from where the interrupted session stopped and output the complete self-contained 1080x1920 vertical HTML5 document starting with <!doctype html> and ending with </html>.',
-    `Title: ${brief.title || ''}`,
+    'Continue from where the interrupted session stopped and output the complete self-contained 1080x1920 vertical HTML5 document starting with <!doctype html> and ending with </html> (including the <script type="application/json" id="panfluence-packaging"> block).',
+    `Topic / Hook Hint: ${cleanHintTitle}`,
   ].join('\n');
 
-  let authoredHtml = '';
-  let authoredBy = 'fallback';
+  let validHtml = null;
+  let authoredBy = null;
   let activeSessionId = resumeSessionId || null;
+  const failures = [];
 
-  if (hostInfo.claude_path) {
-    const canResume = Boolean(resumeSessionId && (!resumeProvider || resumeProvider === 'claude'));
-    if (canResume) {
-      try {
-        const res = await runProcessFn(
-          hostInfo.claude_path,
-          ['--print', '--resume', resumeSessionId],
-          { cwd: workDir, input: resumePrompt, timeoutMs: 120_000, platform },
-        );
-        authoredHtml = res.stdout;
-        authoredBy = 'claude';
-        activeSessionId = resumeSessionId;
-      } catch (err) {
-        if (isResumableJobError(err)) throw err;
-        // Resume session unavailable/expired -> fall back cleanly to a fresh session.
-        authoredHtml = '';
-      }
-    }
-    if (!authoredHtml) {
-      activeSessionId = randomUUID();
-      if (typeof onSessionId === 'function') {
-        onSessionId({ provider: 'claude', session_id: activeSessionId });
-      }
-      try {
-        const res = await runProcessFn(
-          hostInfo.claude_path,
-          ['--print', '--session-id', activeSessionId],
-          { cwd: workDir, input: prompt, timeoutMs: 120_000, platform },
-        );
-        authoredHtml = res.stdout;
-        authoredBy = 'claude';
-      } catch (err) {
-        if (isResumableJobError(err)) throw err;
-        authoredHtml = '';
-      }
-    }
-  } else if (hostInfo.codex_path) {
-    const canResume = Boolean(resumeSessionId && resumeProvider === 'codex');
-    let codexTail = '';
-    const captureCodexSession = (chunk) => {
-      codexTail = (codexTail + String(chunk || '')).slice(-4096);
-      const sid = extractSessionId(codexTail);
-      if (sid && sid !== activeSessionId) {
-        activeSessionId = sid;
-        if (typeof onSessionId === 'function') {
-          onSessionId({ provider: 'codex', session_id: sid });
+  for (let idx = 0; idx < providers.length; idx += 1) {
+    const provider = providers[idx];
+    let rawOut = '';
+    if (provider === 'claude') {
+      const canResume = Boolean(resumeSessionId && (!resumeProvider || resumeProvider === 'claude'));
+      if (canResume) {
+        try {
+          const res = await runProcessFn(
+            hostInfo.claude_path,
+            ['--print', '--resume', resumeSessionId],
+            { cwd: workDir, input: resumePrompt, timeoutMs: 120_000, platform },
+          );
+          rawOut = res.stdout;
+          activeSessionId = resumeSessionId;
+        } catch (err) {
+          if (isResumableJobError(err)) throw err;
+          rawOut = '';
         }
       }
-    };
-    if (canResume) {
-      try {
-        const res = await runProcessFn(
-          hostInfo.codex_path,
-          ['exec', 'resume', resumeSessionId, '-'],
-          { cwd: workDir, input: resumePrompt, timeoutMs: 120_000, platform, onOutput: captureCodexSession },
-        );
-        authoredHtml = res.stdout;
-        authoredBy = 'codex';
-        activeSessionId = resumeSessionId;
-      } catch (err) {
-        if (isResumableJobError(err)) throw err;
-        authoredHtml = '';
+      if (!extractValidHtmlDocument(rawOut)) {
+        const freshSessionId = randomUUID();
+        activeSessionId = freshSessionId;
+        if (typeof onSessionId === 'function') {
+          onSessionId({ provider: 'claude', session_id: freshSessionId });
+        }
+        try {
+          const res = await runProcessFn(
+            hostInfo.claude_path,
+            ['--print', '--session-id', freshSessionId],
+            { cwd: workDir, input: prompt, timeoutMs: 120_000, platform },
+          );
+          rawOut = res.stdout;
+        } catch (err) {
+          if (isResumableJobError(err)) throw err;
+          failures.push(`claude: ${err?.message || String(err)}`);
+          rawOut = '';
+        }
+      }
+    } else if (provider === 'codex') {
+      const canResume = Boolean(resumeSessionId && resumeProvider === 'codex');
+      let codexTail = '';
+      const captureCodexSession = (chunk) => {
+        codexTail = (codexTail + String(chunk || '')).slice(-4096);
+        const sid = extractSessionId(codexTail);
+        if (sid && sid !== activeSessionId) {
+          activeSessionId = sid;
+          if (typeof onSessionId === 'function') {
+            onSessionId({ provider: 'codex', session_id: sid });
+          }
+        }
+      };
+      if (canResume) {
+        try {
+          const res = await runProcessFn(
+            hostInfo.codex_path,
+            ['exec', 'resume', resumeSessionId, '-'],
+            { cwd: workDir, input: resumePrompt, timeoutMs: 120_000, platform, onOutput: captureCodexSession },
+          );
+          rawOut = res.stdout;
+          activeSessionId = resumeSessionId;
+        } catch (err) {
+          if (isResumableJobError(err)) throw err;
+          rawOut = '';
+        }
+      }
+      if (!extractValidHtmlDocument(rawOut)) {
+        try {
+          const res = await runProcessFn(
+            hostInfo.codex_path,
+            ['exec', '-'],
+            { cwd: workDir, input: prompt, timeoutMs: 120_000, platform, onOutput: captureCodexSession },
+          );
+          captureCodexSession(`${res.stdout}\n${res.stderr}`);
+          rawOut = res.stdout;
+        } catch (err) {
+          if (isResumableJobError(err)) throw err;
+          failures.push(`codex: ${err?.message || String(err)}`);
+          rawOut = '';
+        }
       }
     }
-    if (!authoredHtml) {
-      try {
-        const res = await runProcessFn(
-          hostInfo.codex_path,
-          ['exec', '-'],
-          { cwd: workDir, input: prompt, timeoutMs: 120_000, platform, onOutput: captureCodexSession },
-        );
-        captureCodexSession(`${res.stdout}\n${res.stderr}`);
-        authoredHtml = res.stdout;
-        authoredBy = 'codex';
-      } catch (err) {
-        if (isResumableJobError(err)) throw err;
-        authoredHtml = '';
-      }
+
+    const extracted = extractValidHtmlDocument(rawOut);
+    if (extracted) {
+      validHtml = extracted;
+      authoredBy = provider;
+      break;
+    }
+    if (idx + 1 < providers.length) {
+      log(`${provider} authoring did not produce a valid reel; falling back automatically to ${providers[idx + 1]}...`);
     }
   }
 
-  const startIdx = authoredHtml.search(/<!doctype html|<html/i);
-  const endIdx = authoredHtml.lastIndexOf('</html>');
-  if (startIdx !== -1 && endIdx !== -1 && endIdx > startIdx) {
-    atomicWriteFile(htmlPath, authoredHtml.slice(startIdx, endIdx + '</html>'.length));
-  } else {
-    atomicWriteFile(htmlPath, defaultSceneHtml(bundle));
-    authoredBy = 'fallback';
+  if (!validHtml || !authoredBy) {
+    const detail = failures.length ? ` (${failures.join('; ').slice(0, 220)})` : '';
+    throw new Error(`Local AI authoring failed — check your Claude/Codex plan limits${detail}`);
   }
+
+  const { html: cleanHtml, packaging: aiPackaging } = extractAndStripPackaging(validHtml);
+  const packaging = buildSanitizedPackaging(aiPackaging, brief);
+  atomicWriteFile(htmlPath, cleanHtml);
   atomicWriteFile(pkgPath, JSON.stringify(packaging, null, 2));
   return { htmlPath, pkgPath, authoredBy, sessionId: activeSessionId };
 }
@@ -625,6 +810,7 @@ export async function executeJob({
         workDir,
         hostInfo,
         dryRun,
+        log,
         resumeSessionId: resumeSess?.session_id || null,
         resumeProvider: resumeSess?.provider || null,
         onSessionId: (sess) => {

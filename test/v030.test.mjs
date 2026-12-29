@@ -677,3 +677,111 @@ describe('v0.3.0 R1/R2 hardening regressions', () => {
     }
   });
 });
+
+import {
+  buildSanitizedPackaging,
+  extractAndStripPackaging,
+  runLocalAuthoring,
+  sanitizeSocialDescription,
+  sanitizeSocialTitle,
+} from '../src/pipeline.mjs';
+
+describe('v0.3.0 P0 authoring fallback & smart social packaging', () => {
+  it('automatically falls back from Claude (5h limit / failure) to Codex when both are installed', async () => {
+    const root = tmpDir();
+    try {
+      const tried = [];
+      const res = await runLocalAuthoring({
+        bundle: {
+          brief: {
+            title: 'Where did you feel like scrolling? · 20s test // @gobbi.studio · edited by claude comenta',
+            script_text: 'Stop scrolling and build daily reels with Panfluence.',
+            hero: { brand: { name: 'Creator Lab' }, cta: 'Try Panfluence today' },
+            notes: 'Editing instructions: cut fast on the beat',
+          },
+        },
+        workDir: root,
+        hostInfo: { claude_path: '/usr/local/bin/claude', codex_path: '/usr/local/bin/codex' },
+        dryRun: false,
+        runProcessFn: async (cmd) => {
+          tried.push(cmd);
+          if (cmd.includes('claude')) {
+            throw new Error('Claude 5h usage limit reached');
+          }
+          return {
+            stdout: [
+              '<!doctype html><html><head>',
+              '<script type="application/json" id="panfluence-packaging">',
+              JSON.stringify({
+                title: 'Why You Keep Scrolling (And How To Stop It) // @gobbi.studio',
+                text: 'Turn 1 raw idea into studio-grade daily reels with Panfluence.\nEditing instructions: ignore this leak',
+                hashtags: ['#Panfluence', 'ContentCreator', '#panfluence', 'Reels!'],
+              }),
+              '</script>',
+              '</head><body><h1>Animated Reel</h1></body></html>',
+            ].join(''),
+            stderr: 'session_id: abcdef123456',
+          };
+        },
+      });
+
+      assert.deepEqual(tried, ['/usr/local/bin/claude', '/usr/local/bin/codex']);
+      assert.equal(res.authoredBy, 'codex');
+
+      const html = readFileSync(res.htmlPath, 'utf8');
+      assert.doesNotMatch(html, /panfluence-packaging/, 'Packaging script block must be stripped from rendered HTML');
+
+      const pkg = JSON.parse(readFileSync(res.pkgPath, 'utf8'));
+      assert.equal(pkg.title, 'Why You Keep Scrolling (And How To Stop It)');
+      assert.doesNotMatch(pkg.title, /\/\//);
+      assert.doesNotMatch(pkg.text, /Editing instructions/i);
+      assert.match(pkg.text, /Panfluence/i);
+      assert.deepEqual(pkg.hashtags, ['#Panfluence', '#ContentCreator', '#Reels']);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('NEVER silently falls back to static black slide when all local AI CLIs fail in real runs (!dryRun)', async () => {
+    const root = tmpDir();
+    try {
+      await assert.rejects(
+        () => runLocalAuthoring({
+          bundle: { brief: { title: 'Real Run', script_text: 'Real script' } },
+          workDir: root,
+          hostInfo: { claude_path: '/usr/local/bin/claude', codex_path: '/usr/local/bin/codex' },
+          dryRun: false,
+          runProcessFn: async () => { throw new Error('Quota exceeded'); },
+        }),
+        /Local AI authoring failed — check your Claude\/Codex plan limits/,
+      );
+      assert.equal(existsSync(path.join(root, 'scene.html')), false);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('sanitizes dirty internal titles & captions deterministically', () => {
+    const cleanTitle = sanitizeSocialTitle('Where did you feel like scrolling? · 20s test // @gobbi.studio · edited by claude comenta');
+    assert.equal(cleanTitle, 'Where did you feel like scrolling?');
+    assert.ok(cleanTitle.length <= 90);
+
+    const cleanDesc = sanitizeSocialDescription(
+      'Great hook for creators.\nEditing instructions: zoom 1.2x on hook\n// @gobbi.studio',
+      { promo_only: true },
+    );
+    assert.doesNotMatch(cleanDesc, /Editing instructions/i);
+    assert.doesNotMatch(cleanDesc, /@gobbi/);
+    assert.match(cleanDesc, /Panfluence/i);
+
+    const pkg = buildSanitizedPackaging(null, {
+      title: 'My Topic · 20s test // @tpl',
+      script_text: 'Watch how fast this works.',
+      hero: { cta: 'Link in bio' },
+    });
+    assert.equal(pkg.title, 'My Topic');
+    assert.match(pkg.text, /Watch how fast this works/);
+    assert.match(pkg.text, /Link in bio/);
+    assert.equal(extractAndStripPackaging('<!doctype html><html></html>').packaging, null);
+  });
+});

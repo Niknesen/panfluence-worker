@@ -1011,21 +1011,23 @@ test('Subprocess timeouts are NOT misclassified as transient network errors (aut
     assert.equal(isTransientNetworkError(procTimeoutErr), false, 'Process timeout must NOT match transient network error');
     assert.equal(isResumableJobError(procTimeoutErr), false, 'Process timeout must NOT trigger infinite resumable loop');
 
-    // Authoring timeout must fall back to defaultSceneHtml instead of re-throwing
+    // F584 P0: Authoring timeout with no Codex fallback must fail cleanly (never silently upload static black slide)
     const workDir = path.join(tmp, 'author-work');
-    const authored = await runLocalAuthoring({
-      bundle: { brief: { title: 'Timeout Fallback', script_text: 'Built with Panfluence' } },
-      workDir,
-      hostInfo: { claude_path: '/fake/claude' },
-      dryRun: false,
-      runProcessFn: async () => {
-        const e = new Error('Process timed out after 120000ms: claude');
-        e.isProcessTimeout = true;
-        throw e;
-      },
-    });
-    assert.equal(authored.authoredBy, 'fallback', 'Timed-out claude CLI must fall back to defaultSceneHtml');
-    assert.equal(existsSync(authored.htmlPath), true);
+    await assert.rejects(
+      () => runLocalAuthoring({
+        bundle: { brief: { title: 'Timeout Fallback', script_text: 'Built with Panfluence' } },
+        workDir,
+        hostInfo: { claude_path: '/fake/claude' },
+        dryRun: false,
+        runProcessFn: async () => {
+          const e = new Error('Process timed out after 120000ms: claude');
+          e.isProcessTimeout = true;
+          throw e;
+        },
+      }),
+      /Local AI authoring failed — check your Claude\/Codex plan limits/,
+      'Timed-out claude CLI with no codex fallback must fail cleanly instead of generating a static slide',
+    );
 
     // Render timeout in executeJob must call /fail (not preserve & infinite loop)
     const jobId = 'job_render_timeout';
