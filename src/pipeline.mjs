@@ -264,7 +264,9 @@ export function sanitizeSocialDescription(rawText, brief = {}, fallbackTitle = '
   if (!text) text = fallbackTitle || 'New Reel';
 
   const PROMO_SUFFIX = '\n\nMade with Panfluence.';
-  const needsPromo = Boolean(safeBrief.promo_only) && !/panfluence/i.test(text);
+  const promoBrief = Boolean(safeBrief.promo_only)
+    || PANFLUENCE_SIGNAL_RE.test(buildPromoPreservingExcerpt(safeBrief, { maxChars: 1200, includeTitle: false }));
+  const needsPromo = promoBrief && !PANFLUENCE_SIGNAL_RE.test(text);
   if (needsPromo) {
     const maxBody = Math.max(0, 2000 - PROMO_SUFFIX.length);
     text = `${text.slice(0, maxBody).trimEnd()}${PROMO_SUFFIX}`.trim();
@@ -328,20 +330,13 @@ export function buildHeroContextSummary(brief = {}) {
   if (brand) lines.push(`Brand: ${brand}`);
   const hero = safeBrief.hero && typeof safeBrief.hero === 'object' ? safeBrief.hero : null;
   if (hero) {
-    const flat = JSON.stringify(hero);
+    const cleanHero = {};
+    for (const [k, v] of Object.entries(hero)) {
+      if (k === '_meta' || k === 'workspace_profile') continue;
+      cleanHero[k] = v;
+    }
+    const flat = JSON.stringify(cleanHero);
     if (flat && flat !== '{}') lines.push(`Hero profile: ${flat.slice(0, 1400)}`);
-  }
-  const userInputs = [
-    _cleanLine(safeBrief.notes),
-    _cleanLine(safeBrief.reel_wishes),
-    typeof safeBrief.wishes === 'string'
-      ? _cleanLine(safeBrief.wishes)
-      : safeBrief.wishes && typeof safeBrief.wishes === 'object'
-        ? JSON.stringify(safeBrief.wishes).slice(0, 600)
-        : '',
-  ].filter(Boolean);
-  if (userInputs.length) {
-    lines.push(`User inputs / goals: ${userInputs.join(' | ').slice(0, 800)}`);
   }
   return lines.join('\n');
 }
@@ -349,10 +344,12 @@ export function buildHeroContextSummary(brief = {}) {
 export function buildSanitizedPackaging(aiPackaging, brief = {}) {
   const safeBrief = brief && typeof brief === 'object' ? brief : {};
   const pkg = aiPackaging && typeof aiPackaging === 'object' ? aiPackaging : {};
-  const title = sanitizeSocialTitle(pkg.title, safeBrief);
-  const text = sanitizeSocialDescription(pkg.text || pkg.description || pkg.caption, safeBrief, title);
-  const hashtags = sanitizeHashtags(pkg.hashtags, safeBrief);
-  return { title, text, hashtags };
+  const title = sanitizeSocialTitle(_pickFirstString(pkg.title), safeBrief);
+  const text = sanitizeSocialDescription(_pickFirstString(pkg.text, pkg.description, pkg.caption), safeBrief, title);
+  const hasAiTags = (Array.isArray(pkg.hashtags) && pkg.hashtags.length > 0)
+    || (typeof pkg.hashtags === 'string' && pkg.hashtags.trim().length > 0);
+  const hashtags = sanitizeHashtags(hasAiTags ? pkg.hashtags : safeBrief.hashtags, safeBrief);
+  return { version: 1, title, text, hashtags };
 }
 
 function extractValidHtmlDocument(rawOutput) {

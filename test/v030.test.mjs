@@ -816,7 +816,22 @@ describe('v0.3.0 P0 authoring fallback & smart social packaging', () => {
 
     assert.equal(buildHeroContextSummary(null), '');
     const nullBriefPkg = buildSanitizedPackaging({ title: 'Clean Hook' }, null);
+    assert.equal(nullBriefPkg.version, 1);
     assert.equal(nullBriefPkg.title, 'Clean Hook');
+
+    const fallbackPkg = buildSanitizedPackaging(
+      { title: { bad: true }, text: { bad: true } },
+      { title: 'Creator Hook', script_text: 'Body text', hashtags: ['#Creator', '#Reels'] },
+    );
+    assert.equal(fallbackPkg.version, 1);
+    assert.equal(fallbackPkg.title, 'Creator Hook');
+    assert.equal(fallbackPkg.text, 'Body text');
+    assert.deepEqual(fallbackPkg.hashtags, ['#Creator', '#Reels']);
+
+    const ruPromo = sanitizeSocialDescription('Сделано в Панфлюенс!', { promo_only: true });
+    assert.equal(ruPromo, 'Сделано в Панфлюенс!');
+    const briefPromo = sanitizeSocialDescription('Great caption', { script_text: 'Built with Panfluence today' });
+    assert.ok(briefPromo.includes('Made with Panfluence.'));
   });
 
   it('R1b/R2b hardening: authoring subprocess timeout calls /fail (not transient retry) & provider fallback clears stale session IDs', async () => {
@@ -845,7 +860,7 @@ describe('v0.3.0 P0 authoring fallback & smart social packaging', () => {
           dryRun: false,
           runtime: { jobsDir: tmp },
           voiceFn: async () => ({ audioPath: null }),
-          authoringFn: (opts) => runLocalAuthoring({
+          authorFn: (opts) => runLocalAuthoring({
             ...opts,
             runProcessFn: async () => {
               const e = new Error('Process timed out after 120000ms: claude');
@@ -858,6 +873,7 @@ describe('v0.3.0 P0 authoring fallback & smart social packaging', () => {
       );
       assert.equal(failCalls.length, 1);
       assert.match(failCalls[0].reason, /Local AI authoring failed/i);
+      assert.match(failCalls[0].reason, /Process timed out/i);
 
       // 2. Claude fails -> Codex succeeds without printing session_id: must NOT leak Claude UUID!
       const workDir2 = path.join(tmp, 'fallback-sid');
