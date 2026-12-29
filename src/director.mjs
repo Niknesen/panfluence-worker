@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './checkpoint.mjs';
 import { isPathInsideRoot, safeJobPath } from './platform.mjs';
@@ -977,10 +977,12 @@ export function formatProviderFailures(failures, { maxPerProvider = 110, maxTota
       : `${item?.provider || 'provider'}: ${item?.message || ''}`;
     const clean = String(raw).replace(/\s+/g, ' ').trim();
     if (!clean) continue;
-    parts.push(clean.length > maxPerProvider ? `${clean.slice(0, maxPerProvider - 1).trimEnd()}…` : clean);
+    const chars = Array.from(clean);
+    parts.push(chars.length > maxPerProvider ? `${chars.slice(0, maxPerProvider - 1).join('').trimEnd()}…` : clean);
   }
   const joined = parts.join(' | ');
-  return joined.length > maxTotal ? `${joined.slice(0, maxTotal - 1).trimEnd()}…` : joined;
+  const joinedChars = Array.from(joined);
+  return joinedChars.length > maxTotal ? `${joinedChars.slice(0, maxTotal - 1).join('').trimEnd()}…` : joined;
 }
 
 function hasPreviewOutputs(workDir) {

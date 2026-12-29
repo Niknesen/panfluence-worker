@@ -216,7 +216,7 @@ describe("v1.0.2 Director timeout, salvage, failure visibility, live progress, a
           await new Promise((r) => setTimeout(r, 40));
           writeFileSync(path.join(tmp, "index.html"), VALID_HTML, "utf8");
           await new Promise((r) => setTimeout(r, 60));
-          writeFileSync(path.join(tmp, "preview_sheet.jpg"), Buffer.from("jpg"));
+          writeFileSync(path.join(tmp, "preview_01.png"), Buffer.from("png"));
           await new Promise((r) => setTimeout(r, 60));
           writeFileSync(path.join(tmp, "packaging.json"), JSON.stringify({ title: "Ready" }), "utf8");
           await new Promise((r) => setTimeout(r, 60));
