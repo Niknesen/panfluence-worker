@@ -155,7 +155,7 @@ describe("v1.0.2 Director timeout, salvage, failure visibility, live progress, a
         },
         ...directorHelpers(),
       });
-      assert.deepEqual(calls, ["claude", "codex"]);
+      assert.deepEqual(calls, ["claude", "claude", "claude", "claude", "codex"]);
       assert.equal(res.authoredBy, "codex");
     } finally {
       rmSync(tmp, { recursive: true, force: true });

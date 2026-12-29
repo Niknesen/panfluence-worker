@@ -991,6 +991,15 @@ const AI_LIMIT_RE = /rate[\s_-]*limit|usage[\s_-]*limit|quota|too\s+many\s+reque
  * Classify a local AI provider / worker error into:
  *   'disk_full' | 'ai_login' | 'ai_limit' | 'transient'
  */
+export function isDiskFullError(err) {
+  if (!err) return false;
+  if (err.pausedReason === 'disk_full') return true;
+  const code = String(err.code || err.cause?.code || '').toUpperCase();
+  if (code === 'ENOSPC') return true;
+  const text = `${err.message || ''} ${err.stderr || ''} ${err.stdout || ''} ${err.diagnostic || ''}`;
+  return DISK_FULL_RE.test(text);
+}
+
 export function classifyProviderFailure(err) {
   if (!err) return 'transient';
   if (err.isTransientDirectorError) return 'transient';
@@ -1280,7 +1289,7 @@ export async function runV2Director({
       activeSessionId = null;
       let rawOut = '';
       let providerBlockedKind = null;
-      let providerHadFailure = false;
+      let providerOuterCeiling = false;
 
       const recordProviderError = (err, { sessionId = null } = {}) => {
         if (isResumableJobErrorFn(err)) throw err;
@@ -1289,6 +1298,7 @@ export async function runV2Director({
           return { salvaged: true, kind };
         }
         if (kind === 'disk_full') {
+          clearDraftOutputs();
           log(`${provider} Director hit disk full: ${err?.message || String(err)}`);
           throw new WorkerPauseError('disk_full', PAUSED_MESSAGES.disk_full, {
             cause: err,
@@ -1299,13 +1309,12 @@ export async function runV2Director({
         if (kind === 'ai_login' || kind === 'ai_limit') {
           markProviderDegraded(provider, kind, nowFn());
           providerBlockedKind = kind;
-          providerHadFailure = true;
           clearDraftOutputs();
           failures.push({ provider, kind, message: err?.message || String(err) });
           log(`${provider} Director unavailable (${kind}); remembering degraded state for 10m. Detail: ${err?.message || String(err)}`);
           return { salvaged: false, kind };
         }
-        providerHadFailure = true;
+        if (err?.isOuterCeilingTimeout) providerOuterCeiling = true;
         failures.push({ provider, kind: 'transient', message: err?.message || String(err) });
         log(`${provider} Director step issue: ${err?.message || String(err)}`);
         return { salvaged: false, kind: 'transient' };
@@ -1368,7 +1377,7 @@ export async function runV2Director({
           && !tryExtractHtml(rawOut)
           && activeSessionId
           && contPass < effectiveMaxContinuations
-          && (ranInitial || !providerHadFailure)
+          && !providerOuterCeiling
         ) {
           contPass += 1;
           log(`claude Director exited without a finalized index.html; auto-continuing session ${activeSessionId} (pass ${contPass}/${effectiveMaxContinuations})...`);
@@ -1453,7 +1462,7 @@ export async function runV2Director({
           && !tryExtractHtml(rawOut)
           && activeSessionId
           && contPass < effectiveMaxContinuations
-          && (ranInitial || !providerHadFailure)
+          && !providerOuterCeiling
         ) {
           contPass += 1;
           log(`codex Director exited without a finalized index.html; auto-continuing session ${activeSessionId} (pass ${contPass}/${effectiveMaxContinuations})...`);

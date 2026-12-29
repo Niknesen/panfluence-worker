@@ -20,6 +20,7 @@ import {
 import {
   classifyProviderFailure,
   DIRECTOR_IDLE_TIMEOUT_MS,
+  isDiskFullError,
   DIRECTOR_MAX_TIMEOUT_MS,
   PAUSED_MESSAGES,
   runV2Director,
@@ -82,9 +83,17 @@ export function classifyWorkerError(err) {
   if (/path\s+traversal|unsafe\s+(?:job\s+)?path|escapes\s+root/i.test(String(err.message || ''))) {
     return { kind: 'policy_rejected', pausedReason: null, message: String(err.message || 'Path traversal refused').slice(0, 200) };
   }
-  const provKind = classifyProviderFailure(err);
-  if (provKind === 'ai_login' || provKind === 'ai_limit' || provKind === 'disk_full') {
-    return { kind: provKind, pausedReason: provKind, message: PAUSED_MESSAGES[provKind] };
+  // Global disk_full (ENOSPC) applies across every stage (download, voice, author, render, checkpoint).
+  if (isDiskFullError(err)) {
+    return { kind: 'disk_full', pausedReason: 'disk_full', message: PAUSED_MESSAGES.disk_full };
+  }
+  // Explicit Director WorkerPauseError (ai_login | ai_limit | disk_full)
+  if (err.isWorkerPause && (err.pausedReason === 'ai_login' || err.pausedReason === 'ai_limit' || err.pausedReason === 'disk_full')) {
+    return { kind: err.pausedReason, pausedReason: err.pausedReason, message: PAUSED_MESSAGES[err.pausedReason] };
+  }
+  // Panfluence API / GCS storage / network errors MUST NEVER be misclassified as Claude/Codex ai_login or ai_limit.
+  if (err instanceof WorkerApiError || isTransientNetworkError(err)) {
+    return { kind: 'transient', pausedReason: null, message: 'Retrying in the studio' };
   }
   return { kind: 'transient', pausedReason: null, message: 'Retrying in the studio' };
 }
@@ -730,7 +739,7 @@ export async function executeJob({
         downloadedAssets = verified.downloadedAssets;
         log(`Resuming job ${jobId}: skipping completed stage 'bundle' (checksums verified)`);
       } else {
-        await reportBestEffort('preparing', 10, 'Setting up the studio');
+        if (pauseAttempt === 0) await reportBestEffort('preparing', 10, 'Setting up the studio');
         bundle = await client.getBundle(jobId, leaseToken);
         const allBundleAssets = collectBundleAssets(bundle);
         downloadedAssets = [];
@@ -788,7 +797,7 @@ export async function executeJob({
         sourceContactPath = voiceResult?.sourceContactPath || null;
         log(`Resuming job ${jobId}: skipping completed stage 'voice' (checksum verified)`);
       } else {
-        await reportBestEffort('voice', 20, 'Voice in the booth');
+        if (pauseAttempt === 0) await reportBestEffort('voice', 20, 'Voice in the booth');
         const sourceAsset = downloadedAssets.find((a) => a.kind === 'source' && a.localPath && existsSync(a.localPath));
         voiceResult = await voiceFn({
           brief: bundle.brief || {},
@@ -876,11 +885,13 @@ export async function executeJob({
         log(`Resuming job ${jobId}: skipping completed stage 'author' (checksums verified)`);
       } else {
         const resumeSess = verified.authorSession;
-        await reportBestEffort(
-          'authoring',
-          30,
-          resumeSess ? 'Picking up in the edit bay' : 'Forging your reel',
-        );
+        if (pauseAttempt === 0) {
+          await reportBestEffort(
+            'authoring',
+            30,
+            resumeSess ? 'Picking up in the edit bay' : 'Forging your reel',
+          );
+        }
         authored = await authorFn({
           bundle,
           inputsDir,
@@ -943,7 +954,7 @@ export async function executeJob({
         rendered = verified.rendered;
         log(`Resuming job ${jobId}: skipping completed stage 'render' (checksum verified)`);
       } else {
-        await reportBestEffort('rendering', 65, 'Lighting the scene');
+        if (pauseAttempt === 0) await reportBestEffort('rendering', 65, 'Lighting the scene');
         let lastRenderPct = 65;
         rendered = await renderFn({
           bundle,
@@ -1006,7 +1017,7 @@ export async function executeJob({
       if (verified.uploadValid) {
         log(`Resuming job ${jobId}: skipping completed stage 'upload' on active lease`);
       } else {
-        await reportBestEffort('uploading', 90, 'Packing the master cut');
+        if (pauseAttempt === 0) await reportBestEffort('uploading', 90, 'Packing the master cut');
         const filesToRequest = ['reel.mp4'];
         if (hasPosterFile) filesToRequest.push('poster.jpg');
         if (hasPkgFile) filesToRequest.push('packaging.json');

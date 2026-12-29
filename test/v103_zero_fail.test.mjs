@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import { WORKER_VERSION } from "../src/cli.mjs";
+import { WorkerApiError } from "../src/client.mjs";
 import {
   classifyProviderFailure,
   DIRECTOR_IDLE_TIMEOUT_MS,
@@ -545,6 +546,104 @@ describe("F592 v1.0.3: Zero-Fail Self-Healing Local Worker", () => {
       assert.equal(failCalls.length, 0, "stop() while paused MUST NEVER call /fail");
       assert.ok(existsSync(path.join(tmp, bundle.job_id, "checkpoint.json")), "checkpoint.json preserved on stop");
     } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("R2 regressions: API/storage 401/429 & TTS errors are transient (never ai_login/ai_limit), pause probes do not flicker non-paused progress, disk_full clears drafts, and idle timeout auto-continues", async () => {
+    resetProviderHealth();
+    // 1. Panfluence API HTTP 429, GCS storage 401, and Edge-TTS 429 MUST classify as transient, NEVER ai_login / ai_limit
+    const api429 = new WorkerApiError("POST /claim failed (HTTP 429): Too Many Requests", { status: 429 });
+    const gcs401 = new WorkerApiError("Asset download failed (HTTP 401): Unauthorized token expired", { status: 401, storage: true, fatal: false });
+    const tts429 = new Error("Edge-TTS HTTP 429 Too Many Requests: try again later");
+    assert.equal(classifyWorkerError(api429).kind, "transient");
+    assert.equal(classifyWorkerError(gcs401).kind, "transient");
+    assert.equal(classifyWorkerError(tts429).kind, "transient");
+    // Global ENOSPC still maps to disk_full across any stage
+    assert.equal(classifyWorkerError(Object.assign(new Error("ENOSPC"), { code: "ENOSPC" })).kind, "disk_full");
+
+    const tmp = mkdtempSync(path.join(os.tmpdir(), "pf-f592-r2-"));
+    try {
+      // 2. Pause recovery probes MUST NOT emit non-paused stage-entry reportProgress (no Dashboard flicker / no paused_at reset)
+      const progressEvents = [];
+      let authorTry = 0;
+      const b = mkBundle("job_f592_r2_no_flicker");
+      const done = await executeJob({
+        client: mkMockClient(b, { onProgress: (_id, p) => progressEvents.push(p) }),
+        claim: { job_id: b.job_id, lease_token: "lt_nf" },
+        runtime: { jobsDir: tmp },
+        hostInfo: {},
+        pauseDelaysMs: [10, 10],
+        sleepFn: async () => {},
+        voiceFn: async () => ({ audioPath: null, engine: "none", voiceId: "" }),
+        authorFn: async ({ workDir }) => {
+          authorTry += 1;
+          if (authorTry <= 2) {
+            throw new WorkerPauseError("ai_login", PAUSED_MESSAGES.ai_login);
+          }
+          const htmlPath = path.join(workDir, "index.html");
+          const pkgPath = path.join(workDir, "packaging.json");
+          writeFileSync(htmlPath, VALID_HTML, "utf8");
+          writeFileSync(pkgPath, JSON.stringify({ version: 1, title: "OK", text: "Made with Panfluence.", hashtags: [] }));
+          return { htmlPath, pkgPath, mixPath: null, mixManifest: null, authoredBy: "codex", sessionId: null };
+        },
+        renderFn: async ({ outDir }) => {
+          const reelPath = path.join(outDir, "reel.mp4");
+          writeFileSync(reelPath, Buffer.from("mp4"));
+          return { reelPath, posterPath: null, fps: 30, width: 1080, height: 1920, durationS: 4, totalFrames: 120 };
+        },
+      });
+      assert.equal(done.status, "needs_review");
+      const firstPauseIdx = progressEvents.findIndex((e) => e.pausedReason === "ai_login");
+      const secondPauseIdx = progressEvents.findIndex((e, i) => i > firstPauseIdx && e.pausedReason === "ai_login");
+      assert.ok(firstPauseIdx >= 0 && secondPauseIdx > firstPauseIdx);
+      const between = progressEvents.slice(firstPauseIdx + 1, secondPauseIdx);
+      assert.equal(between.length, 0, `No non-paused flicker events allowed between probes, got: ${JSON.stringify(between)}`);
+
+      // 3. disk_full inside Director clears partial draft outputs before pausing
+      const diskWork = path.join(tmp, "disk-work");
+      await assert.rejects(
+        () => runV2Director({
+          bundle: mkBundle("job_f592_r2_disk"),
+          workDir: diskWork,
+          hostInfo: { claude_path: "/bin/claude", codex_path: null },
+          runProcessFn: async () => {
+            writeFileSync(path.join(diskWork, "index.html"), VALID_HTML, "utf8");
+            const e = new Error("ENOSPC: no space left on device");
+            e.code = "ENOSPC";
+            throw e;
+          },
+          ...directorHelpers(),
+        }),
+        (err) => err instanceof WorkerPauseError && err.pausedReason === "disk_full",
+      );
+      assert.equal(existsSync(path.join(diskWork, "index.html")), false, "disk_full must clear half-written draft index.html");
+
+      // 4. Initial idle timeout with activeSessionId auto-continues via --resume
+      const contWork = path.join(tmp, "cont-idle-work");
+      let idleCalls = 0;
+      const idleRes = await runV2Director({
+        bundle: mkBundle("job_f592_r2_idle_cont"),
+        workDir: contWork,
+        hostInfo: { claude_path: "/bin/claude", codex_path: null },
+        runProcessFn: async (_cmd, args) => {
+          idleCalls += 1;
+          if (idleCalls === 1) {
+            const e = new Error("Process stalled with no output");
+            e.isProcessTimeout = true;
+            e.isIdleTimeout = true;
+            throw e;
+          }
+          assert.ok(args.includes("--resume"), "must auto-continue session after initial idle timeout");
+          writeFileSync(path.join(contWork, "index.html"), VALID_HTML, "utf8");
+          return { stdout: "", stderr: "" };
+        },
+        ...directorHelpers(),
+      });
+      assert.equal(idleRes.authoredBy, "claude");
+      assert.equal(idleCalls, 2);
+    } finally {
+      resetProviderHealth();
       rmSync(tmp, { recursive: true, force: true });
     }
   });
