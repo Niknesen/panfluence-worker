@@ -20,6 +20,7 @@ import {
   runWorkerCmdPath,
   runWorkerShPath,
   saveWorkerConfig,
+  stageWorkerApp,
   stopAutoStart,
   uninstallAutoStart,
   WINDOWS_TASK_NAME,
@@ -31,11 +32,14 @@ import {
   canStartRenderSlot,
   computeFfmpegThreads,
   computeMaxConcurrentRenders,
+  DEFAULT_FIRST_RENDER_RAM_RATIO,
+  DEFAULT_MAX_RAM_USAGE_RATIO,
   parseLinuxMeminfo,
+  parseMacMemoryPressure,
   parseMacVmStat,
   readMemoryPressure,
 } from '../src/resources.mjs';
-import { WorkerRunner } from '../src/runner.mjs';
+import { runWithBootstrapHeartbeat, WorkerRunner } from '../src/runner.mjs';
 
 const GB = 1024 ** 3;
 
@@ -45,7 +49,7 @@ function tmpDir(prefix = 'pf-v030-') {
 
 describe('v0.3.0 CLI parsing & flags', () => {
   it('bumps worker version to 0.3.0 and supports management + foreground + max-renders flags', () => {
-    assert.equal(WORKER_VERSION, '1.0.0');
+    assert.equal(WORKER_VERSION, '1.0.1');
 
     const fg = parseArgs(['--foreground', '--token=pflw_test_token_123456', '--max-renders=2'], {});
     assert.equal(fg.foreground, true);
@@ -399,7 +403,7 @@ describe('v0.3.0 Auto-start plist, runner scripts, 1-click Desktop launcher, and
 });
 
 describe('v0.3.0 WorkerRunner RAM guard & heartbeat telemetry', () => {
-  it('blocks claiming when RAM >= 80% and reports max_concurrent_renders + background_service in heartbeat', async () => {
+  it('blocks claiming 1st render when RAM >= 92% and reports max_concurrent_renders + background_service in heartbeat', async () => {
     const root = tmpDir();
     try {
       const heartbeats = [];
@@ -437,20 +441,20 @@ describe('v0.3.0 WorkerRunner RAM guard & heartbeat telemetry', () => {
         home: root,
         readMemoryPressureFn: async () => ({
           totalBytes: 32 * GB,
-          availableBytes: 4 * GB,
-          usedBytes: 28 * GB,
-          usedRatio: 0.875,
-          freeRatio: 0.125,
-          source: 'vm_stat',
+          availableBytes: 2 * GB,
+          usedBytes: 30 * GB,
+          usedRatio: 0.9375,
+          freeRatio: 0.0625,
+          source: 'memory_pressure',
         }),
       });
 
       await runner.run();
-      assert.equal(claimCalls, 0, 'Must NOT claim a render when RAM >= 80%');
+      assert.equal(claimCalls, 0, 'Must NOT claim a render when RAM >= 92%');
       assert.ok(heartbeats.length >= 1);
       assert.equal(heartbeats[0].max_concurrent_renders, 2);
       assert.equal(heartbeats[0].background_service, true);
-      assert.equal(heartbeats[0].ram_used_pct, 88);
+      assert.equal(heartbeats[0].ram_used_pct, 94);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -938,6 +942,436 @@ describe('v0.3.0 P0 authoring fallback & smart social packaging', () => {
       assert.equal(calledProviders[0], 'codex');
       assert.equal(calledProviders[1], 'claude');
       assert.equal(res4.authoredBy, 'claude');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+
+describe('v1.0.1 Real-world Mac hotfix (memory_pressure, split 92%/80% RAM guard, --max-ram-pct, bootstrap heartbeat)', () => {
+  it('parseMacMemoryPressure parses macOS memory_pressure -Q output cleanly and rejects invalid inputs', () => {
+    const sample = [
+      'The system has 17179869184 (1048576 pages with a page size of 16384).',
+      '',
+      'Stats:',
+      'Pages free: 41234',
+      'System-wide memory free percentage: 56%',
+    ].join('\n');
+    const res = parseMacMemoryPressure(sample, 16 * GB);
+    assert.ok(res);
+    assert.equal(res.source, 'memory_pressure');
+    assert.ok(Math.abs(res.freeRatio - 0.56) < 0.0001);
+    assert.ok(Math.abs(res.usedRatio - 0.44) < 0.0001);
+    assert.equal(res.availableBytes, Math.round(16 * GB * 0.56));
+
+    const zeroFree = parseMacMemoryPressure('System-wide memory free percentage: 0%', 16 * GB);
+    assert.equal(zeroFree.usedRatio, 1);
+
+    const fullFree = parseMacMemoryPressure('System-wide memory free percentage: 100%', 16 * GB);
+    assert.equal(fullFree.usedRatio, 0);
+
+    const decimal = parseMacMemoryPressure('System-wide memory free percentage: 18.5%', 16 * GB);
+    assert.ok(Math.abs(decimal.usedRatio - 0.815) < 0.0001);
+
+    assert.equal(parseMacMemoryPressure('unrelated output', 16 * GB), null);
+    assert.equal(parseMacMemoryPressure('System-wide memory free percentage: 120%', 16 * GB), null);
+    assert.equal(parseMacMemoryPressure(sample, 0), null);
+  });
+
+  it('parseMacVmStat includes File-backed pages without double-counting Pages inactive', () => {
+    // File-backed > inactive: uses File-backed (262144), does NOT sum inactive + fileBacked
+    const sampleMoreFileBacked = [
+      'Mach Virtual Memory Statistics: (page size of 16384 bytes)',
+      'Pages free:                                65536.',
+      'Pages active:                             524288.',
+      'Pages inactive:                           131072.',
+      'Pages speculative:                         65536.',
+      'Pages purgeable:                           65536.',
+      'File-backed pages:                        262144.',
+    ].join('\n');
+    // avail = 65536 + max(131072, 262144) + 65536 + 65536 = 458752 pages * 16384 = 7 GB
+    const res1 = parseMacVmStat(sampleMoreFileBacked, 16 * GB);
+    assert.ok(res1);
+    assert.equal(res1.availableBytes, 7 * GB);
+    assert.ok(Math.abs(res1.usedRatio - (9 / 16)) < 0.0001);
+
+    // File-backed < inactive: uses inactive (262144), still zero double-counting
+    const sampleLessFileBacked = [
+      'Mach Virtual Memory Statistics: (page size of 16384 bytes)',
+      'Pages free:                                65536.',
+      'Pages inactive:                           262144.',
+      'File-backed pages:                        131072.',
+    ].join('\n');
+    // avail = 65536 + max(262144, 131072) = 327680 pages * 16384 = 5 GB
+    const res2 = parseMacVmStat(sampleLessFileBacked, 16 * GB);
+    assert.ok(res2);
+    assert.equal(res2.availableBytes, 5 * GB);
+  });
+
+  it('readMemoryPressure on darwin prefers memory_pressure -Q and falls back to vm_stat on error', async () => {
+    const calls = [];
+    const primary = await readMemoryPressure({
+      platform: 'darwin',
+      totalmemFn: () => 16 * GB,
+      freememFn: () => 1 * GB,
+      execFileFn: async (cmd, args) => {
+        calls.push([cmd, args]);
+        if (cmd === 'memory_pressure') {
+          return { stdout: 'System-wide memory free percentage: 62%\n' };
+        }
+        throw new Error('vm_stat should not be called when memory_pressure succeeds');
+      },
+    });
+    assert.equal(primary.source, 'memory_pressure');
+    assert.ok(Math.abs(primary.usedRatio - 0.38) < 0.0001);
+    assert.deepEqual(calls, [['memory_pressure', ['-Q']]]);
+
+    const fallbackCalls = [];
+    const fallback = await readMemoryPressure({
+      platform: 'darwin',
+      totalmemFn: () => 16 * GB,
+      freememFn: () => 1 * GB,
+      execFileFn: async (cmd, args) => {
+        fallbackCalls.push([cmd, args]);
+        if (cmd === 'memory_pressure') throw new Error('ENOENT');
+        return {
+          stdout: 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: 262144.\nFile-backed pages: 262144.\n',
+        };
+      },
+    });
+    assert.equal(fallback.source, 'vm_stat');
+    assert.equal(fallback.availableBytes, 8 * GB);
+    assert.deepEqual(fallbackCalls, [['memory_pressure', ['-Q']], ['vm_stat', []]]);
+  });
+
+  it('canStartRenderSlot uses 92% for 1st render (active=0) and 80% for 2nd+ render (active>=1)', () => {
+    assert.equal(DEFAULT_FIRST_RENDER_RAM_RATIO, 0.92);
+    assert.equal(DEFAULT_MAX_RAM_USAGE_RATIO, 0.80);
+
+    // 16 GB MacBook sitting at 81% idle (active=0) -> ALLOWED (must NOT deadlock!)
+    const idle81 = canStartRenderSlot({
+      activeCount: 0,
+      maxConcurrentRenders: 1,
+      memoryPressure: { usedRatio: 0.81 },
+    });
+    assert.equal(idle81.allowed, true);
+    assert.equal(idle81.reason, null);
+    assert.equal(idle81.maxRamUsageRatio, 0.92);
+
+    // Idle at 91% -> ALLOWED
+    const idle91 = canStartRenderSlot({
+      activeCount: 0,
+      maxConcurrentRenders: 1,
+      memoryPressure: { usedRatio: 0.91 },
+    });
+    assert.equal(idle91.allowed, true);
+
+    // Idle at exact 92% and 93% -> BLOCKED (genuine OOM protection)
+    const idle92 = canStartRenderSlot({
+      activeCount: 0,
+      maxConcurrentRenders: 1,
+      memoryPressure: { usedRatio: 0.92 },
+    });
+    assert.equal(idle92.allowed, false);
+    assert.equal(idle92.reason, 'ram_ceiling');
+    assert.equal(idle92.maxRamUsageRatio, 0.92);
+
+    const idle93 = canStartRenderSlot({
+      activeCount: 0,
+      maxConcurrentRenders: 1,
+      memoryPressure: { usedRatio: 0.93 },
+    });
+    assert.equal(idle93.allowed, false);
+    assert.equal(idle93.reason, 'ram_ceiling');
+
+    // 2nd concurrent render (active=1) at 81% -> BLOCKED at 80% ceiling
+    const second81 = canStartRenderSlot({
+      activeCount: 1,
+      maxConcurrentRenders: 2,
+      memoryPressure: { usedRatio: 0.81 },
+    });
+    assert.equal(second81.allowed, false);
+    assert.equal(second81.reason, 'ram_ceiling');
+    assert.equal(second81.maxRamUsageRatio, 0.80);
+
+    // Explicit --max-ram-pct=85 override lowers 1st render ceiling to 85% and raises 2nd render ceiling to 85%
+    const customBlocked = canStartRenderSlot({
+      activeCount: 0,
+      maxConcurrentRenders: 1,
+      memoryPressure: { usedRatio: 0.86 },
+      maxRamUsageRatio: 0.85,
+    });
+    assert.equal(customBlocked.allowed, false);
+    assert.equal(customBlocked.maxRamUsageRatio, 0.85);
+
+    const customAllowed = canStartRenderSlot({
+      activeCount: 1,
+      maxConcurrentRenders: 2,
+      memoryPressure: { usedRatio: 0.84 },
+      maxRamUsageRatio: 0.85,
+    });
+    assert.equal(customAllowed.allowed, true);
+    assert.equal(customAllowed.maxRamUsageRatio, 0.85);
+  });
+
+  it('WorkerRunner claims 1st render cleanly when idle 16 GB Mac sits at 81% RAM', async () => {
+    const root = tmpDir('pf-v101-81-');
+    try {
+      let claimCalls = 0;
+      const client = {
+        heartbeat: async () => ({ ok: true }),
+        claim: async () => {
+          claimCalls += 1;
+          return { job: null };
+        },
+      };
+      const runner = new WorkerRunner({
+        client,
+        runtime: { home: root, jobsDir: path.join(root, 'jobs') },
+        hostInfo: {
+          machine_id: 'm_mac16_81',
+          hostname: 'macbook-16gb',
+          os_platform: 'darwin',
+          arch: 'arm64',
+          cpu_count: 10,
+          ram_gb: 16,
+          gpu_info: 'Apple M1 Pro',
+          has_claude: true,
+          has_codex: false,
+          claude_version: '2.0',
+          codex_version: '',
+          worker_version: WORKER_VERSION,
+        },
+        pollMs: 50,
+        once: true,
+        home: root,
+        readMemoryPressureFn: async () => ({
+          totalBytes: 16 * GB,
+          availableBytes: Math.round(16 * GB * 0.19),
+          usedBytes: Math.round(16 * GB * 0.81),
+          usedRatio: 0.81,
+          freeRatio: 0.19,
+          source: 'vm_stat',
+        }),
+      });
+      await runner.run();
+      assert.equal(claimCalls, 1, 'Idle 16 GB Mac at 81% MUST claim 1st render instead of deadlocking');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('--max-ram-pct CLI/env parsing, validation, and autostart config persistence', async () => {
+    const fromFlag = parseArgs(['--foreground', '--token=pflw_tok', '--max-ram-pct=88'], {});
+    assert.equal(fromFlag.maxRamPct, 88);
+
+    const fromSplitFlag = parseArgs(['--foreground', '--token=pflw_tok', '--max-ram-pct', '95'], {});
+    assert.equal(fromSplitFlag.maxRamPct, 95);
+
+    const fromEnv = parseArgs(['--foreground', '--token=pflw_tok'], { PANFLUENCE_MAX_RAM_PCT: '75' });
+    assert.equal(fromEnv.maxRamPct, 75);
+
+    assert.throws(() => parseArgs(['--token=pflw_tok', '--max-ram-pct=49'], {}), /--max-ram-pct/);
+    assert.throws(() => parseArgs(['--token=pflw_tok', '--max-ram-pct=99'], {}), /--max-ram-pct/);
+    assert.throws(() => parseArgs(['--token=pflw_tok', '--max-ram-pct=80.5'], {}), /--max-ram-pct/);
+    assert.throws(() => parseArgs(['--token=pflw_tok', '--max-ram-pct=' ], {}), /--max-ram-pct/);
+    assert.throws(() => parseArgs(['--token=pflw_tok'], { PANFLUENCE_MAX_RAM_PCT: 'nope' }), /--max-ram-pct/);
+
+    const home = tmpDir('pf-v101-cfg-');
+    try {
+      saveWorkerConfig(
+        { token: 'pflw_cfg_tok', apiUrl: 'https://panfluence.com', maxRamPct: 88 },
+        { home, platform: 'linux' },
+      );
+      const cfg = readWorkerConfig({ home });
+      assert.equal(cfg?.maxRamPct, 88);
+      const fromCfg = parseArgs(['--foreground'], {}, { config: cfg });
+      assert.equal(fromCfg.maxRamPct, 88);
+
+      const res = await installAutoStart({
+        token: 'pflw_cfg_tok',
+        apiUrl: 'https://panfluence.com',
+        maxRamPct: 88,
+        home,
+        homedir: home,
+        platform: 'darwin',
+        entryPath: '/Users/alice/.panfluence/worker-app/bin/panfluence-worker.mjs',
+        stageApp: false,
+        createDesktopLauncher: false,
+        execFileFn: async () => ({ stdout: '', stderr: '' }),
+      });
+      const sh = readFileSync(runWorkerShPath(home), 'utf8');
+      assert.ok(sh.includes('--max-ram-pct=88'), 'LaunchAgent wrapper must forward --max-ram-pct');
+      assert.equal(res.platform, 'darwin');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('runWithBootstrapHeartbeat keeps worker Online during slow bootstrap and clears interval in finally', async () => {
+    const home = tmpDir('pf-v101-hb-');
+    try {
+      const heartbeats = [];
+      const logs = [];
+      let shouldFailNext = true;
+      const client = {
+        heartbeat: async (payload, opts) => {
+          heartbeats.push({ payload, opts });
+          if (shouldFailNext) {
+            shouldFailNext = false;
+            throw new Error('transient wifi blip');
+          }
+          return { ok: true };
+        },
+      };
+      const hostInfo = {
+        machine_id: 'm_boot_hb',
+        hostname: 'mac-boot',
+        os_platform: 'darwin',
+        arch: 'arm64',
+        cpu_count: 10,
+        ram_gb: 16,
+        gpu_info: 'Apple M1 Pro',
+        has_claude: true,
+        has_codex: true,
+        claude_version: '2.0',
+        codex_version: '0.172',
+        worker_version: WORKER_VERSION,
+      };
+
+      const result = await runWithBootstrapHeartbeat({
+        client,
+        hostInfo,
+        leaseTtlS: 180,
+        maxConcurrentRenders: 1,
+        backgroundService: true,
+        home,
+        intervalMs: 25,
+        readMemoryPressureFn: async () => ({ usedRatio: 0.42 }),
+        log: (m) => logs.push(m),
+        task: async () => {
+          await new Promise((r) => setTimeout(r, 95));
+          return { ffmpegPath: '/usr/local/bin/ffmpeg', ready: true };
+        },
+      });
+
+      assert.deepEqual(result, { ffmpegPath: '/usr/local/bin/ffmpeg', ready: true });
+      const countAfterFinish = heartbeats.length;
+      assert.ok(countAfterFinish >= 3, `Expected immediate + periodic heartbeats during bootstrap, got ${countAfterFinish}`);
+      assert.equal(heartbeats[0].payload.machine_id, 'm_boot_hb');
+      assert.equal(heartbeats[0].payload.active_job_id, null);
+      assert.equal(heartbeats[0].payload.ram_used_pct, 42);
+      assert.equal(heartbeats[0].opts.retry, false);
+      assert.ok(logs.some((m) => /Bootstrap heartbeat warning: transient wifi blip/.test(m)));
+
+      // Verify heartbeat.json was written cleanly during bootstrap
+      const hbFile = JSON.parse(readFileSync(path.join(home, 'heartbeat.json'), 'utf8'));
+      assert.equal(hbFile.ok, true);
+      assert.equal(hbFile.machine_id, 'm_boot_hb');
+      assert.equal(hbFile.ram_used_pct, 42);
+
+      // Wait longer than intervalMs and confirm ZERO leaked heartbeats after completion
+      await new Promise((r) => setTimeout(r, 80));
+      assert.equal(heartbeats.length, countAfterFinish, 'Bootstrap heartbeat interval must be cleared on completion');
+
+      // Also verify cleanup when task() rejects
+      let errHeartbeats = 0;
+      await assert.rejects(
+        () => runWithBootstrapHeartbeat({
+          client: { heartbeat: async () => { errHeartbeats += 1; return { ok: true }; } },
+          hostInfo,
+          intervalMs: 20,
+          readMemoryPressureFn: async () => ({ usedRatio: 0.50 }),
+          task: async () => {
+            await new Promise((r) => setTimeout(r, 50));
+            throw new Error('npm install failed');
+          },
+        }),
+        /npm install failed/,
+      );
+      const errCountAfter = errHeartbeats;
+      assert.ok(errCountAfter >= 2);
+      await new Promise((r) => setTimeout(r, 70));
+      assert.equal(errHeartbeats, errCountAfter, 'Bootstrap heartbeat interval must be cleared on failure');
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('Windows parity: os.freemem() 92%/80% RAM guard + clean in-place worker-app overwrite & service restart on Mac and Windows', async () => {
+    // 1. Windows 16 GB laptop at 81% used (ullAvailPhys = 19% free) -> 1st render ALLOWED, 2nd render BLOCKED, 93% BLOCKED
+    const win81 = await readMemoryPressure({
+      platform: 'win32',
+      totalmemFn: () => 16 * GB,
+      freememFn: () => Math.round(16 * GB * 0.19),
+    });
+    assert.equal(win81.source, 'os_freemem');
+    assert.ok(Math.abs(win81.usedRatio - 0.81) < 0.001);
+    assert.equal(canStartRenderSlot({ activeCount: 0, maxConcurrentRenders: 1, memoryPressure: win81 }).allowed, true);
+    assert.equal(canStartRenderSlot({ activeCount: 1, maxConcurrentRenders: 2, memoryPressure: win81 }).allowed, false);
+
+    const win93 = await readMemoryPressure({
+      platform: 'win32',
+      totalmemFn: () => 16 * GB,
+      freememFn: () => Math.round(16 * GB * 0.07),
+    });
+    assert.equal(canStartRenderSlot({ activeCount: 0, maxConcurrentRenders: 1, memoryPressure: win93 }).allowed, false);
+
+    // 2. Clean in-place overwrite of ~/.panfluence/worker-app from 1.0.0 -> 1.0.1 with zero manual cleanup
+    const tmp = tmpDir('pf-v101-upgrade-');
+    try {
+      const home = path.join(tmp, 'home');
+      const oldApp = path.join(home, 'worker-app');
+      mkdirSync(path.join(oldApp, 'bin'), { recursive: true });
+      mkdirSync(path.join(oldApp, 'src'), { recursive: true });
+      writeFileSync(path.join(oldApp, 'package.json'), JSON.stringify({ name: 'panfluence-worker', version: '1.0.0' }));
+      writeFileSync(path.join(oldApp, 'src', 'cli.mjs'), 'export const WORKER_VERSION = "1.0.0";\n');
+      writeFileSync(path.join(oldApp, 'bin', 'panfluence-worker.mjs'), '// old v1.0.0\n');
+
+      const fakeNpxPkg = path.join(tmp, 'npx-cache-101');
+      mkdirSync(path.join(fakeNpxPkg, 'bin'), { recursive: true });
+      mkdirSync(path.join(fakeNpxPkg, 'src'), { recursive: true });
+      writeFileSync(path.join(fakeNpxPkg, 'package.json'), JSON.stringify({ name: 'panfluence-worker', version: '1.0.1' }));
+      writeFileSync(path.join(fakeNpxPkg, 'src', 'cli.mjs'), 'export const WORKER_VERSION = "1.0.1";\n');
+      writeFileSync(path.join(fakeNpxPkg, 'bin', 'panfluence-worker.mjs'), '// new v1.0.1\n');
+
+      const staged = stageWorkerApp({ home, entryPath: path.join(fakeNpxPkg, 'bin', 'panfluence-worker.mjs') });
+      assert.equal(staged, path.join(oldApp, 'bin', 'panfluence-worker.mjs'));
+      assert.equal(JSON.parse(readFileSync(path.join(oldApp, 'package.json'), 'utf8')).version, '1.0.1');
+      assert.ok(readFileSync(path.join(oldApp, 'src', 'cli.mjs'), 'utf8').includes('1.0.1'));
+      assert.ok(readFileSync(path.join(oldApp, 'bin', 'panfluence-worker.mjs'), 'utf8').includes('v1.0.1'));
+
+      // 3. Re-running installAutoStart on Windows stops previous task, updates schtasks /F with --max-ram-pct, and relaunches cleanly
+      const winCalls = [];
+      let spawned = false;
+      const winRes = await installAutoStart({
+        token: 'pflw_win_upgrade',
+        apiUrl: 'https://panfluence.com',
+        maxRamPct: 90,
+        home: path.join(tmp, 'win-home'),
+        homedir: path.join(tmp, 'win-user'),
+        appData: path.join(tmp, 'win-appdata'),
+        platform: 'win32',
+        nodePath: 'C:\\Program Files\\nodejs\\node.exe',
+        entryPath: 'C:\\Users\\nick\\.panfluence\\worker-app\\bin\\panfluence-worker.mjs',
+        stageApp: false,
+        createDesktopLauncher: false,
+        execFileFn: async (cmd, args) => {
+          winCalls.push([cmd, args]);
+          return { stdout: '', stderr: '' };
+        },
+        spawnFn: () => {
+          spawned = true;
+          return { pid: 1234, unref() {}, on() {}, once(ev, fn) { if (ev === 'spawn') fn(); } };
+        },
+      });
+      assert.equal(winRes.ok, true);
+      assert.equal(winRes.active, true);
+      assert.equal(spawned, true);
+      assert.ok(winCalls.some(([cmd, args]) => cmd === 'schtasks.exe' && args.includes('/Create') && args.includes('/F')));
+      const winCmd = readFileSync(runWorkerCmdPath(path.join(tmp, 'win-home')), 'utf8');
+      assert.ok(winCmd.includes('--max-ram-pct=90'), 'Windows launcher must forward --max-ram-pct');
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

@@ -6,6 +6,9 @@ import { promisify } from 'node:util';
 const execFileAsync = promisify(execFileCb);
 
 export const DEFAULT_MAX_RAM_USAGE_RATIO = 0.80;
+export const DEFAULT_FIRST_RENDER_RAM_RATIO = 0.92;
+export const MIN_RAM_PCT = 50;
+export const MAX_RAM_PCT = 98;
 export const MIN_CONCURRENT_RENDERS = 1;
 export const MAX_CONCURRENT_RENDERS = 4;
 
@@ -49,13 +52,41 @@ function clampRatio(value) {
 }
 
 /**
+ * Parse macOS `memory_pressure -Q` output for real kernel-reported free memory percentage:
+ *   `System-wide memory free percentage: 56%` -> `usedRatio = 0.44`
+ * Unlike raw `vm_stat`, macOS `memory_pressure` accounts for compressed pages and reclaimable
+ * file-backed caches accurately so a normal 16 GB MacBook isn't misclassified as nearly OOM.
+ */
+export function parseMacMemoryPressure(stdout, totalMemBytes) {
+  const totalBytes = Number(totalMemBytes || 0);
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
+  const m = String(stdout || '').match(/System-wide memory free percentage:\s*(\d+(?:\.\d+)?)\s*%/i);
+  if (!m) return null;
+  const freePct = Number(m[1]);
+  if (!Number.isFinite(freePct) || freePct < 0 || freePct > 100) return null;
+  const freeRatio = clampRatio(freePct / 100);
+  const usedRatio = clampRatio(1 - freeRatio);
+  const availableBytes = Math.min(totalBytes, Math.round(totalBytes * freeRatio));
+  const usedBytes = Math.max(0, totalBytes - availableBytes);
+  return {
+    totalBytes,
+    availableBytes,
+    usedBytes,
+    usedRatio,
+    freeRatio,
+    source: 'memory_pressure',
+  };
+}
+
+/**
  * Parse macOS `vm_stat` output for real available memory:
- *   available = (free + inactive + speculative + purgeable) * pageSize
- * Raw os.freemem() severely underreports on macOS because macOS caches file buffers in inactive/purgeable pages.
+ *   available = (free + max(inactive, fileBacked) + speculative + purgeable) * pageSize
+ * Using max(inactive, fileBacked) captures reclaimable file-backed cache inside active pages
+ * without double-counting file-backed pages that already live on the inactive queue.
  */
 export function parseMacVmStat(stdout, totalMemBytes) {
   const totalBytes = Number(totalMemBytes || 0);
-  if (!totalBytes || totalBytes <= 0) return null;
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
   const text = String(stdout || '');
   const pageMatch = text.match(/page size of\s+(\d+)\s+bytes/i);
   const pageSize = pageMatch ? Number(pageMatch[1]) : 16384;
@@ -69,9 +100,10 @@ export function parseMacVmStat(stdout, totalMemBytes) {
 
   const free = extractPages('Pages free');
   const inactive = extractPages('Pages inactive');
+  const fileBacked = extractPages('File-backed pages');
   const speculative = extractPages('Pages speculative');
   const purgeable = extractPages('Pages purgeable');
-  const totalAvailPages = free + inactive + speculative + purgeable;
+  const totalAvailPages = free + Math.max(inactive, fileBacked) + speculative + purgeable;
   if (totalAvailPages <= 0) return null;
 
   const availableBytes = Math.min(totalBytes, totalAvailPages * pageSize);
@@ -92,7 +124,7 @@ export function parseMacVmStat(stdout, totalMemBytes) {
  */
 export function parseLinuxMeminfo(content, totalMemBytes) {
   const totalBytes = Number(totalMemBytes || 0);
-  if (!totalBytes || totalBytes <= 0) return null;
+  if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
   const m = String(content || '').match(/^MemAvailable:\s+(\d+)\s+kB/im);
   if (!m) return null;
   const availableBytes = Math.min(totalBytes, Number(m[1]) * 1024);
@@ -110,7 +142,7 @@ export function parseLinuxMeminfo(content, totalMemBytes) {
 
 /**
  * Read current system RAM pressure cross-platform:
- *  - macOS: `vm_stat` (free + inactive + speculative + purgeable) with os.freemem() fallback
+ *  - macOS: `memory_pressure -Q` first, then `vm_stat` fallback, then os.freemem()
  *  - Linux: `/proc/meminfo` MemAvailable with os.freemem() fallback
  *  - Windows: os.freemem() / os.totalmem()
  */
@@ -134,6 +166,13 @@ export async function readMemoryPressure({
   }
 
   if (platform === 'darwin') {
+    try {
+      const { stdout } = await execFileFn('memory_pressure', ['-Q'], { timeout: 3000 });
+      const parsed = parseMacMemoryPressure(stdout, totalBytes);
+      if (parsed) return parsed;
+    } catch {
+      // fall back to vm_stat
+    }
     try {
       const { stdout } = await execFileFn('vm_stat', [], { timeout: 3000 });
       const parsed = parseMacVmStat(stdout, totalBytes);
@@ -165,18 +204,30 @@ export async function readMemoryPressure({
 }
 
 /**
- * 80% RAM ceiling guard + concurrency slot check.
- * Leaves >= 20% spare RAM headroom so the user's PC never freezes or shuts off under heavy rendering.
+ * Split RAM ceiling guard + concurrency slot check:
+ *  - 1st render (active === 0): allows up to 92% real memory pressure by default so a normal
+ *    16 GB MacBook sitting at ~78-85% with browsers open always starts 1 render while guarding
+ *    against genuine critical OOM (>= 92%).
+ *  - 2nd+ concurrent render (active >= 1): enforces strict 80% headroom ceiling so extra renders
+ *    never stack onto a busy laptop.
  */
 export function canStartRenderSlot({
   activeCount = 0,
   maxConcurrentRenders = 1,
   memoryPressure = null,
   maxRamUsageRatio = DEFAULT_MAX_RAM_USAGE_RATIO,
+  firstRenderRamUsageRatio = undefined,
 } = {}) {
   const active = Math.max(0, Number(activeCount || 0));
   const cap = Math.max(1, Number(maxConcurrentRenders || 1));
   const usedRatio = memoryPressure && Number.isFinite(memoryPressure.usedRatio) ? memoryPressure.usedRatio : 0;
+  const concurrentLimit = Number.isFinite(maxRamUsageRatio)
+    ? clampRatio(maxRamUsageRatio)
+    : DEFAULT_MAX_RAM_USAGE_RATIO;
+  const firstLimit = firstRenderRamUsageRatio !== undefined && firstRenderRamUsageRatio !== null
+    ? (Number.isFinite(firstRenderRamUsageRatio) ? clampRatio(firstRenderRamUsageRatio) : DEFAULT_FIRST_RENDER_RAM_RATIO)
+    : (concurrentLimit === DEFAULT_MAX_RAM_USAGE_RATIO ? DEFAULT_FIRST_RENDER_RAM_RATIO : concurrentLimit);
+  const effectiveMaxRamRatio = active === 0 ? firstLimit : concurrentLimit;
 
   if (active >= cap) {
     return {
@@ -185,18 +236,18 @@ export function canStartRenderSlot({
       activeCount: active,
       maxConcurrentRenders: cap,
       usedRatio,
-      maxRamUsageRatio,
+      maxRamUsageRatio: effectiveMaxRamRatio,
     };
   }
 
-  if (memoryPressure && Number.isFinite(memoryPressure.usedRatio) && memoryPressure.usedRatio >= maxRamUsageRatio) {
+  if (memoryPressure && Number.isFinite(memoryPressure.usedRatio) && memoryPressure.usedRatio >= effectiveMaxRamRatio) {
     return {
       allowed: false,
       reason: 'ram_ceiling',
       activeCount: active,
       maxConcurrentRenders: cap,
       usedRatio,
-      maxRamUsageRatio,
+      maxRamUsageRatio: effectiveMaxRamRatio,
     };
   }
 
@@ -206,7 +257,7 @@ export function canStartRenderSlot({
     activeCount: active,
     maxConcurrentRenders: cap,
     usedRatio,
-    maxRamUsageRatio,
+    maxRamUsageRatio: effectiveMaxRamRatio,
   };
 }
 

@@ -17,7 +17,7 @@ import { promisify } from 'node:util';
 import { atomicWriteFile, listResumableJobIds } from './checkpoint.mjs';
 import { DEFAULT_API_URL, DEFAULT_LEASE_TTL_S, DEFAULT_POLL_MS, redactToken } from './cli.mjs';
 import { heartbeatFilePath, jobsDir, panfluenceHome, pidFilePath, workerLogPath } from './platform.mjs';
-import { computeMaxConcurrentRenders, MAX_CONCURRENT_RENDERS, MIN_CONCURRENT_RENDERS } from './resources.mjs';
+import { computeMaxConcurrentRenders, MAX_CONCURRENT_RENDERS, MAX_RAM_PCT, MIN_CONCURRENT_RENDERS, MIN_RAM_PCT } from './resources.mjs';
 
 const execFileAsync = promisify(execFileCb);
 
@@ -135,6 +135,10 @@ export function readWorkerConfig({ home = panfluenceHome(), filePath = null } = 
     const maxRenders = Number.isInteger(rawMaxRenders) && rawMaxRenders >= MIN_CONCURRENT_RENDERS && rawMaxRenders <= MAX_CONCURRENT_RENDERS
       ? rawMaxRenders
       : null;
+    const rawMaxRamPct = raw.maxRamPct !== undefined && raw.maxRamPct !== null ? Number(raw.maxRamPct) : null;
+    const maxRamPct = Number.isInteger(rawMaxRamPct) && rawMaxRamPct >= MIN_RAM_PCT && rawMaxRamPct <= MAX_RAM_PCT
+      ? rawMaxRamPct
+      : null;
     return {
       version: raw.version || CONFIG_VERSION,
       apiUrl: String(raw.apiUrl || DEFAULT_API_URL).trim().replace(/\/+$/, ''),
@@ -143,6 +147,7 @@ export function readWorkerConfig({ home = panfluenceHome(), filePath = null } = 
       pollMs: Number.isFinite(Number(raw.pollMs)) ? Number(raw.pollMs) : DEFAULT_POLL_MS,
       leaseTtlS: Number.isFinite(Number(raw.leaseTtlS)) ? Number(raw.leaseTtlS) : DEFAULT_LEASE_TTL_S,
       maxRenders,
+      maxRamPct,
       bootstrap: raw.bootstrap !== false,
       updatedAt: raw.updatedAt || null,
     };
@@ -159,6 +164,7 @@ export function saveWorkerConfig(
     pollMs = DEFAULT_POLL_MS,
     leaseTtlS = DEFAULT_LEASE_TTL_S,
     maxRenders = null,
+    maxRamPct = null,
     bootstrap = true,
   },
   { home = panfluenceHome(), filePath = null, platform = process.platform } = {},
@@ -183,6 +189,12 @@ export function saveWorkerConfig(
     && Number(maxRenders) <= MAX_CONCURRENT_RENDERS
     ? Number(maxRenders)
     : null;
+  const cleanMaxRamPct = maxRamPct !== null && maxRamPct !== undefined && maxRamPct !== ''
+    && Number.isInteger(Number(maxRamPct))
+    && Number(maxRamPct) >= MIN_RAM_PCT
+    && Number(maxRamPct) <= MAX_RAM_PCT
+    ? Number(maxRamPct)
+    : null;
   const payload = {
     version: CONFIG_VERSION,
     apiUrl: cleanApi,
@@ -191,6 +203,7 @@ export function saveWorkerConfig(
     pollMs: Number.isFinite(Number(pollMs)) ? Number(pollMs) : DEFAULT_POLL_MS,
     leaseTtlS: Number.isFinite(Number(leaseTtlS)) ? Number(leaseTtlS) : DEFAULT_LEASE_TTL_S,
     ...(cleanMaxRenders !== null ? { maxRenders: cleanMaxRenders } : {}),
+    ...(cleanMaxRamPct !== null ? { maxRamPct: cleanMaxRamPct } : {}),
     bootstrap: Boolean(bootstrap),
     updatedAt: new Date().toISOString(),
   };
@@ -619,6 +632,7 @@ export async function installAutoStart({
   pollMs = DEFAULT_POLL_MS,
   leaseTtlS = DEFAULT_LEASE_TTL_S,
   maxRenders = null,
+  maxRamPct = null,
   bootstrap = true,
   home = panfluenceHome(),
   configPath = null,
@@ -635,11 +649,16 @@ export async function installAutoStart({
   uid = getUidString(),
 } = {}) {
   const saved = saveWorkerConfig(
-    { token, apiUrl, machineName, pollMs, leaseTtlS, maxRenders, bootstrap },
+    { token, apiUrl, machineName, pollMs, leaseTtlS, maxRenders, maxRamPct, bootstrap },
     { home, filePath: configPath, platform },
   );
   const logFile = workerLogPath(home);
   mkdirSync(home, { recursive: true });
+  if (platform === 'win32') {
+    // Stop any previously running Windows background instance cleanly BEFORE overwriting worker-app
+    // so Windows file locks never block clean in-place upgrades (single-instance guarantee).
+    await stopAutoStart({ home, homedir, platform, execFileFn, uid }).catch(() => {});
+  }
   const resolvedEntry = stageApp && path.resolve(entryPath) === defaultEntryPath()
     ? stageWorkerApp({ home, entryPath })
     : entryPath;
@@ -647,6 +666,7 @@ export async function installAutoStart({
   const extraArgs = [];
   if (bootstrap === false) extraArgs.push('--no-bootstrap');
   if (saved.config.maxRenders !== undefined) extraArgs.push(`--max-renders=${saved.config.maxRenders}`);
+  if (saved.config.maxRamPct !== undefined) extraArgs.push(`--max-ram-pct=${saved.config.maxRamPct}`);
 
   if (platform === 'darwin') {
     const shPath = runWorkerShPath(home);
@@ -740,8 +760,6 @@ export async function installAutoStart({
   }
 
   if (platform === 'win32') {
-    // Stop any previously running Windows background instance cleanly before re-launching (single-instance guarantee).
-    await stopAutoStart({ home, homedir, platform, execFileFn, uid }).catch(() => {});
     try { rmSync(stopSentinelPath(home), { force: true }); } catch {}
     try { rmSync(heartbeatFilePath(home), { force: true }); } catch {}
 
@@ -1015,6 +1033,7 @@ export async function restartAutoStart({
     pollMs: cfg.pollMs,
     leaseTtlS: cfg.leaseTtlS,
     maxRenders: cfg.maxRenders,
+    maxRamPct: cfg.maxRamPct,
     bootstrap: cfg.bootstrap,
     home,
     configPath,

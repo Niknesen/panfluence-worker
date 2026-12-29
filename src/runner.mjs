@@ -11,9 +11,108 @@ import {
   canStartRenderSlot,
   computeFfmpegThreads,
   computeMaxConcurrentRenders,
+  DEFAULT_FIRST_RENDER_RAM_RATIO,
   DEFAULT_MAX_RAM_USAGE_RATIO,
   readMemoryPressure,
 } from './resources.mjs';
+
+export const DEFAULT_BOOTSTRAP_HEARTBEAT_MS = 30_000;
+
+/**
+ * Keeps the worker showing Online in Panfluence during long first-time runtime bootstrap
+ * (e.g., installing kokoro-js / Playwright / Chromium) by sending an immediate heartbeat
+ * plus periodic heartbeats every `intervalMs` until `task()` finishes or throws.
+ */
+export async function runWithBootstrapHeartbeat({
+  client,
+  hostInfo,
+  leaseTtlS = 180,
+  maxConcurrentRenders = 1,
+  backgroundService = false,
+  home = null,
+  intervalMs = DEFAULT_BOOTSTRAP_HEARTBEAT_MS,
+  readMemoryPressureFn = readMemoryPressure,
+  log = () => {},
+  task,
+}) {
+  let stopped = false;
+  let sending = false;
+
+  const sendOnce = async () => {
+    if (stopped || sending) return;
+    sending = true;
+    try {
+      const memoryPressure = await readMemoryPressureFn().catch(() => null);
+      if (stopped) return;
+      const payload = {
+        machine_id: hostInfo.machine_id,
+        hostname: hostInfo.hostname,
+        os_platform: hostInfo.os_platform,
+        arch: hostInfo.arch,
+        cpu_count: hostInfo.cpu_count,
+        ram_gb: hostInfo.ram_gb,
+        gpu_info: hostInfo.gpu_info,
+        has_claude: hostInfo.has_claude,
+        has_codex: hostInfo.has_codex,
+        claude_version: hostInfo.claude_version,
+        codex_version: hostInfo.codex_version,
+        worker_version: hostInfo.worker_version,
+        active_job_id: null,
+        lease_token: null,
+        lease_ttl_s: leaseTtlS,
+        max_concurrent_renders: maxConcurrentRenders,
+        background_service: Boolean(backgroundService),
+        active_jobs: 0,
+        ...(memoryPressure && Number.isFinite(memoryPressure.usedRatio)
+          ? { ram_used_pct: Math.round(memoryPressure.usedRatio * 100) }
+          : {}),
+      };
+      await client.heartbeat(payload, { retry: false });
+      if (!stopped && home) {
+        try {
+          const hbFile = {
+            ok: true,
+            at: new Date().toISOString(),
+            pid: process.pid,
+            worker_version: hostInfo.worker_version,
+            machine_id: hostInfo.machine_id,
+            max_concurrent_renders: maxConcurrentRenders,
+            background_service: Boolean(backgroundService),
+            active_jobs: 0,
+            ...(memoryPressure && Number.isFinite(memoryPressure.usedRatio)
+              ? { ram_used_pct: Math.round(memoryPressure.usedRatio * 100) }
+              : {}),
+          };
+          atomicWriteFile(heartbeatFilePath(home), JSON.stringify(hbFile, null, 2) + '\n', { mode: 0o600 });
+        } catch {
+          // non-fatal status file write
+        }
+      }
+    } catch (err) {
+      if (!stopped) {
+        log(`Bootstrap heartbeat warning: ${err.message}`);
+      }
+    } finally {
+      sending = false;
+    }
+  };
+
+  void sendOnce();
+  const safeIntervalMs = Math.max(10, Number(intervalMs) || DEFAULT_BOOTSTRAP_HEARTBEAT_MS);
+  const timer = setInterval(() => {
+    void sendOnce();
+  }, safeIntervalMs);
+  if (typeof timer.unref === 'function') {
+    timer.unref();
+  }
+
+  try {
+    return await task();
+  } finally {
+    stopped = true;
+    clearInterval(timer);
+  }
+}
 
 export class WorkerRunner {
   constructor({
@@ -27,6 +126,7 @@ export class WorkerRunner {
     dryRun = false,
     maxConcurrentRenders = null,
     maxRamUsageRatio = DEFAULT_MAX_RAM_USAGE_RATIO,
+    firstRenderRamUsageRatio = undefined,
     backgroundService = process.env.PANFLUENCE_BACKGROUND_SERVICE === '1',
     home = null,
     ffmpegThreads = null,
@@ -48,6 +148,9 @@ export class WorkerRunner {
       override: maxConcurrentRenders,
     });
     this.maxRamUsageRatio = maxRamUsageRatio;
+    this.firstRenderRamUsageRatio = firstRenderRamUsageRatio !== undefined
+      ? firstRenderRamUsageRatio
+      : (maxRamUsageRatio === DEFAULT_MAX_RAM_USAGE_RATIO ? DEFAULT_FIRST_RENDER_RAM_RATIO : maxRamUsageRatio);
     this.backgroundService = Boolean(backgroundService);
     this.home = home || runtime?.home || panfluenceHome();
     this.ffmpegThreads = ffmpegThreads || computeFfmpegThreads(hostInfo?.cpu_count || undefined);
@@ -325,6 +428,7 @@ export class WorkerRunner {
             maxConcurrentRenders: this.maxConcurrentRenders,
             memoryPressure: mem,
             maxRamUsageRatio: this.maxRamUsageRatio,
+            firstRenderRamUsageRatio: this.firstRenderRamUsageRatio,
           });
 
           if (!slot.allowed) {

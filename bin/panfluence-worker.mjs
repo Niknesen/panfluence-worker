@@ -13,8 +13,13 @@ import { ensureRuntime } from '../src/bootstrap.mjs';
 import { parseArgs, redactToken, usageText, WORKER_VERSION } from '../src/cli.mjs';
 import { LocalWorkerClient } from '../src/client.mjs';
 import { collectHostInfo, panfluenceHome } from '../src/platform.mjs';
-import { computeFfmpegThreads, computeMaxConcurrentRenders } from '../src/resources.mjs';
-import { WorkerRunner } from '../src/runner.mjs';
+import {
+  computeFfmpegThreads,
+  computeMaxConcurrentRenders,
+  DEFAULT_FIRST_RENDER_RAM_RATIO,
+  DEFAULT_MAX_RAM_USAGE_RATIO,
+} from '../src/resources.mjs';
+import { runWithBootstrapHeartbeat, WorkerRunner } from '../src/runner.mjs';
 
 function log(msg) {
   const ts = new Date().toISOString();
@@ -79,6 +84,7 @@ async function runBackgroundSetup(opts, explicitCfgPath) {
     pollMs: opts.pollMs,
     leaseTtlS: opts.leaseTtlS,
     maxRenders: opts.maxRenders,
+    maxRamPct: opts.maxRamPct,
     bootstrap: opts.bootstrap,
     home,
     configPath: explicitCfgPath || null,
@@ -98,7 +104,7 @@ async function runBackgroundSetup(opts, explicitCfgPath) {
     'Your computer is now connected and running quietly in the background! You can safely close this Terminal window — Panfluence will stay online even after you restart your computer.',
     '',
     `  Machine:          ${hostInfo.hostname} (${hostInfo.os_platform}/${hostInfo.arch}, ${hostInfo.ram_gb} GB RAM)`,
-    `  Render cap:       ${maxConcurrentRenders} simultaneous render${maxConcurrentRenders === 1 ? '' : 's'} (80% RAM safety guard active)`,
+    `  Render cap:       ${maxConcurrentRenders} simultaneous render${maxConcurrentRenders === 1 ? '' : 's'} (${opts.maxRamPct ? `${opts.maxRamPct}%` : '92%/80%'} RAM safety guard active)`,
     `  Background mode:  ${res.method}${hb ? ' (verified live heartbeat)' : (res.active ? ' (starting up)' : ' (installed)')}`,
     `  Logs:             ${res.logPath}`,
     ...(res.desktopLauncherPath ? [`  1-Click Launcher: ${res.desktopLauncherPath}`] : []),
@@ -173,10 +179,7 @@ async function main() {
 
   const home = panfluenceHome();
   log(`Starting v${WORKER_VERSION} in foreground (token=${redactToken(opts.token)}, api=${opts.apiUrl})`);
-  const [hostInfo, runtime] = await Promise.all([
-    collectHostInfo({ home }),
-    ensureRuntime({ autoInstall: opts.bootstrap, log }),
-  ]);
+  const hostInfo = await collectHostInfo({ home });
   if (opts.machineName) {
     hostInfo.hostname = opts.machineName.slice(0, 120);
   }
@@ -186,11 +189,27 @@ async function main() {
     override: opts.maxRenders,
   });
   const ffmpegThreads = computeFfmpegThreads(hostInfo.cpu_count || os.cpus().length);
+  const backgroundService = process.env.PANFLUENCE_BACKGROUND_SERVICE === '1';
+  const maxRamUsageRatio = opts.maxRamPct !== null ? (opts.maxRamPct / 100) : DEFAULT_MAX_RAM_USAGE_RATIO;
+  const firstRenderRamUsageRatio = opts.maxRamPct !== null ? (opts.maxRamPct / 100) : DEFAULT_FIRST_RENDER_RAM_RATIO;
+
+  const client = new LocalWorkerClient({ apiUrl: opts.apiUrl, token: opts.token });
+  // Keep Panfluence UI showing Online while first-time runtime bootstrap (kokoro-js / Playwright / Chromium) runs.
+  const runtime = await runWithBootstrapHeartbeat({
+    client,
+    hostInfo,
+    leaseTtlS: opts.leaseTtlS,
+    maxConcurrentRenders,
+    backgroundService,
+    home,
+    log,
+    task: () => ensureRuntime({ autoInstall: opts.bootstrap, log }),
+  });
 
   log(
     `Machine: ${hostInfo.hostname} (${hostInfo.os_platform}/${hostInfo.arch}, ${hostInfo.cpu_count} CPU, ${hostInfo.ram_gb} GB RAM`
     + (hostInfo.gpu_info ? `, GPU: ${hostInfo.gpu_info}` : '')
-    + `, maxRenders=${maxConcurrentRenders}, ffmpegThreads=${ffmpegThreads}, ramGuard=80%)`,
+    + `, maxRenders=${maxConcurrentRenders}, ffmpegThreads=${ffmpegThreads}, ramGuard=${opts.maxRamPct !== null ? `${opts.maxRamPct}%` : '92%/80%'})`,
   );
   log(
     `Local tools: claude=${hostInfo.has_claude ? (hostInfo.claude_version || 'found') : 'missing'}, `
@@ -202,7 +221,6 @@ async function main() {
     log('Notice: Neither `claude` nor `codex` CLI was found on PATH. Install Claude Code or Codex CLI locally for full AI authoring.');
   }
 
-  const client = new LocalWorkerClient({ apiUrl: opts.apiUrl, token: opts.token });
   const runner = new WorkerRunner({
     client,
     runtime,
@@ -213,8 +231,10 @@ async function main() {
     once: opts.once,
     dryRun: opts.dryRun,
     maxConcurrentRenders,
+    maxRamUsageRatio,
+    firstRenderRamUsageRatio,
     ffmpegThreads,
-    backgroundService: process.env.PANFLUENCE_BACKGROUND_SERVICE === '1',
+    backgroundService,
     home,
     log,
   });
