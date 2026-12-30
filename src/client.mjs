@@ -110,13 +110,45 @@ export async function withRetry(fn, {
 }
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+export const DEFAULT_UPLOAD_TIMEOUT_MS = 120_000;
+export const DEFAULT_UPLOAD_STALL_TIMEOUT_MS = 45_000;
+export const MAX_UPLOAD_TIMEOUT_MS = 600_000;
+
+/**
+ * Compute a bounded per-PUT upload timeout (ms) that never deadlocks on a dropped GCS packet
+ * while giving large finished reels enough wall-clock headroom at >= 256 KB/s (~2 Mbps).
+ */
+export function computeUploadTimeoutMs(sizeBytes, {
+  baseTimeoutMs = DEFAULT_UPLOAD_TIMEOUT_MS,
+  maxTimeoutMs = MAX_UPLOAD_TIMEOUT_MS,
+} = {}) {
+  const floorMs = Math.max(50, Number(baseTimeoutMs) || DEFAULT_UPLOAD_TIMEOUT_MS);
+  const ceilMs = Math.max(floorMs, Number(maxTimeoutMs) || MAX_UPLOAD_TIMEOUT_MS);
+  const bytes = Math.max(0, Number(sizeBytes) || 0);
+  const scaledMs = Math.ceil(bytes / (256 * 1024)) * 1000;
+  return Math.max(floorMs, Math.min(ceilMs, scaledMs));
+}
 
 export class LocalWorkerClient {
-  constructor({ apiUrl, token, fetchFn = globalThis.fetch, requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, retry = {} }) {
+  constructor({
+    apiUrl,
+    token,
+    fetchFn = globalThis.fetch,
+    requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    uploadTimeoutMs = null,
+    uploadStallTimeoutMs = null,
+    retry = {},
+  }) {
     this.apiUrl = String(apiUrl).replace(/\/+$/, '');
     this.token = String(token);
     this.fetchFn = fetchFn;
     this.requestTimeoutMs = Math.max(100, Number(requestTimeoutMs) || DEFAULT_REQUEST_TIMEOUT_MS);
+    this.uploadTimeoutMs = uploadTimeoutMs != null
+      ? Math.max(50, Number(uploadTimeoutMs) || DEFAULT_UPLOAD_TIMEOUT_MS)
+      : null;
+    this.uploadStallTimeoutMs = uploadStallTimeoutMs != null
+      ? Math.max(20, Number(uploadStallTimeoutMs) || DEFAULT_UPLOAD_STALL_TIMEOUT_MS)
+      : null;
     this.retry = {
       maxAttempts: 4,
       baseDelayMs: 400,
@@ -412,15 +444,86 @@ export class LocalWorkerClient {
     }, { ...this.retry, signal });
   }
 
-  async uploadFile(signedUrl, filePath, contentType = 'application/octet-stream', extraHeaders = {}, { signal = null } = {}) {
+  async uploadFile(
+    signedUrl,
+    filePath,
+    contentType = 'application/octet-stream',
+    extraHeaders = {},
+    { signal = null, timeoutMs = null, stallTimeoutMs = null, maxAttempts = null } = {},
+  ) {
     const size = statSync(filePath).size;
+    const effectiveTimeoutMs = timeoutMs != null
+      ? Math.max(50, Number(timeoutMs) || DEFAULT_UPLOAD_TIMEOUT_MS)
+      : (this.uploadTimeoutMs != null ? this.uploadTimeoutMs : computeUploadTimeoutMs(size));
+    const rawStallMs = stallTimeoutMs != null
+      ? Math.max(20, Number(stallTimeoutMs) || DEFAULT_UPLOAD_STALL_TIMEOUT_MS)
+      : (this.uploadStallTimeoutMs != null ? this.uploadStallTimeoutMs : DEFAULT_UPLOAD_STALL_TIMEOUT_MS);
+    const effectiveStallMs = Math.min(effectiveTimeoutMs, rawStallMs);
+    const effectiveMaxAttempts = maxAttempts != null
+      ? Math.max(1, Number(maxAttempts) || 1)
+      : this.retry.maxAttempts;
+
     return withRetry(async () => {
       if (signal?.aborted) {
         throw abortErrorFromSignal(signal, 'Artifact upload aborted');
       }
+      const timeoutController = new AbortController();
+      const linked = linkAbortSignals(timeoutController.signal, signal);
+      let timeoutKind = '';
+      let settled = false;
+      let hardTimer = null;
+      let stallTimer = null;
+
+      const armStallTimer = () => {
+        if (settled) return;
+        if (stallTimer) clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          if (settled || timeoutController.signal.aborted) return;
+          timeoutKind = 'stall';
+          timeoutController.abort(new Error(`Artifact upload stalled after ${effectiveStallMs}ms`));
+        }, effectiveStallMs);
+      };
+
+      hardTimer = setTimeout(() => {
+        if (settled || timeoutController.signal.aborted) return;
+        timeoutKind = 'timeout';
+        timeoutController.abort(new Error(`Artifact upload timed out after ${effectiveTimeoutMs}ms`));
+      }, effectiveTimeoutMs);
+      armStallTimer();
+
       const stream = createReadStream(filePath);
-      const onAbort = signal ? () => { try { stream.destroy(); } catch {} } : null;
-      if (signal && onAbort) signal.addEventListener('abort', onAbort, { once: true });
+      const baseReader = Readable.toWeb(stream).getReader();
+      const bodyStream = new ReadableStream({
+        async pull(controller) {
+          try {
+            const { done, value } = await baseReader.read();
+            if (done) {
+              armStallTimer();
+              controller.close();
+            } else {
+              armStallTimer();
+              controller.enqueue(value);
+            }
+          } catch (readErr) {
+            controller.error(readErr);
+          }
+        },
+        cancel(reason) {
+          try { baseReader.cancel(reason).catch(() => {}); } catch {}
+          if (!stream.destroyed) {
+            try { stream.destroy(); } catch {}
+          }
+        },
+      });
+
+      const onAbort = () => {
+        try { baseReader.cancel(linked.signal.reason).catch(() => {}); } catch {}
+        if (!stream.destroyed) {
+          try { stream.destroy(); } catch {}
+        }
+      };
+      linked.signal.addEventListener('abort', onAbort, { once: true });
+
       try {
         const res = await this.fetchFn(signedUrl, {
           method: 'PUT',
@@ -429,10 +532,11 @@ export class LocalWorkerClient {
             'Content-Length': String(size),
             ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
           },
-          body: Readable.toWeb(stream),
+          body: bodyStream,
           duplex: 'half',
-          ...(signal ? { signal } : {}),
+          signal: linked.signal,
         });
+        try { await res?.body?.cancel?.(); } catch {}
         if (!res.ok) {
           throw new WorkerApiError(`Artifact upload failed (HTTP ${res.status})`, { status: res.status, storage: true });
         }
@@ -441,13 +545,27 @@ export class LocalWorkerClient {
         if (signal?.aborted) {
           throw abortErrorFromSignal(signal, 'Artifact upload aborted');
         }
+        if (timeoutController.signal.aborted) {
+          const msg = timeoutKind === 'stall'
+            ? `Artifact upload stalled after ${effectiveStallMs}ms`
+            : `Artifact upload timed out after ${effectiveTimeoutMs}ms`;
+          const timeoutErr = new Error(msg);
+          timeoutErr.code = 'ETIMEDOUT';
+          timeoutErr.isUploadTimeout = true;
+          throw timeoutErr;
+        }
         throw err;
       } finally {
-        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+        settled = true;
+        if (hardTimer) clearTimeout(hardTimer);
+        if (stallTimer) clearTimeout(stallTimer);
+        linked.signal.removeEventListener('abort', onAbort);
+        linked.cleanup();
+        try { baseReader.cancel().catch(() => {}); } catch {}
         if (!stream.destroyed) {
           try { stream.destroy(); } catch {}
         }
       }
-    }, { ...this.retry, signal });
+    }, { ...this.retry, maxAttempts: effectiveMaxAttempts, signal });
   }
 }

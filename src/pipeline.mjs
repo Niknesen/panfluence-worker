@@ -15,6 +15,7 @@ import {
   isJobCancelledError,
   isLeaseExpiredError,
   isTransientNetworkError,
+  withRetry,
   WorkerApiError,
 } from './client.mjs';
 import {
@@ -31,6 +32,25 @@ import { renderV2Timeline } from './render.mjs';
 import { computeFfmpegThreads } from './resources.mjs';
 import { buildWordsManifest, extractSourceContactSheet } from './transcribe.mjs';
 import { prepareVoiceTrack } from './voice.mjs';
+
+export function shouldRetryStage5UploadError(err) {
+  if (
+    !err
+    || err instanceof WorkerInterruptedError
+    || err.interrupted
+    || err.isRemoteJobAbort
+    || err.name === 'AbortError'
+    || isJobCancelledError(err)
+    || isLeaseExpiredError(err)
+  ) {
+    return false;
+  }
+  if (err instanceof WorkerApiError) {
+    if (err.status === 412) return true;
+    if (err.storage && err.status === 403) return true;
+  }
+  return isTransientNetworkError(err);
+}
 
 export async function fileHashes(filePath) {
   const sha = createHash('sha256');
@@ -1274,7 +1294,7 @@ export async function executeJob({
             rendered.reelPath,
             uploads['reel.mp4'].content_type || 'video/mp4',
             uploads['reel.mp4'].headers || {},
-            { signal },
+            { signal, maxAttempts: 1 },
           );
           if (hasPosterFile && uploads['poster.jpg']) {
             if (signal?.aborted) {
@@ -1285,7 +1305,7 @@ export async function executeJob({
               rendered.posterPath,
               uploads['poster.jpg'].content_type || 'image/jpeg',
               uploads['poster.jpg'].headers || {},
-              { signal },
+              { signal, maxAttempts: 1 },
             );
           }
           uploadedPkg = false;
@@ -1298,22 +1318,36 @@ export async function executeJob({
               authored.pkgPath,
               uploads['packaging.json'].content_type || 'application/json',
               uploads['packaging.json'].headers || {},
-              { signal },
+              { signal, maxAttempts: 1 },
             );
             uploadedPkg = true;
           }
         };
 
-        try {
-          await uploadAll();
-        } catch (err) {
-          if (err instanceof WorkerApiError && err.status === 412) {
-            log(`Upload generation conflict (HTTP 412) on ${jobId}; requesting fresh signed upload URLs...`);
-            await uploadAll();
-          } else {
-            throw err;
-          }
-        }
+        const uploadMaxAttempts = Math.max(2, Number(client.retry?.maxAttempts) || 4);
+        const uploadBaseDelayMs = Number.isFinite(Number(client.retry?.baseDelayMs))
+          ? Math.max(0, Number(client.retry.baseDelayMs))
+          : 500;
+        const uploadMaxDelayMs = Number.isFinite(Number(client.retry?.maxDelayMs))
+          ? Math.max(uploadBaseDelayMs, Number(client.retry.maxDelayMs))
+          : 8_000;
+        await withRetry(
+          () => uploadAll(),
+          {
+            maxAttempts: uploadMaxAttempts,
+            baseDelayMs: uploadBaseDelayMs,
+            maxDelayMs: uploadMaxDelayMs,
+            ...(typeof client.retry?.sleepFn === 'function' ? { sleepFn: client.retry.sleepFn } : {}),
+            shouldRetry: shouldRetryStage5UploadError,
+            signal,
+            onRetry: (err, attempt, delay) => {
+              log(
+                `Stage 5 upload attempt ${attempt}/${uploadMaxAttempts} failed for ${jobId} `
+                + `(${err?.message?.slice(0, 140) || err}); requesting fresh signed upload URLs in ${delay}ms...`,
+              );
+            },
+          },
+        );
 
         checkpoint.stages.upload = {
           completed_at: new Date().toISOString(),
