@@ -538,11 +538,23 @@ test('F604: Male default fallback, provider prefix stripping, bundle.default_voi
   assert.equal(selectVoiceEngine({ language: 'es', gender: 'female' }).voiceId, 'es-ES-ElviraNeural');
   assert.equal(selectVoiceEngine({ language: 'es' }).voiceId, 'es-ES-AlvaroNeural');
 
-  // 5. Cloud clone:<id> spec on local worker falls back cleanly to defaultVoice -> Male default
+  // 5. Unsupported cloud specs (clone:, elevenlabs:), 'auto', or unknown brief.voice fall through to templateVoice -> defaultVoice -> Male
   const cloneFb = selectVoiceEngine({ language: 'en', voice: 'clone:v1234567890abcde', defaultVoice: 'kokoro:af_heart' });
   assert.equal(cloneFb.voiceId, 'af_heart');
   const cloneMale = selectVoiceEngine({ language: 'en', voice: 'clone:v1234567890abcde' });
   assert.equal(cloneMale.voiceId, 'am_michael');
+  assert.equal(
+    selectVoiceEngine({ language: 'en', voice: 'elevenlabs:NickVoice1234', templateVoice: 'kokoro:bm_george', defaultVoice: 'kokoro:af_heart' }).voiceId,
+    'bm_george',
+  );
+  assert.equal(
+    selectVoiceEngine({ language: 'en', voice: 'auto', templateVoice: 'kokoro:bm_george', defaultVoice: 'kokoro:af_heart' }).voiceId,
+    'bm_george',
+  );
+  assert.equal(
+    selectVoiceEngine({ language: 'ru', voice: 'elevenlabs:NickVoice1234', templateVoice: 'kokoro:af_heart', defaultVoice: 'kokoro:am_michael' }).voiceId,
+    'ru-RU-SvetlanaNeural',
+  );
 
   // 6. prepareVoiceTrack dryRun respects template.voice and defaultVoice
   const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-f604-'));

@@ -219,8 +219,14 @@ export function selectVoiceEngine({
   const rawVoice = String(voice || '').trim();
   const rawTplVoice = String(templateVoice || '').trim();
   const rawDefVoice = String(defaultVoice || '').trim();
-  // Local CPU worker cannot run cloud clone:<id> specs directly; fall back cleanly to template/default/gender (Male default).
-  const usable = (v) => (v && !v.toLowerCase().startsWith('clone:') ? v : '');
+  // Only accept locally supported Kokoro or Edge-TTS voices at each precedence tier so unsupported cloud specs
+  // (clone:<id>, elevenlabs:<id>), 'auto', or unknown IDs cleanly fall through brief -> template -> default -> Male.
+  const usable = (v) => {
+    if (!v) return '';
+    if (_matchKokoroVoice(v)) return v;
+    if (EDGE_VOICE_RE.test(_stripEdgePrefix(v))) return v;
+    return '';
+  };
   const reqVoice = usable(rawVoice) || usable(rawTplVoice) || usable(rawDefVoice);
   const edgeCandidate = _stripEdgePrefix(reqVoice);
   const forceEdit = mode === 'edit' || (mode === 'auto' && hasRecordedAudio && narrationInput !== 'script_tts');
