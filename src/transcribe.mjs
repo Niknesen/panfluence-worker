@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -644,6 +644,42 @@ export async function tryLocalWhisper({
   }
 }
 
+const MAX_WHISPER_OUT_BYTES = 32 * 1024 * 1024; // 32 MiB
+
+function readAtomicWhisperOutFile(outPath) {
+  if (!outPath) return null;
+  try {
+    const st = lstatSync(outPath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > MAX_WHISPER_OUT_BYTES) {
+      return null;
+    }
+    const raw = readFileSync(outPath, 'utf8');
+    if (!raw || !raw.trim()) return null;
+    const doc = JSON.parse(raw);
+    if (!doc || typeof doc !== 'object' || doc.ok !== true) return null;
+    if (!Array.isArray(doc.words) || doc.words.length === 0) return null;
+    const normalizedWords = [];
+    for (const w of doc.words) {
+      if (!w || typeof w !== 'object') return null;
+      const token = typeof w.word === 'string' ? w.word.trim() : (typeof w.text === 'string' ? w.text.trim() : '');
+      if (!token) return null;
+      if (typeof w.start !== 'number' || !Number.isFinite(w.start)) return null;
+      if (typeof w.end !== 'number' || !Number.isFinite(w.end)) return null;
+      if (w.start < 0 || w.end < w.start) return null;
+      normalizedWords.push({ word: token, start: w.start, end: w.end });
+    }
+    if (normalizedWords.length === 0) return null;
+    return {
+      text: typeof doc.text === 'string' ? doc.text : '',
+      words: normalizedWords,
+      method: typeof doc.method === 'string' && doc.method.trim() ? doc.method.trim() : 'whisper_onnx_local',
+      model: typeof doc.model === 'string' && doc.model.trim() ? doc.model.trim() : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Built-in zero-dependency local ONNX Whisper ASR via isolated out-of-process src/whisper-worker.mjs.
  * Preserves zero-RAM-retention parent daemon isolation (0 MB ONNX retained after child exit),
@@ -701,11 +737,19 @@ export async function tryLocalOnnxWhisper({
     });
   }
 
+  let attemptTmpDir = null;
+  const cleanupAttemptTmpDir = () => {
+    if (attemptTmpDir) {
+      try { rmSync(attemptTmpDir, { recursive: true, force: true }); } catch {}
+    }
+  };
   try {
     if (signal?.aborted) {
       throw new WorkerInterruptedError('Local ONNX Whisper aborted by worker shutdown');
     }
     mkdirSync(effectiveCacheDir, { recursive: true });
+    attemptTmpDir = mkdtempSync(path.join(os.tmpdir(), 'pf-whisper-out-'));
+    const outPath = path.join(attemptTmpDir, 'result.json');
 
     const childEnv = { ...process.env };
     for (const key of Object.keys(childEnv)) {
@@ -732,11 +776,12 @@ export async function tryLocalOnnxWhisper({
       modelId: effectiveModelId,
       dtype,
       transformersRef: effectiveTransformersRef,
+      outPath,
       platform,
     };
 
     const result = await new Promise((resolve, reject) => {
-      const child = spawn(nodePath, [workerScript], {
+      const child = spawn(nodePath, [workerScript, `--out=${outPath}`], {
         cwd: workDir || undefined,
         stdio: ['pipe', 'pipe', 'pipe'],
         detached: platform !== 'win32',
@@ -750,6 +795,8 @@ export async function tryLocalOnnxWhisper({
       }
 
       let settled = false;
+      let aborted = false;
+      let timedOut = false;
       let stdoutLineBuf = '';
       let stderrTail = '';
       let parsedResult = null;
@@ -778,13 +825,19 @@ export async function tryLocalOnnxWhisper({
         }
         if (line.startsWith(WHISPER_WORKER_ERROR_PREFIX)) {
           try {
-            parsedError = JSON.parse(line.slice(WHISPER_WORKER_ERROR_PREFIX.length));
-          } catch {}
+            const parsed = JSON.parse(line.slice(WHISPER_WORKER_ERROR_PREFIX.length));
+            parsedError = (parsed && typeof parsed === 'object')
+              ? parsed
+              : { message: String(parsed || 'Malformed worker error payload') };
+          } catch {
+            parsedError = { message: 'Malformed worker error payload' };
+          }
         }
       };
 
       const onAbort = signal ? () => {
         if (settled) return;
+        aborted = true;
         settled = true;
         cleanupListeners();
         terminateProcessTree(child, { platform });
@@ -798,6 +851,7 @@ export async function tryLocalOnnxWhisper({
       const safeTimeoutMs = Math.max(50, Number(timeoutMs) || DEFAULT_ONNX_WHISPER_TIMEOUT_MS);
       const timer = setTimeout(() => {
         if (settled) return;
+        timedOut = true;
         settled = true;
         cleanupListeners();
         terminateProcessTree(child, { platform });
@@ -822,29 +876,68 @@ export async function tryLocalOnnxWhisper({
       });
 
       child.on('error', (err) => {
-        if (settled) return;
-        settled = true;
         cleanupListeners();
+        if (settled) {
+          cleanupAttemptTmpDir();
+          return;
+        }
+        settled = true;
+        cleanupAttemptTmpDir();
         reject(new Error(`Local ONNX Whisper subprocess failed to start: ${err.message}`));
       });
 
       child.on('close', (code, sig) => {
+        cleanupListeners();
+        if (settled) {
+          cleanupAttemptTmpDir();
+          return;
+        }
         if (stdoutLineBuf.trim()) {
           handleStdoutLine(stdoutLineBuf);
           stdoutLineBuf = '';
         }
-        cleanupListeners();
-        if (settled) return;
         settled = true;
 
-        if (code === 0 && parsedResult && Array.isArray(parsedResult.words)) {
-          resolve(parsedResult);
+        if (aborted || signal?.aborted) {
+          cleanupAttemptTmpDir();
+          reject(new WorkerInterruptedError('Local ONNX Whisper aborted by worker shutdown'));
           return;
         }
+        if (timedOut) {
+          cleanupAttemptTmpDir();
+          reject(new Error(`Local ONNX Whisper subprocess timed out after ${safeTimeoutMs}ms`));
+          return;
+        }
+        if (parsedError) {
+          cleanupAttemptTmpDir();
+          reject(new Error(`Local ONNX Whisper subprocess error: ${parsedError.message || 'Unknown worker error'}`));
+          return;
+        }
+
+        const atomicResult = readAtomicWhisperOutFile(outPath);
+        cleanupAttemptTmpDir();
+
+        if (code === 0 && !sig) {
+          if (atomicResult) {
+            resolve(atomicResult);
+            return;
+          }
+          if (parsedResult && Array.isArray(parsedResult.words)) {
+            resolve(parsedResult);
+            return;
+          }
+        }
+
+        // macOS Apple Silicon onnxruntime-node C++ static destructors can abort (SIGABRT)
+        // during Node teardown AFTER the worker already finished and atomically wrote --out.
+        if (atomicResult) {
+          log(`ONNX Whisper child aborted during C++ teardown after saving valid transcript (${atomicResult.words.length} words); using saved result${sig ? ` (${sig})` : ` (exit ${code})`}`);
+          resolve(atomicResult);
+          return;
+        }
+
         const errSnippet = stderrTail.trim().slice(-300);
-        if (parsedError?.message) {
-          reject(new Error(`Local ONNX Whisper subprocess error: ${parsedError.message}`));
-        } else if (sig) {
+        if (sig) {
           reject(new Error(`Local ONNX Whisper subprocess crashed with signal ${sig}${errSnippet ? `: ${errSnippet}` : ''}`));
         } else if (code !== 0) {
           reject(new Error(`Local ONNX Whisper subprocess exited with code ${code}${errSnippet ? `: ${errSnippet}` : ''}`));
@@ -878,6 +971,7 @@ export async function tryLocalOnnxWhisper({
     log(`Local ONNX Whisper unavailable/failed (${err?.message || String(err)}); falling back.`);
     return null;
   } finally {
+    cleanupAttemptTmpDir();
     if (releaseVoiceSlot) {
       releaseVoiceSlot();
     }

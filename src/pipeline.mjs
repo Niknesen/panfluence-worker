@@ -994,7 +994,7 @@ export async function executeJob({
             sourceVideoPath: sourceAsset ? sourceAsset.localPath : null,
             scriptText,
             nativeWordTimings: voiceResult?.wordTimings || null,
-            language: bundle?.brief?.language || voiceResult?.language || 'en',
+            language: [bundle?.brief?.language, bundle?.language, voiceResult?.language].map((v) => (typeof v === 'string' ? v.trim() : '')).find((v) => v && v.toLowerCase() !== 'source') || null,
             fps,
             fallbackDurationS: dryRun ? 4.0 : 6.0,
             workDir,

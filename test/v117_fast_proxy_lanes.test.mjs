@@ -58,8 +58,8 @@ function measureMaxGop(filePath) {
 describe('F630 v1.1.7: Real GOP/B-Frame Check on Existing Proxies + Zero-Scale Fast-Seek Proxy + 16GB 2-Lane Sweet Spot', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.7', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.8');
-    assert.equal(WORKER_VERSION, '1.1.8');
+    assert.equal(pkg.version, '1.1.9');
+    assert.equal(WORKER_VERSION, '1.1.9');
   });
 
   it('NEVER blindly skips *_proxy.mp4 by filename — always verifies gopFrames <= 15 && hasBFrames === 0', async () => {

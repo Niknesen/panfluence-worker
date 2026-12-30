@@ -2,6 +2,7 @@ import { existsSync, mkdirSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { atomicWriteFile } from './checkpoint.mjs';
 import { panfluenceHome, runtimeDir, spawnTool, terminateProcessTree } from './platform.mjs';
 
 export const WHISPER_WORKER_LOG_PREFIX = '__PF_WHISPER_LOG__:';
@@ -14,6 +15,7 @@ export const WHISPER_SAMPLE_RATE = 16000;
 const MAX_PCM_BYTES = 512 * 1024 * 1024; // 512 MiB (~133 min of 16kHz mono f32)
 
 let exiting = false;
+let resultDelivered = false;
 const activeFfmpegChildren = new Set();
 
 const WHISPER_SUPPORTED_LANGUAGES = new Set([
@@ -47,6 +49,32 @@ const WHISPER_LANGUAGE_ALIASES = {
   tib: 'bo', amh: 'am', mar: 'mr', pan: 'pa', guj: 'gu', kan: 'kn', mal: 'ml',
   sin: 'si', sun: 'su', mlg: 'mg', mri: 'mi', mao: 'mi',
 };
+const WHISPER_LANGUAGE_NAMES = {
+  english: 'en', chinese: 'zh', mandarin: 'zh', german: 'de', spanish: 'es',
+  castilian: 'es', russian: 'ru', korean: 'ko', french: 'fr', japanese: 'ja',
+  portuguese: 'pt', turkish: 'tr', polish: 'pl', catalan: 'ca', valencian: 'ca',
+  dutch: 'nl', flemish: 'nl', arabic: 'ar', swedish: 'sv', italian: 'it',
+  indonesian: 'id', hindi: 'hi', finnish: 'fi', vietnamese: 'vi', hebrew: 'he',
+  ukrainian: 'uk', greek: 'el', malay: 'ms', czech: 'cs', romanian: 'ro',
+  moldavian: 'ro', moldovan: 'ro', danish: 'da', hungarian: 'hu', tamil: 'ta',
+  norwegian: 'no', thai: 'th', urdu: 'ur', croatian: 'hr', bulgarian: 'bg',
+  lithuanian: 'lt', latin: 'la', maori: 'mi', malayalam: 'ml', welsh: 'cy',
+  slovak: 'sk', telugu: 'te', persian: 'fa', farsi: 'fa', latvian: 'lv',
+  bengali: 'bn', serbian: 'sr', azerbaijani: 'az', slovenian: 'sl', kannada: 'kn',
+  estonian: 'et', macedonian: 'mk', breton: 'br', basque: 'eu', icelandic: 'is',
+  armenian: 'hy', nepali: 'ne', mongolian: 'mn', bosnian: 'bs', kazakh: 'kk',
+  albanian: 'sq', swahili: 'sw', galician: 'gl', marathi: 'mr', punjabi: 'pa',
+  panjabi: 'pa', sinhala: 'si', sinhalese: 'si', khmer: 'km', shona: 'sn',
+  yoruba: 'yo', somali: 'so', afrikaans: 'af', occitan: 'oc', georgian: 'ka',
+  belarusian: 'be', tajik: 'tg', sindhi: 'sd', gujarati: 'gu', amharic: 'am',
+  yiddish: 'yi', lao: 'lo', uzbek: 'uz', faroese: 'fo', 'haitian creole': 'ht',
+  haitian: 'ht', pashto: 'ps', pushto: 'ps', turkmen: 'tk', nynorsk: 'nn',
+  maltese: 'mt', sanskrit: 'sa', luxembourgish: 'lb', letzeburgesch: 'lb',
+  myanmar: 'my', burmese: 'my', tibetan: 'bo', tagalog: 'tl', filipino: 'tl',
+  malagasy: 'mg', assamese: 'as', tatar: 'tt', hawaiian: 'haw', lingala: 'ln',
+  hausa: 'ha', bashkir: 'ba', javanese: 'jw', sundanese: 'su',
+};
+
 
 function terminateActiveFfmpegChildren(platform = process.platform) {
   for (const child of activeFfmpegChildren) {
@@ -66,6 +94,41 @@ function writeLine(prefix, payload, cb) {
   } catch {
     if (typeof cb === 'function') cb();
   }
+}
+
+function writeLineAsync(prefix, payload) {
+  return new Promise((resolve) => {
+    writeLine(prefix, payload, () => resolve());
+  });
+}
+
+export function parseWhisperWorkerOutArg(argv = process.argv.slice(2)) {
+  const list = Array.isArray(argv) ? argv : [];
+  for (let i = 0; i < list.length; i += 1) {
+    const arg = String(list[i] ?? '');
+    if (arg.startsWith('--out=')) {
+      const val = arg.slice('--out='.length).trim();
+      return val || null;
+    }
+    if (arg === '--out' && i + 1 < list.length) {
+      const val = String(list[i + 1] ?? '').trim();
+      return val || null;
+    }
+  }
+  return null;
+}
+
+export function writeAtomicWhisperResult(outPath, result, { platform = process.platform } = {}) {
+  if (!outPath || typeof outPath !== 'string') return false;
+  const payload = {
+    ok: true,
+    text: String(result?.text || ''),
+    words: Array.isArray(result?.words) ? result.words : [],
+    method: String(result?.method || 'whisper_onnx_local'),
+    model: String(result?.model || DEFAULT_WHISPER_MODEL),
+  };
+  atomicWriteFile(outPath, `${JSON.stringify(payload)}\n`, { platform });
+  return true;
 }
 
 async function readStdinUtf8() {
@@ -91,7 +154,10 @@ function exitWithError(err) {
 export function normalizeWhisperLanguage(raw) {
   if (!raw || typeof raw !== 'string') return null;
   const trimmed = raw.trim().toLowerCase();
-  if (!trimmed || trimmed === 'auto') return null;
+  if (!trimmed || trimmed === 'auto' || trimmed === 'source') return null;
+  if (Object.prototype.hasOwnProperty.call(WHISPER_LANGUAGE_NAMES, trimmed)) {
+    return WHISPER_LANGUAGE_NAMES[trimmed];
+  }
   const m = trimmed.match(/^([a-z]{2,3})(?:[-_][a-z0-9]+)?$/);
   if (!m) return null;
   const mapped = WHISPER_LANGUAGE_ALIASES[m[1]] || m[1];
@@ -291,6 +357,8 @@ export async function transcribeWithOnnxWhisperInProcess({
   modelId = DEFAULT_WHISPER_MODEL,
   dtype = DEFAULT_WHISPER_DTYPE,
   transformersRef = null,
+  outPath = null,
+  onResult = null,
   platform = process.platform,
   loadTransformersFn = loadTransformersModule,
   decodePcmFn = decodeAudioToFloat32Pcm16k,
@@ -305,12 +373,23 @@ export async function transcribeWithOnnxWhisperInProcess({
 
   const pcm = await decodePcmFn(audioPath, { ffmpegPath, platform });
   if (!pcm || pcm.length === 0) {
-    return {
+    const emptyResult = {
       text: '',
       words: [],
       method: 'whisper_onnx_local',
       model: modelId,
     };
+    if (outPath) {
+      try {
+        writeAtomicWhisperResult(outPath, emptyResult, { platform });
+      } catch (writeErr) {
+        log(`Warning: failed to write atomic Whisper --out file (${writeErr?.message || String(writeErr)}); continuing via stdout.`);
+      }
+    }
+    if (typeof onResult === 'function') {
+      await onResult(emptyResult);
+    }
+    return emptyResult;
   }
   const audioDurationS = pcm.length / WHISPER_SAMPLE_RATE;
 
@@ -325,11 +404,21 @@ export async function transcribeWithOnnxWhisperInProcess({
     tf.default.env.cacheDir = cacheDir;
   }
 
+  const ompThreads = Number(process.env.OMP_NUM_THREADS);
+  const intraOpNumThreads = Number.isFinite(ompThreads) && ompThreads >= 1
+    ? Math.min(4, Math.floor(ompThreads))
+    : Math.min(4, Math.max(1, Math.floor((os.cpus()?.length || 4) / 2)));
+
   log(`Loading local ONNX Whisper (${modelId}, ${dtype}, CPU) into ${cacheDir}...`);
   const transcriber = await pipelineFn('automatic-speech-recognition', modelId, {
     dtype,
     cache_dir: cacheDir,
     device: 'cpu',
+    session_options: {
+      intraOpNumThreads,
+      interOpNumThreads: 1,
+      logSeverityLevel: 3,
+    },
   });
 
   try {
@@ -377,12 +466,27 @@ export async function transcribeWithOnnxWhisperInProcess({
     const words = extractWordsFromWhisperChunks(output?.chunks, audioDurationS);
     const text = String(output?.text || '').trim() || words.map((w) => w.word).join(' ');
 
-    return {
+    const result = {
       text,
       words,
       method: 'whisper_onnx_local',
       model: modelId,
     };
+
+    // Persist atomic --out result & flush stdout BEFORE calling transcriber.dispose() or exiting,
+    // so a macOS onnxruntime-node C++ teardown SIGABRT never discards a completed transcript.
+    if (outPath) {
+      try {
+        writeAtomicWhisperResult(outPath, result, { platform });
+      } catch (writeErr) {
+        log(`Warning: failed to write atomic Whisper --out file (${writeErr?.message || String(writeErr)}); continuing via stdout.`);
+      }
+    }
+    if (typeof onResult === 'function') {
+      await onResult(result);
+    }
+
+    return result;
   } finally {
     if (typeof transcriber?.dispose === 'function') {
       try { await transcriber.dispose(); } catch {}
@@ -390,7 +494,8 @@ export async function transcribeWithOnnxWhisperInProcess({
   }
 }
 
-export async function runWhisperWorkerMain() {
+export async function runWhisperWorkerMain(argv = process.argv.slice(2)) {
+  const cliOutPath = parseWhisperWorkerOutArg(argv);
   const raw = (await readStdinUtf8()).trim();
   if (!raw) {
     throw new Error('whisper-worker received empty stdin payload');
@@ -399,7 +504,9 @@ export async function runWhisperWorkerMain() {
   if (req?.op && req.op !== 'whisper') {
     throw new Error(`Unsupported whisper-worker op: ${req.op}`);
   }
-  const result = await transcribeWithOnnxWhisperInProcess({
+  const effectiveOutPath = cliOutPath || (typeof req.outPath === 'string' && req.outPath.trim() ? req.outPath.trim() : null);
+  let emittedResult = false;
+  await transcribeWithOnnxWhisperInProcess({
     audioPath: req.audioPath,
     ffmpegPath: req.ffmpegPath,
     language: req.language ?? null,
@@ -409,15 +516,23 @@ export async function runWhisperWorkerMain() {
     modelId: req.modelId || DEFAULT_WHISPER_MODEL,
     dtype: req.dtype || DEFAULT_WHISPER_DTYPE,
     transformersRef: req.transformersRef || null,
+    outPath: effectiveOutPath,
+    onResult: async (res) => {
+      emittedResult = true;
+      await writeLineAsync(WHISPER_WORKER_RESULT_PREFIX, res);
+      resultDelivered = true;
+      exiting = true;
+    },
     platform: req.platform || process.platform,
     log: (msg) => {
       writeLine(WHISPER_WORKER_LOG_PREFIX, String(msg));
     },
   });
   exiting = true;
-  writeLine(WHISPER_WORKER_RESULT_PREFIX, result, () => {
-    process.exit(0);
-  });
+  if (!emittedResult) {
+    process.exit(1);
+  }
+  process.exit(0);
 }
 
 function isMainModule() {
@@ -444,10 +559,16 @@ if (isMainModule()) {
   });
   process.on('uncaughtException', (err) => {
     terminateActiveFfmpegChildren(process.platform);
+    if (resultDelivered) {
+      process.exit(0);
+    }
     exitWithError(err);
   });
   process.on('unhandledRejection', (reason) => {
     terminateActiveFfmpegChildren(process.platform);
+    if (resultDelivered) {
+      process.exit(0);
+    }
     exitWithError(reason instanceof Error ? reason : new Error(String(reason)));
   });
   runWhisperWorkerMain().catch((err) => {
