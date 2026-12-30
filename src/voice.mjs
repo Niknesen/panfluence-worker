@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync, writeFileSync, statSync, copyFileSync } from 'node:fs';
+import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync, statSync, copyFileSync } from 'node:fs';
 import https from 'node:https';
 import os from 'node:os';
 import path from 'node:path';
@@ -867,11 +867,17 @@ export async function synthesizeWithKokoroSubprocess({
   const voiceId = resolveKokoroVoice(voice);
   mkdirSync(cacheDir, { recursive: true });
   mkdirSync(path.dirname(outPath), { recursive: true });
-  try { rmSync(outPath, { force: true }); } catch {}
+  // Write to a unique per-attempt temp WAV and atomically rename on success so a late-dying
+  // timed-out/aborted child can NEVER delete or overwrite a subsequent Edge-TTS fallback voice.wav.
+  const tmpOutPath = `${outPath}.kokoro-${process.pid}-${randomBytes(4).toString('hex')}.tmp.wav`;
 
   const childEnv = { ...process.env };
-  delete childEnv.PANFLUENCE_WORKER_TOKEN;
-  delete childEnv.PANFLUENCE_TOKEN;
+  for (const key of Object.keys(childEnv)) {
+    const upper = key.toUpperCase();
+    if (upper === 'PANFLUENCE_WORKER_TOKEN' || upper === 'PANFLUENCE_TOKEN') {
+      delete childEnv[key];
+    }
+  }
   childEnv.HF_HOME = cacheDir;
   childEnv.TRANSFORMERS_CACHE = cacheDir;
   if (!childEnv.OMP_NUM_THREADS) {
@@ -882,7 +888,7 @@ export async function synthesizeWithKokoroSubprocess({
   const payload = {
     op: 'kokoro',
     text: cleanText,
-    outPath,
+    outPath: tmpOutPath,
     voice: voiceId,
     home,
     rtDir,
@@ -897,6 +903,8 @@ export async function synthesizeWithKokoroSubprocess({
       windowsHide: true,
       env: childEnv,
     });
+    child.stdout?.setEncoding('utf8');
+    child.stderr?.setEncoding('utf8');
     if (child.pid) {
       applyPolitePriority(child.pid, { platform });
     }
@@ -909,7 +917,7 @@ export async function synthesizeWithKokoroSubprocess({
     let parsedError = null;
 
     const cleanupPartialOut = () => {
-      try { rmSync(outPath, { force: true }); } catch {}
+      try { rmSync(tmpOutPath, { force: true }); } catch {}
     };
 
     const cleanupListeners = () => {
@@ -966,7 +974,7 @@ export async function synthesizeWithKokoroSubprocess({
     }, safeTimeoutMs);
 
     child.stdout?.on('data', (chunk) => {
-      stdoutLineBuf += chunk.toString('utf8');
+      stdoutLineBuf += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
       let nlIdx;
       while ((nlIdx = stdoutLineBuf.indexOf('\n')) !== -1) {
         const line = stdoutLineBuf.slice(0, nlIdx);
@@ -976,7 +984,7 @@ export async function synthesizeWithKokoroSubprocess({
     });
 
     child.stderr?.on('data', (chunk) => {
-      stderrTail += chunk.toString('utf8');
+      stderrTail += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
       if (stderrTail.length > 4096) {
         stderrTail = stderrTail.slice(-4096);
       }
@@ -1002,7 +1010,14 @@ export async function synthesizeWithKokoroSubprocess({
       if (settled) return;
       settled = true;
 
-      if (code === 0 && parsedResult && existsSync(outPath) && statSync(outPath).size > 44) {
+      if (code === 0 && parsedResult && existsSync(tmpOutPath) && statSync(tmpOutPath).size > 44) {
+        try {
+          renameSync(tmpOutPath, outPath);
+        } catch (renameErr) {
+          cleanupPartialOut();
+          reject(new Error(`Kokoro-82M failed to finalize WAV output: ${renameErr.message}`));
+          return;
+        }
         resolve({
           engine: 'kokoro',
           voiceId: parsedResult.voiceId || voiceId,

@@ -11,7 +11,7 @@ let exiting = false;
 
 function writeLine(prefix, payload, cb) {
   try {
-    process.stdout.write(`${prefix}${JSON.stringify(payload)}\n`, cb);
+    process.stdout.write(`\n${prefix}${JSON.stringify(payload)}\n`, cb);
   } catch {
     if (typeof cb === 'function') cb();
   }

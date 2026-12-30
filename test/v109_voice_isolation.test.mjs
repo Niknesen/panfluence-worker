@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
@@ -21,7 +21,7 @@ function makeTmpDir(prefix = 'pf-v109-') {
   return mkdtempSync(path.join(os.tmpdir(), prefix));
 }
 
-function makeFakeKokoroPackage(rtDir, { spinMs = 0, metaOutPath = null } = {}) {
+function makeFakeKokoroPackage(rtDir, { spinMs = 0, metaOutPath = null, emitChatter = false } = {}) {
   const distDir = path.join(rtDir, 'node_modules', 'kokoro-js', 'dist');
   mkdirSync(distDir, { recursive: true });
   writeFileSync(
@@ -32,6 +32,9 @@ function makeFakeKokoroPackage(rtDir, { spinMs = 0, metaOutPath = null } = {}) {
   const code = `import { writeFileSync } from 'node:fs';
 export class KokoroTTS {
   static async from_pretrained(modelId, opts) {
+    if (${Boolean(emitChatter)}) {
+      process.stdout.write('Downloading model.onnx 100%\\r');
+    }
     return new KokoroTTS(modelId, opts);
   }
   constructor(modelId, opts) {
@@ -39,6 +42,9 @@ export class KokoroTTS {
     this.opts = opts;
   }
   async generate(text, genOpts) {
+    if (${Boolean(emitChatter)}) {
+      process.stdout.write('ORT warning without trailing newline');
+    }
     const spinMs = ${Number(spinMs) || 0};
     if (spinMs > 0) {
       const end = Date.now() + spinMs;
@@ -50,7 +56,7 @@ export class KokoroTTS {
     if (metaOutPath) {
       writeFileSync(metaOutPath, JSON.stringify({
         pid: process.pid,
-        hasWorkerToken: Object.prototype.hasOwnProperty.call(process.env, 'PANFLUENCE_WORKER_TOKEN'),
+        hasWorkerToken: Object.keys(process.env).some((k) => k.toUpperCase() === 'PANFLUENCE_WORKER_TOKEN'),
         ompThreads: process.env.OMP_NUM_THREADS || null,
         hfHome: process.env.HF_HOME || null,
         voice: genOpts?.voice || null,
@@ -225,10 +231,12 @@ describe('F616 v1.0.9 P0: Stage 2 VoiceMutex Serialization & Out-of-Process Koko
     const cacheDir = path.join(home, 'models');
     const outWav = path.join(tmp, 'job1', 'voice.wav');
     const metaFile = path.join(tmp, 'child-meta.json');
-    makeFakeKokoroPackage(rtDir, { spinMs: 350, metaOutPath: metaFile });
+    makeFakeKokoroPackage(rtDir, { spinMs: 350, metaOutPath: metaFile, emitChatter: true });
 
     const prevToken = process.env.PANFLUENCE_WORKER_TOKEN;
+    const prevLowerToken = process.env.panfluence_worker_token;
     process.env.PANFLUENCE_WORKER_TOKEN = 'pflw_secret_must_not_leak';
+    process.env.panfluence_worker_token = 'pflw_lowercase_secret_must_not_leak';
     const logs = [];
 
     // Monitor parent event-loop timer drift at 25ms intervals during 350ms child CPU spin
@@ -287,6 +295,8 @@ describe('F616 v1.0.9 P0: Stage 2 VoiceMutex Serialization & Out-of-Process Koko
       clearInterval(timer);
       if (prevToken === undefined) delete process.env.PANFLUENCE_WORKER_TOKEN;
       else process.env.PANFLUENCE_WORKER_TOKEN = prevToken;
+      if (prevLowerToken === undefined) delete process.env.panfluence_worker_token;
+      else process.env.panfluence_worker_token = prevLowerToken;
       rmSync(tmp, { recursive: true, force: true });
     }
   });
@@ -303,7 +313,24 @@ describe('F616 v1.0.9 P0: Stage 2 VoiceMutex Serialization & Out-of-Process Koko
     );
     writeFileSync(
       hangScript,
-      `const t = setInterval(() => {}, 10_000);\n`,
+      `import { writeFileSync } from 'node:fs';
+let stdinRaw = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (d) => { stdinRaw += d; });
+process.stdin.on('end', () => {
+  let req = {};
+  try { req = JSON.parse(stdinRaw); } catch {}
+  // Simulate a hung ONNX child that delays exit after SIGTERM (e.g. during SIGTERM->SIGKILL grace window)
+  // so Edge-TTS fallback finishes writing voice.wav BEFORE this child closes.
+  process.on('SIGTERM', () => {
+    setTimeout(() => {
+      try { if (req.outPath) writeFileSync(req.outPath, Buffer.from('partial-kokoro-junk')); } catch {}
+      process.exit(143);
+    }, 220);
+  });
+});
+const t = setInterval(() => {}, 10_000);
+`,
       'utf8',
     );
 
@@ -326,10 +353,12 @@ describe('F616 v1.0.9 P0: Stage 2 VoiceMutex Serialization & Out-of-Process Koko
       assert.equal(resCrash.fallbackFrom, 'kokoro');
       assert.equal(existsSync(resCrash.audioPath), true);
 
-      // 2. Hung child process -> timeout kills child & falls back cleanly to Edge-TTS
+      // 2. Hung child process (ignores SIGTERM for 220ms) -> timeout kills child & falls back cleanly to Edge-TTS;
+      //    verify Edge-TTS voice.wav STILL EXISTS with intact bytes AFTER the late-dying child closes, and zero .tmp.wav remain!
+      const timeoutJobDir = path.join(tmp, 'job-timeout');
       const resTimeout = await prepareVoiceTrack({
         brief: { script_text: 'Timeout isolation test.', language: 'en', voice: 'af_heart' },
-        workDir: path.join(tmp, 'job-timeout'),
+        workDir: timeoutJobDir,
         runtime: { home, runtimeDir: path.join(home, 'runtime'), modelsDir: path.join(home, 'models') },
         kokoroFn: (opts) => synthesizeWithKokoroSubprocess({ ...opts, workerScript: hangScript, timeoutMs: 120 }),
         edgeTtsFn: async ({ outPath, voice, language }) => {
@@ -341,6 +370,15 @@ describe('F616 v1.0.9 P0: Stage 2 VoiceMutex Serialization & Out-of-Process Koko
       assert.equal(edgeFallbackCalls, 2);
       assert.equal(resTimeout.engine, 'edge_tts');
       assert.equal(resTimeout.fallbackFrom, 'kokoro');
+      assert.equal(existsSync(resTimeout.audioPath), true);
+      const edgeWavBytes = readFileSync(resTimeout.audioPath);
+      assert.equal(edgeWavBytes.subarray(0, 4).toString('ascii'), 'RIFF');
+      // Wait past the 220ms late-exit window so child.on('close') cleanup runs
+      await new Promise((r) => setTimeout(r, 380));
+      assert.equal(existsSync(resTimeout.audioPath), true, 'Late-dying Kokoro child close MUST NOT delete Edge-TTS fallback voice.wav');
+      assert.deepEqual(readFileSync(resTimeout.audioPath), edgeWavBytes, 'Edge-TTS fallback voice.wav bytes must remain intact');
+      const leftovers = readdirSync(timeoutJobDir).filter((f) => f.includes('.tmp.wav'));
+      assert.deepEqual(leftovers, [], 'No stale .tmp.wav files should remain after late child exit');
 
       // 3. AbortSignal (worker stop()) -> kills child immediately and throws WorkerInterruptedError WITHOUT Edge-TTS fallback
       const ac = new AbortController();
