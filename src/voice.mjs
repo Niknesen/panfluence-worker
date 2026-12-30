@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync , statSync} from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -1178,11 +1178,32 @@ export async function extractEditModeAudio({
  *  2. English Script Mode: Kokoro-82M ONNX primary -> automatic Edge-TTS fallback.
  *  3. Non-English Script Mode (or explicit *Neural voice): Edge-TTS neural voices directly.
  */
+function _normalizeServerWordTimings(wordsManifest) {
+  const raw = Array.isArray(wordsManifest?.words)
+    ? wordsManifest.words
+    : (Array.isArray(wordsManifest) ? wordsManifest : null);
+  if (!raw || raw.length === 0) return null;
+  const out = [];
+  for (const w of raw) {
+    if (!w || typeof w !== 'object') continue;
+    const word = String(w.word ?? w.w ?? '').trim();
+    if (!word) continue;
+    const start = Number(w.start);
+    const end = Number(w.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+    out.push({ word, start: Math.max(0, start), end: Math.max(Math.max(0, start), end) });
+  }
+  return out.length > 0 ? out : null;
+}
+
 export async function prepareVoiceTrack({
   brief = {},
   template = null,
   defaultVoice = null,
   gender = null,
+  voiceAudioUrl = null,
+  wordsManifest = null,
+  downloadVoiceFn = null,
   sourceAudioPath = null,
   workDir,
   runtime = {},
@@ -1206,6 +1227,48 @@ export async function prepareVoiceTrack({
   });
 
   const outWav = path.join(workDir, 'voice.wav');
+  const serverUrl = typeof voiceAudioUrl === 'string' && voiceAudioUrl.trim() ? voiceAudioUrl.trim() : null;
+  const serverWordTimings = _normalizeServerWordTimings(wordsManifest);
+
+  // F604 operator ElevenLabs hook: when the server provides a pre-synthesized voice_audio_url
+  // (e.g. Nick's ElevenLabs voice over pure HTTP API, $0 GCP GPU), download it and skip local Kokoro/Edge-TTS.
+  if (serverUrl && choice.engine !== 'edit_mode' && choice.engine !== 'none') {
+    const serverVoiceId = String(brief.voice || wordsManifest?.voice || 'server_voice').trim() || 'server_voice';
+    const serverLang = normalizeLanguage(brief.language || wordsManifest?.language || choice.language);
+    if (dryRun) {
+      if (typeof downloadVoiceFn === 'function') {
+        await downloadVoiceFn(serverUrl, outWav);
+      } else {
+        writeSilentWav(outWav, 0.5, 24000);
+      }
+      return {
+        engine: 'server_voice',
+        voiceId: serverVoiceId,
+        language: serverLang,
+        audioPath: outWav,
+        wordTimings: serverWordTimings,
+        wordsManifest: wordsManifest || null,
+        dryRun: true,
+      };
+    }
+    if (typeof downloadVoiceFn !== 'function') {
+      throw new Error('Server voice_audio_url provided without downloadVoiceFn');
+    }
+    log(`Voice: Downloading server-synthesized voice (${serverVoiceId})...`);
+    mkdirSync(path.dirname(outWav), { recursive: true });
+    await downloadVoiceFn(serverUrl, outWav);
+    if (!existsSync(outWav) || statSync(outWav).size === 0) {
+      throw new Error('Downloaded server voice audio file is missing or empty');
+    }
+    return {
+      engine: 'server_voice',
+      voiceId: serverVoiceId,
+      language: serverLang,
+      audioPath: outWav,
+      wordTimings: serverWordTimings,
+      wordsManifest: wordsManifest || null,
+    };
+  }
 
   if (dryRun) {
     if (choice.engine === 'edit_mode') {

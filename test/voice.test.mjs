@@ -577,3 +577,160 @@ test('F604: Male default fallback, provider prefix stripping, bundle.default_voi
     rmSync(tmp, { recursive: true, force: true });
   }
 });
+
+test('F604 v1.0.6: bundle.voice_audio_url downloads server voice + uses words_manifest and skips local Kokoro/Edge-TTS', async () => {
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-srv-voice-'));
+  let downloaded = null;
+  let kokoroCalled = 0;
+  let edgeCalled = 0;
+  try {
+    const manifest = {
+      provider: 'elevenlabs',
+      voice: 'elevenlabs:NickVoice1234',
+      language: 'en',
+      duration_s: 1.2,
+      words: [
+        { word: 'Panfluence', start: 0.0, end: 0.55 },
+        { word: 'rocks', start: 0.6, end: 1.1 },
+      ],
+    };
+    const res = await prepareVoiceTrack({
+      brief: { script_text: 'Panfluence rocks', language: 'en', voice: 'elevenlabs:NickVoice1234', narration_input: 'script_tts' },
+      voiceAudioUrl: '/v1/local-worker/jobs/job123/assets/voice%3Anarration?exp=999&sig=abc',
+      wordsManifest: manifest,
+      downloadVoiceFn: async (url, dest) => {
+        downloaded = { url, dest };
+        writeFileSync(dest, Buffer.from('RIFF....WAVEfmt '));
+      },
+      workDir: tmp,
+      kokoroFn: async () => { kokoroCalled += 1; throw new Error('should not call kokoro'); },
+      edgeTtsFn: async () => { edgeCalled += 1; throw new Error('should not call edge'); },
+    });
+    assert.equal(kokoroCalled, 0);
+    assert.equal(edgeCalled, 0);
+    assert.ok(downloaded && downloaded.url.includes('voice%3Anarration'));
+    assert.equal(res.engine, 'server_voice');
+    assert.equal(res.voiceId, 'elevenlabs:NickVoice1234');
+    assert.equal(res.audioPath, path.join(tmp, 'voice.wav'));
+    assert.equal(res.wordTimings.length, 2);
+    assert.equal(res.wordTimings[0].word, 'Panfluence');
+
+    // Edit Mode (recorded source audio, not script_tts) must NOT be overridden by voiceAudioUrl
+    const srcFile = path.join(tmp, 'take.mp4');
+    writeFileSync(srcFile, Buffer.from('fake-mp4'));
+    let editCalled = 0;
+    const editRes = await prepareVoiceTrack({
+      brief: { language: 'en' },
+      voiceAudioUrl: '/v1/local-worker/jobs/job123/assets/voice%3Anarration?exp=999&sig=abc',
+      downloadVoiceFn: async () => { throw new Error('must not download in edit mode'); },
+      sourceAudioPath: srcFile,
+      workDir: tmp,
+      extractAudioFn: async ({ outPath }) => {
+        editCalled += 1;
+        return { engine: 'edit_mode', voiceId: 'recorded_audio', audioPath: outPath };
+      },
+    });
+    assert.equal(editCalled, 1);
+    assert.equal(editRes.engine, 'edit_mode');
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+
+test('F604 v1.0.6: executeJob downloads bundle.voice_audio_url with leaseToken and forwards words_manifest to transcribeFn', async () => {
+  const { executeJob } = await import('../src/pipeline.mjs');
+  const workRoot = mkdtempSync(path.join(os.tmpdir(), 'pf-f604-pipe-'));
+  try {
+    const downloads = [];
+    let transcribeSeen = null;
+    const bundle = {
+      bundle_version: 2,
+      job_id: 'pipe_srv_voice_01',
+      lease_token: 'lease_tok_f604',
+      render_profile: { width: 1080, height: 1920, fps: 30 },
+      voice_audio_url: '/v1/local-worker/jobs/pipe_srv_voice_01/assets/voice:narration?exp=9999999999&sig=abc',
+      words_manifest: {
+        source: 'elevenlabs',
+        voice: 'elevenlabs:nickVoice123',
+        words: [
+          { word: 'Hello', start: 0.0, end: 0.35 },
+          { word: 'Mac', start: 0.4, end: 0.85 },
+        ],
+      },
+      brief: {
+        title: 'Server Voice Pipeline Test',
+        script_text: 'Hello Mac',
+        voice: 'elevenlabs:nickVoice123',
+        language: 'en',
+      },
+      assets: [],
+      template_assets: [],
+      audio_assets: [],
+    };
+    const fakeClient = {
+      async getBundle() { return bundle; },
+      async downloadFile(url, dest, opts) {
+        downloads.push({ url, dest, opts });
+        const { writeFileSync } = await import('node:fs');
+        writeFileSync(dest, Buffer.concat([Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\xc0\x5d\x00\x00\x80\xbb\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00', 'binary'), Buffer.alloc(64)]));
+      },
+      async reportProgress() {},
+      async getUploadUrls() {
+        return {
+          uploads: {
+            'reel.mp4': { object: 'jobs/pipe_srv_voice_01/final.mp4', url: 'https://example.invalid/up/final', content_type: 'video/mp4' },
+            'poster.jpg': { object: 'jobs/pipe_srv_voice_01/thumb.jpg', url: 'https://example.invalid/up/thumb', content_type: 'image/jpeg' },
+            'packaging.json': { object: 'jobs/pipe_srv_voice_01/packaging.json', url: 'https://example.invalid/up/pkg', content_type: 'application/json' },
+          },
+        };
+      },
+      async uploadFile() {},
+      async completeJob() { return { ok: true }; },
+      async failJob() {},
+    };
+    const res = await executeJob({
+      client: fakeClient,
+      claim: { job_id: 'pipe_srv_voice_01', lease_token: 'lease_tok_f604' },
+      runtime: { jobsDir: workRoot, modelsDir: workRoot },
+      hostInfo: { cpu_count: 4 },
+      dryRun: true,
+      transcribeFn: async (args) => {
+        transcribeSeen = args;
+        return {
+          manifest: { duration_s: 1.0, total_frames: 30, words: args.nativeWordTimings || [] },
+          wordsPath: null,
+        };
+      },
+      transientDelaysMs: [1],
+      maxTransientRetries: 0,
+      authorFn: async ({ workDir, voiceResult }) => {
+        const { writeFileSync } = await import('node:fs');
+        assert.equal(voiceResult.engine, 'server_voice');
+        const htmlPath = path.join(workDir, 'scene.html');
+        const pkgPath = path.join(workDir, 'packaging.json');
+        writeFileSync(htmlPath, '<html><body>ok</body></html>');
+        writeFileSync(pkgPath, JSON.stringify({ title: 'Test' }));
+        return { authoredBy: 'stub', htmlPath, pkgPath };
+      },
+      renderFn: async ({ outDir }) => {
+        const { writeFileSync } = await import('node:fs');
+        const mp4 = path.join(outDir, 'final.mp4');
+        const thumb = path.join(outDir, 'thumb.jpg');
+        writeFileSync(mp4, Buffer.from('ftypisom'));
+        writeFileSync(thumb, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+        return { reelPath: mp4, posterPath: thumb, durationS: 1.0, width: 1080, height: 1920, fps: 30, sizeBytes: 8 };
+      },
+    });
+    assert.equal(downloads.length, 1);
+    assert.equal(downloads[0].url, bundle.voice_audio_url);
+    assert.deepEqual(downloads[0].opts, { leaseToken: 'lease_tok_f604' });
+    assert.ok(transcribeSeen);
+    assert.equal(transcribeSeen.nativeWordTimings?.length, 2);
+    assert.equal(transcribeSeen.nativeWordTimings[0].word, 'Hello');
+    assert.equal(transcribeSeen.nativeWordTimings[1].word, 'Mac');
+    assert.ok(res);
+  } finally {
+    rmSync(workRoot, { recursive: true, force: true });
+  }
+});

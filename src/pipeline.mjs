@@ -815,6 +815,11 @@ export async function executeJob({
           template: bundle.template || null,
           defaultVoice: bundle.default_voice || bundle.brief?.default_voice || null,
           gender: bundle.default_gender || bundle.inferred_gender || bundle.brief?.default_gender || bundle.brief?.inferred_gender || null,
+          voiceAudioUrl: bundle.voice_audio_url || null,
+          wordsManifest: bundle.words_manifest || null,
+          downloadVoiceFn: bundle.voice_audio_url && client && typeof client.downloadFile === 'function'
+            ? (url, dest) => client.downloadFile(url, dest, { leaseToken })
+            : null,
           sourceAudioPath: sourceAsset ? sourceAsset.localPath : null,
           workDir,
           runtime,
