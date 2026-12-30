@@ -185,7 +185,11 @@ export function spawnTool(commandPath, args, options = {}) {
   const platform = options.platform || process.platform;
   const polite = Boolean(options.polite);
   const spec = buildSpawnSpec(commandPath, args, { platform, polite });
-  const useDetachedGroup = options.detached !== undefined ? Boolean(options.detached) : platform !== 'win32';
+  const inheritsStdio = options.stdio === 'inherit'
+    || (Array.isArray(options.stdio) && options.stdio.includes('inherit'));
+  const useDetachedGroup = options.detached !== undefined
+    ? Boolean(options.detached)
+    : (platform !== 'win32' && !inheritsStdio);
   const child = spawn(spec.command, spec.args, {
     cwd: options.cwd,
     env: options.env || process.env,
@@ -353,6 +357,7 @@ function defaultRunInteractiveCli(commandPath, args, { platform = process.platfo
         platform,
         env: sanitizeInteractiveChildEnv(env),
         stdio: 'inherit',
+        detached: false,
         windowsHide: false,
       });
       child.on('error', () => resolve(1));

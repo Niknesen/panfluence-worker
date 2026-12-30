@@ -11,6 +11,7 @@ import {
   abortErrorFromSignal,
   controlStatePath,
   linkAbortSignals,
+  spawnTool,
   workerLogPath,
 } from '../src/platform.mjs';
 import {
@@ -783,5 +784,35 @@ test('v1.1.3 R2: cancel during retry sleep cleans checkpoint, symlink clear refu
     assert.equal(released[0].jid, 'dddd6666dddd6666');
   } finally {
     rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('v1.1.3 R3: POSIX spawnTool does not detach stdio:inherit interactive children while non-inherit spawns get own process group', { skip: process.platform === 'win32' }, async () => {
+  const { execFileSync } = await import('node:child_process');
+  const getPgid = (pid) => Number(execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8' }).trim());
+  const parentPgid = getPgid(process.pid);
+
+  // 1) Interactive stdio:'inherit' child must remain in parent process group (no setsid / ENXIO /dev/tty regression)
+  const inheritChild = spawnTool(process.execPath, ['-e', 'setTimeout(() => {}, 5000)'], {
+    stdio: 'inherit',
+  });
+  try {
+    const inheritPgid = getPgid(inheritChild.pid);
+    assert.equal(inheritPgid, parentPgid, 'stdio:inherit child must stay in parent process group');
+  } finally {
+    try { inheritChild.kill('SIGKILL'); } catch {}
+    await new Promise((r) => inheritChild.once('close', r));
+  }
+
+  // 2) Default piped child on POSIX gets its own detached process group (pgid === pid) for clean -pid teardown
+  const pipedChild = spawnTool(process.execPath, ['-e', 'setTimeout(() => {}, 5000)']);
+  try {
+    const pipedPgid = getPgid(pipedChild.pid);
+    assert.equal(pipedPgid, pipedChild.pid, 'piped POSIX child must lead its own detached process group');
+  } finally {
+    try { process.kill(-pipedChild.pid, 'SIGKILL'); } catch {
+      try { pipedChild.kill('SIGKILL'); } catch {}
+    }
+    await new Promise((r) => pipedChild.once('close', r));
   }
 });

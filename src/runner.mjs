@@ -1414,7 +1414,7 @@ export class WorkerRunner {
             if (typeof this.client?.releaseJob === 'function') {
               await this.client.releaseJob(claim.job_id, {
                 leaseToken: claim.lease_token,
-                reason: this._forceUpdating ? 'force_update' : (this._restarting ? 'restart' : 'claims_paused'),
+                reason: this._forceUpdating ? 'force_update' : (this._restarting ? 'restart' : (this.claimsPaused ? 'claims_paused' : 'shutdown')),
               }).catch(() => {});
             }
             continue;
