@@ -584,6 +584,8 @@ test('Transient network drops retry heartbeat + PUT upload cleanly, and WorkerRu
       },
       pollMs: 10,
       maxBackoffMs: 50,
+      maxConcurrentJobs: 1,
+      maxConcurrentRenders: 1,
       once: false,
       dryRun: true,
       executeJobFn: async (args) => {

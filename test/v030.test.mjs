@@ -50,7 +50,7 @@ function tmpDir(prefix = 'pf-v030-') {
 
 describe('v0.3.0 CLI parsing & flags', () => {
   it('bumps worker version to 0.3.0 and supports management + foreground + max-renders flags', () => {
-    assert.equal(WORKER_VERSION, '1.0.6');
+    assert.equal(WORKER_VERSION, '1.0.7');
 
     const fg = parseArgs(['--foreground', '--token=pflw_test_token_123456', '--max-renders=2'], {});
     assert.equal(fg.foreground, true);
@@ -404,7 +404,7 @@ describe('v0.3.0 Auto-start plist, runner scripts, 1-click Desktop launcher, and
 });
 
 describe('v0.3.0 WorkerRunner RAM guard & heartbeat telemetry', () => {
-  it('blocks claiming 1st render when RAM >= 92% and reports max_concurrent_renders + background_service in heartbeat', async () => {
+  it('blocks claiming jobs on extreme OOM (RAM >= 95%) and reports max_concurrent_jobs + max_concurrent_renders + background_service in heartbeat', async () => {
     const root = tmpDir();
     try {
       const heartbeats = [];
@@ -442,32 +442,34 @@ describe('v0.3.0 WorkerRunner RAM guard & heartbeat telemetry', () => {
         home: root,
         readMemoryPressureFn: async () => ({
           totalBytes: 32 * GB,
-          availableBytes: 2 * GB,
-          usedBytes: 30 * GB,
-          usedRatio: 0.9375,
-          freeRatio: 0.0625,
+          availableBytes: 1 * GB,
+          usedBytes: 31 * GB,
+          usedRatio: 0.96875,
+          freeRatio: 0.03125,
           source: 'memory_pressure',
         }),
       });
 
       await runner.run();
-      assert.equal(claimCalls, 0, 'Must NOT claim a render when RAM >= 92%');
+      assert.equal(claimCalls, 0, 'Must NOT claim a job when RAM >= 95%');
       assert.ok(heartbeats.length >= 1);
+      assert.equal(heartbeats[0].max_concurrent_jobs, 3);
       assert.equal(heartbeats[0].max_concurrent_renders, 2);
       assert.equal(heartbeats[0].background_service, true);
-      assert.equal(heartbeats[0].ram_used_pct, 94);
+      assert.equal(heartbeats[0].ram_used_pct, 97);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
 
-  it('blocks 2nd concurrent render when RAM >= 80% and starts it immediately once RAM drops below 80%', async () => {
+  it('blocks 2nd concurrent Stage 4 render when RAM >= 80% while allowing authoring claim, then starts render once RAM < 80%', async () => {
     const root = tmpDir();
     try {
       let currentRam = 0.50;
-      const started = [];
+      const claimed = [];
+      const rendered = [];
       let releaseJob1;
-      const job1Started = new Promise((r) => { releaseJob1 = r; });
+      const job1Rendering = new Promise((r) => { releaseJob1 = r; });
       let finishJob1;
       const job1Gate = new Promise((r) => { finishJob1 = r; });
       let claimIdx = 0;
@@ -498,6 +500,7 @@ describe('v0.3.0 WorkerRunner RAM guard & heartbeat telemetry', () => {
           worker_version: WORKER_VERSION,
         },
         pollMs: 25,
+        renderRamPollMs: 20,
         home: root,
         readMemoryPressureFn: async () => ({
           totalBytes: 32 * GB,
@@ -507,31 +510,38 @@ describe('v0.3.0 WorkerRunner RAM guard & heartbeat telemetry', () => {
           freeRatio: 1 - currentRam,
           source: 'vm_stat',
         }),
-        executeJobFn: async ({ claim }) => {
-          started.push(claim.job_id);
-          if (claim.job_id === 'job_c1') {
-            currentRam = 0.85; // simulate heavy render pushing RAM above 80%
-            releaseJob1();
-            await job1Gate;
-          } else if (claim.job_id === 'job_c2') {
-            runner.stop('TEST_DONE');
+        executeJobFn: async ({ claim, renderSemaphore, signal }) => {
+          claimed.push(claim.job_id);
+          const release = await renderSemaphore.acquire({ jobId: claim.job_id, signal });
+          try {
+            rendered.push(claim.job_id);
+            if (claim.job_id === 'job_c1') {
+              currentRam = 0.85; // simulate heavy render pushing RAM above 80%
+              releaseJob1();
+              await job1Gate;
+            } else if (claim.job_id === 'job_c2') {
+              runner.stop('TEST_DONE');
+            }
+          } finally {
+            release();
           }
         },
       });
 
       const loop = runner.run();
-      await job1Started;
-      // Wait a couple poll ticks while RAM is 85% — job_c2 MUST NOT start yet
+      await job1Rendering;
+      // Wait a couple poll ticks while RAM is 85% — job_c2 may claim/author, but MUST NOT start Stage 4 render yet
       await new Promise((r) => setTimeout(r, 90));
-      assert.deepEqual(started, ['job_c1']);
+      assert.deepEqual(claimed, ['job_c1', 'job_c2']);
+      assert.deepEqual(rendered, ['job_c1']);
 
-      // Drop RAM below 80% — 2nd concurrent slot MUST now start while job_c1 is still running!
+      // Drop RAM below 80% — 2nd concurrent Stage 4 render MUST now start while job_c1 is still rendering!
       currentRam = 0.62;
       const deadline = Date.now() + 2000;
-      while (started.length < 2 && Date.now() < deadline) {
+      while (rendered.length < 2 && Date.now() < deadline) {
         await new Promise((r) => setTimeout(r, 20));
       }
-      assert.deepEqual(started, ['job_c1', 'job_c2']);
+      assert.deepEqual(rendered, ['job_c1', 'job_c2']);
       finishJob1();
       await loop;
     } finally {

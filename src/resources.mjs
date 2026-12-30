@@ -7,10 +7,13 @@ const execFileAsync = promisify(execFileCb);
 
 export const DEFAULT_MAX_RAM_USAGE_RATIO = 0.80;
 export const DEFAULT_FIRST_RENDER_RAM_RATIO = 0.92;
+export const DEFAULT_CLAIM_RAM_USAGE_RATIO = 0.95;
 export const MIN_RAM_PCT = 50;
 export const MAX_RAM_PCT = 98;
 export const MIN_CONCURRENT_RENDERS = 1;
 export const MAX_CONCURRENT_RENDERS = 4;
+export const MIN_CONCURRENT_JOBS = 1;
+export const MAX_CONCURRENT_JOBS = 6;
 
 /**
  * RAM-aware local render concurrency safety cap (prevents laptop freeze/OOM):
@@ -34,6 +37,57 @@ export function computeMaxConcurrentRenders({
   if (cpus > 0 && cpus <= 4) return 1;
   if (ramGb >= 24) return 2;
   return 1;
+}
+
+/**
+ * Concurrency cap for claimed jobs running lightweight stages (bundle/voice/author/upload):
+ *  - >= 12 GB RAM and >= 4 CPU cores -> 3 parallel authoring jobs
+ *  - 8-11 GB RAM (or 3 CPU cores with >= 8 GB RAM) -> 2 parallel authoring jobs
+ *  - < 8 GB RAM or <= 2 CPU cores -> 1 job
+ *  - Optional --max-jobs=N override (clamped to 1..6), always raised to at least minJobs
+ *    (e.g., maxConcurrentRenders so --max-renders=N always works intuitively).
+ */
+export function computeMaxConcurrentJobs({
+  totalMemBytes = os.totalmem(),
+  cpuCount = os.cpus().length,
+  override = null,
+  minJobs = MIN_CONCURRENT_JOBS,
+} = {}) {
+  const rawMin = Number(minJobs);
+  const floor = Number.isInteger(rawMin)
+    ? Math.max(MIN_CONCURRENT_JOBS, Math.min(MAX_CONCURRENT_JOBS, rawMin))
+    : MIN_CONCURRENT_JOBS;
+  if (override !== null && override !== undefined && override !== '') {
+    const n = Number(override);
+    if (Number.isInteger(n) && n >= MIN_CONCURRENT_JOBS && n <= MAX_CONCURRENT_JOBS) {
+      return Math.min(MAX_CONCURRENT_JOBS, Math.max(n, floor));
+    }
+  }
+  const ramGb = Number(totalMemBytes || 0) / (1024 ** 3);
+  const cpus = Number(cpuCount || 0);
+  let autoJobs;
+  if (ramGb < 8 || (cpus > 0 && cpus <= 2)) {
+    autoJobs = 1;
+  } else if (ramGb >= 12 && (cpus === 0 || cpus >= 4)) {
+    autoJobs = 3;
+  } else {
+    autoJobs = 2;
+  }
+  return Math.min(MAX_CONCURRENT_JOBS, Math.max(autoJobs, floor));
+}
+
+export function formatConcurrencySummary({
+  maxConcurrentJobs = 3,
+  maxConcurrentRenders = 1,
+  maxRamPct = null,
+} = {}) {
+  const jobs = Math.max(1, Number(maxConcurrentJobs) || 1);
+  const renders = Math.max(1, Number(maxConcurrentRenders) || 1);
+  const renderLabel = renders === 1 ? 'render' : 'renders';
+  const ramLabel = maxRamPct !== null && maxRamPct !== undefined
+    ? `${maxRamPct}% RAM guard active`
+    : 'RAM guard active';
+  return `${jobs} authoring / ${renders} ${renderLabel} at a time (${ramLabel})`;
 }
 
 /**
@@ -259,6 +313,276 @@ export function canStartRenderSlot({
     usedRatio,
     maxRamUsageRatio: effectiveMaxRamRatio,
   };
+}
+
+/**
+ * Lightweight authoring/job claim guard:
+ *  - Allows claiming up to maxConcurrentJobs in parallel for Stage 1-3 (bundle/voice/author).
+ *  - Only blocks on extreme OOM pressure (>= 95% by default); strict 92%/80% RAM guarding
+ *    is enforced right at the Stage 4 Chromium+FFmpeg render semaphore.
+ */
+export function canClaimJobSlot({
+  activeCount = 0,
+  maxConcurrentJobs = 3,
+  memoryPressure = null,
+  maxRamUsageRatio = DEFAULT_CLAIM_RAM_USAGE_RATIO,
+} = {}) {
+  const active = Math.max(0, Number(activeCount || 0));
+  const cap = Math.max(1, Number(maxConcurrentJobs || 1));
+  const usedRatio = memoryPressure && Number.isFinite(memoryPressure.usedRatio) ? memoryPressure.usedRatio : 0;
+  const effectiveMaxRamRatio = Number.isFinite(maxRamUsageRatio)
+    ? clampRatio(maxRamUsageRatio)
+    : DEFAULT_CLAIM_RAM_USAGE_RATIO;
+
+  if (active >= cap) {
+    return {
+      allowed: false,
+      reason: 'concurrency_cap',
+      activeCount: active,
+      maxConcurrentJobs: cap,
+      usedRatio,
+      maxRamUsageRatio: effectiveMaxRamRatio,
+    };
+  }
+
+  if (memoryPressure && Number.isFinite(memoryPressure.usedRatio) && memoryPressure.usedRatio >= effectiveMaxRamRatio) {
+    return {
+      allowed: false,
+      reason: 'ram_ceiling',
+      activeCount: active,
+      maxConcurrentJobs: cap,
+      usedRatio,
+      maxRamUsageRatio: effectiveMaxRamRatio,
+    };
+  }
+
+  return {
+    allowed: true,
+    reason: null,
+    activeCount: active,
+    maxConcurrentJobs: cap,
+    usedRatio,
+    maxRamUsageRatio: effectiveMaxRamRatio,
+  };
+}
+
+/**
+ * RAM-aware async FIFO semaphore for heavy Stage 4 Chromium+FFmpeg renders.
+ * Serializes / caps Stage 4 renders to maxConcurrentRenders while checking the
+ * split 92% (1st render) / 80% (2nd+ render) RAM ceiling immediately before granting
+ * each permit, and rejects waiters immediately on AbortSignal.
+ */
+export class RenderSemaphore {
+  constructor({
+    maxConcurrentRenders = 1,
+    readMemoryPressureFn = readMemoryPressure,
+    maxRamUsageRatio = DEFAULT_MAX_RAM_USAGE_RATIO,
+    firstRenderRamUsageRatio = undefined,
+    ramPollMs = 2_000,
+    log = () => {},
+  } = {}) {
+    this.maxConcurrentRenders = Math.max(1, Number(maxConcurrentRenders) || 1);
+    this.readMemoryPressureFn = readMemoryPressureFn;
+    this.maxRamUsageRatio = maxRamUsageRatio;
+    this.firstRenderRamUsageRatio = firstRenderRamUsageRatio;
+    this.ramPollMs = Math.max(10, Number(ramPollMs) || 2_000);
+    this.log = log;
+    this._activeCount = 0;
+    this._queue = [];
+    this._draining = false;
+    this._drainPending = false;
+    this._ramRetryTimer = null;
+    this._lastRamLogAt = 0;
+  }
+
+  get activeCount() {
+    return this._activeCount;
+  }
+
+  get queueLength() {
+    return this._queue.length;
+  }
+
+  _makeAbortError(createAbortError, msg = 'Stage 4 render wait aborted by worker shutdown') {
+    if (typeof createAbortError === 'function') {
+      return createAbortError(msg);
+    }
+    const err = new Error(msg);
+    err.name = 'WorkerInterruptedError';
+    err.interrupted = true;
+    return err;
+  }
+
+  _clearRamTimer() {
+    if (this._ramRetryTimer) {
+      clearTimeout(this._ramRetryTimer);
+      this._ramRetryTimer = null;
+    }
+  }
+
+  _scheduleRamRetry() {
+    if (this._ramRetryTimer || this._queue.length === 0) return;
+    this._ramRetryTimer = setTimeout(() => {
+      this._ramRetryTimer = null;
+      void this._drain();
+    }, this.ramPollMs);
+  }
+
+  _rejectWaiter(waiter, msg = 'Stage 4 render wait aborted by worker shutdown') {
+    if (waiter.settled) return;
+    waiter.settled = true;
+    if (waiter.signal && waiter.onAbort) {
+      waiter.signal.removeEventListener('abort', waiter.onAbort);
+    }
+    waiter.reject(this._makeAbortError(waiter.createAbortError, msg));
+  }
+
+  _notifyWaiting(info) {
+    for (const waiter of this._queue) {
+      if (!waiter.settled && !waiter.notifiedWait && typeof waiter.onWait === 'function') {
+        waiter.notifiedWait = true;
+        try {
+          waiter.onWait(info);
+        } catch {
+          // non-fatal waiter callback
+        }
+      }
+    }
+  }
+
+  acquire({ jobId = '', signal = null, onWait = null, createAbortError = null } = {}) {
+    if (signal?.aborted) {
+      return Promise.reject(this._makeAbortError(createAbortError));
+    }
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        jobId,
+        resolve,
+        reject,
+        signal,
+        onWait,
+        createAbortError,
+        settled: false,
+        notifiedWait: false,
+        onAbort: null,
+      };
+      if (signal) {
+        waiter.onAbort = () => {
+          const idx = this._queue.indexOf(waiter);
+          if (idx !== -1) this._queue.splice(idx, 1);
+          if (this._queue.length === 0) this._clearRamTimer();
+          this._rejectWaiter(waiter);
+        };
+        signal.addEventListener('abort', waiter.onAbort, { once: true });
+      }
+      this._queue.push(waiter);
+      void this._drain();
+    });
+  }
+
+  async _drain() {
+    if (this._draining) {
+      this._drainPending = true;
+      return;
+    }
+    this._draining = true;
+    try {
+      do {
+        this._drainPending = false;
+        this._clearRamTimer();
+        while (this._queue.length > 0) {
+          while (this._queue.length > 0 && (this._queue[0].settled || this._queue[0].signal?.aborted)) {
+            const stale = this._queue.shift();
+            if (!stale.settled) this._rejectWaiter(stale);
+          }
+          if (this._queue.length === 0) break;
+          if (this._activeCount >= this.maxConcurrentRenders) {
+            this._notifyWaiting({
+              reason: 'concurrency_cap',
+              activeCount: this._activeCount,
+              maxConcurrentRenders: this.maxConcurrentRenders,
+              queueLength: this._queue.length,
+              usedRatio: 0,
+              maxRamUsageRatio: this.maxRamUsageRatio,
+            });
+            break;
+          }
+
+          const mem = await this.readMemoryPressureFn().catch(() => null);
+          while (this._queue.length > 0 && (this._queue[0].settled || this._queue[0].signal?.aborted)) {
+            const stale = this._queue.shift();
+            if (!stale.settled) this._rejectWaiter(stale);
+          }
+          if (this._queue.length === 0) break;
+          if (this._activeCount >= this.maxConcurrentRenders) {
+            this._notifyWaiting({
+              reason: 'concurrency_cap',
+              activeCount: this._activeCount,
+              maxConcurrentRenders: this.maxConcurrentRenders,
+              queueLength: this._queue.length,
+              usedRatio: mem?.usedRatio ?? 0,
+              maxRamUsageRatio: this.maxRamUsageRatio,
+            });
+            break;
+          }
+
+          const slot = canStartRenderSlot({
+            activeCount: this._activeCount,
+            maxConcurrentRenders: this.maxConcurrentRenders,
+            memoryPressure: mem,
+            maxRamUsageRatio: this.maxRamUsageRatio,
+            firstRenderRamUsageRatio: this.firstRenderRamUsageRatio,
+          });
+          if (!slot.allowed) {
+            this._notifyWaiting({
+              reason: slot.reason,
+              activeCount: this._activeCount,
+              maxConcurrentRenders: this.maxConcurrentRenders,
+              queueLength: this._queue.length,
+              usedRatio: slot.usedRatio,
+              maxRamUsageRatio: slot.maxRamUsageRatio,
+            });
+            if (slot.reason === 'ram_ceiling') {
+              const now = Date.now();
+              if (now - this._lastRamLogAt >= 15_000) {
+                this._lastRamLogAt = now;
+                const pct = Math.round(slot.usedRatio * 100);
+                const capPct = Math.round(slot.maxRamUsageRatio * 100);
+                this.log(`Memory at ${pct}% (>= ${capPct}% safety ceiling; activeRenders=${this._activeCount}/${this.maxConcurrentRenders}); waiting for RAM headroom before starting Stage 4 render.`);
+              }
+              this._scheduleRamRetry();
+            }
+            break;
+          }
+
+          const next = this._queue.shift();
+          next.settled = true;
+          if (next.signal && next.onAbort) {
+            next.signal.removeEventListener('abort', next.onAbort);
+          }
+          this._activeCount += 1;
+          let released = false;
+          const release = () => {
+            if (released) return;
+            released = true;
+            this._activeCount = Math.max(0, this._activeCount - 1);
+            void this._drain();
+          };
+          next.resolve(release);
+        }
+      } while (this._drainPending);
+    } finally {
+      this._draining = false;
+    }
+  }
+
+  destroy() {
+    this._clearRamTimer();
+    while (this._queue.length > 0) {
+      const waiter = this._queue.shift();
+      this._rejectWaiter(waiter);
+    }
+  }
 }
 
 /**

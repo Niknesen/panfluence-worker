@@ -5,15 +5,19 @@ import {
   isLeaseExpiredError,
   WorkerApiError,
 } from './client.mjs';
+import { getAiAuthHealthSnapshot } from './director.mjs';
 import { executeJob, isResumableJobError, WorkerInterruptedError } from './pipeline.mjs';
 import { heartbeatFilePath, panfluenceHome, pidFilePath } from './platform.mjs';
 import {
-  canStartRenderSlot,
+  canClaimJobSlot,
   computeFfmpegThreads,
+  computeMaxConcurrentJobs,
   computeMaxConcurrentRenders,
+  DEFAULT_CLAIM_RAM_USAGE_RATIO,
   DEFAULT_FIRST_RENDER_RAM_RATIO,
   DEFAULT_MAX_RAM_USAGE_RATIO,
   readMemoryPressure,
+  RenderSemaphore,
 } from './resources.mjs';
 
 export const DEFAULT_BOOTSTRAP_HEARTBEAT_MS = 30_000;
@@ -29,6 +33,7 @@ export async function runWithBootstrapHeartbeat({
   client,
   hostInfo,
   leaseTtlS = 180,
+  maxConcurrentJobs = null,
   maxConcurrentRenders = 1,
   backgroundService = false,
   home = null,
@@ -37,6 +42,12 @@ export async function runWithBootstrapHeartbeat({
   log = () => {},
   task,
 }) {
+  const resolvedMaxJobs = computeMaxConcurrentJobs({
+    totalMemBytes: hostInfo?.ram_gb ? hostInfo.ram_gb * (1024 ** 3) : undefined,
+    cpuCount: hostInfo?.cpu_count || undefined,
+    override: maxConcurrentJobs,
+    minJobs: maxConcurrentRenders,
+  });
   let stopped = false;
   let sending = false;
 
@@ -46,6 +57,7 @@ export async function runWithBootstrapHeartbeat({
     try {
       const memoryPressure = await readMemoryPressureFn().catch(() => null);
       if (stopped) return;
+      const aiHealth = getAiAuthHealthSnapshot({ hostInfo });
       const payload = {
         machine_id: hostInfo.machine_id,
         hostname: hostInfo.hostname,
@@ -62,9 +74,13 @@ export async function runWithBootstrapHeartbeat({
         active_job_id: null,
         lease_token: null,
         lease_ttl_s: leaseTtlS,
+        max_concurrent_jobs: resolvedMaxJobs,
         max_concurrent_renders: maxConcurrentRenders,
         background_service: Boolean(backgroundService),
         active_jobs: 0,
+        active_renders: 0,
+        active_job_ids: [],
+        ...aiHealth,
         ...(memoryPressure && Number.isFinite(memoryPressure.usedRatio)
           ? { ram_used_pct: Math.round(memoryPressure.usedRatio * 100) }
           : {}),
@@ -78,9 +94,12 @@ export async function runWithBootstrapHeartbeat({
             pid: process.pid,
             worker_version: hostInfo.worker_version,
             machine_id: hostInfo.machine_id,
+            max_concurrent_jobs: resolvedMaxJobs,
             max_concurrent_renders: maxConcurrentRenders,
             background_service: Boolean(backgroundService),
             active_jobs: 0,
+            active_renders: 0,
+            ...aiHealth,
             ...(memoryPressure && Number.isFinite(memoryPressure.usedRatio)
               ? { ram_used_pct: Math.round(memoryPressure.usedRatio * 100) }
               : {}),
@@ -128,9 +147,12 @@ export class WorkerRunner {
     leaseTtlS = 180,
     once = false,
     dryRun = false,
+    maxConcurrentJobs = null,
     maxConcurrentRenders = null,
     maxRamUsageRatio = DEFAULT_MAX_RAM_USAGE_RATIO,
     firstRenderRamUsageRatio = undefined,
+    claimRamUsageRatio = undefined,
+    renderRamPollMs = 2_000,
     backgroundService = process.env.PANFLUENCE_BACKGROUND_SERVICE === '1',
     home = null,
     ffmpegThreads = null,
@@ -153,10 +175,19 @@ export class WorkerRunner {
       cpuCount: hostInfo?.cpu_count || undefined,
       override: maxConcurrentRenders,
     });
+    this.maxConcurrentJobs = computeMaxConcurrentJobs({
+      totalMemBytes: hostInfo?.ram_gb ? hostInfo.ram_gb * (1024 ** 3) : undefined,
+      cpuCount: hostInfo?.cpu_count || undefined,
+      override: maxConcurrentJobs,
+      minJobs: this.maxConcurrentRenders,
+    });
     this.maxRamUsageRatio = maxRamUsageRatio;
     this.firstRenderRamUsageRatio = firstRenderRamUsageRatio !== undefined
       ? firstRenderRamUsageRatio
       : (maxRamUsageRatio === DEFAULT_MAX_RAM_USAGE_RATIO ? DEFAULT_FIRST_RENDER_RAM_RATIO : maxRamUsageRatio);
+    this.claimRamUsageRatio = claimRamUsageRatio !== undefined
+      ? claimRamUsageRatio
+      : Math.max(DEFAULT_CLAIM_RAM_USAGE_RATIO, this.firstRenderRamUsageRatio);
     this.backgroundService = Boolean(backgroundService);
     this.home = home || runtime?.home || panfluenceHome();
     this.ffmpegThreads = ffmpegThreads || computeFfmpegThreads(hostInfo?.cpu_count || undefined);
@@ -176,6 +207,14 @@ export class WorkerRunner {
     this._resumableDelayUntil = 0;
     this._deterministicBackoffByJob = new Map();
     this._abortController = new AbortController();
+    this.renderSemaphore = new RenderSemaphore({
+      maxConcurrentRenders: this.maxConcurrentRenders,
+      readMemoryPressureFn: this.readMemoryPressureFn,
+      maxRamUsageRatio: this.maxRamUsageRatio,
+      firstRenderRamUsageRatio: this.firstRenderRamUsageRatio,
+      ramPollMs: renderRamPollMs,
+      log: this.log,
+    });
   }
 
   stop(signal = 'SIGTERM') {
@@ -241,6 +280,7 @@ export class WorkerRunner {
   }
 
   _heartbeatPayload(active = null, memoryPressure = null) {
+    const aiHealth = getAiAuthHealthSnapshot({ hostInfo: this.hostInfo });
     return {
       machine_id: this.hostInfo.machine_id,
       hostname: this.hostInfo.hostname,
@@ -255,11 +295,15 @@ export class WorkerRunner {
       codex_version: this.hostInfo.codex_version,
       worker_version: this.hostInfo.worker_version,
       active_job_id: active ? active.job_id : null,
+      active_job_ids: [...this._activeJobs.keys()],
       lease_token: active ? active.lease_token : null,
       lease_ttl_s: this.leaseTtlS,
+      max_concurrent_jobs: this.maxConcurrentJobs,
       max_concurrent_renders: this.maxConcurrentRenders,
       background_service: this.backgroundService,
       active_jobs: this._activeJobs.size,
+      active_renders: this.renderSemaphore.activeCount,
+      ...aiHealth,
       ...(memoryPressure && Number.isFinite(memoryPressure.usedRatio)
         ? { ram_used_pct: Math.round(memoryPressure.usedRatio * 100) }
         : {}),
@@ -268,15 +312,19 @@ export class WorkerRunner {
 
   _recordHeartbeatFile(memoryPressure = null) {
     try {
+      const aiHealth = getAiAuthHealthSnapshot({ hostInfo: this.hostInfo });
       const payload = {
         ok: true,
         at: new Date().toISOString(),
         pid: process.pid,
         worker_version: this.hostInfo.worker_version,
         machine_id: this.hostInfo.machine_id,
+        max_concurrent_jobs: this.maxConcurrentJobs,
         max_concurrent_renders: this.maxConcurrentRenders,
         background_service: this.backgroundService,
         active_jobs: this._activeJobs.size,
+        active_renders: this.renderSemaphore.activeCount,
+        ...aiHealth,
         ...(memoryPressure && Number.isFinite(memoryPressure.usedRatio)
           ? { ram_used_pct: Math.round(memoryPressure.usedRatio * 100) }
           : {}),
@@ -307,6 +355,12 @@ export class WorkerRunner {
             }
           })
           .catch((err) => {
+            if (err instanceof WorkerApiError && err.fatal) {
+              if (!this._fatalErr) this._fatalErr = err;
+              this.stopping = true;
+              try { this._abortController.abort(); } catch {}
+              this._wake();
+            }
             this.log(`Lease heartbeat warning: ${err.message}`);
           });
       }
@@ -408,6 +462,7 @@ export class WorkerRunner {
           hostInfo: this.hostInfo,
           dryRun: this.dryRun,
           ffmpegThreads: this.ffmpegThreads,
+          renderSemaphore: this.renderSemaphore,
           signal: this._abortController.signal,
           log: this.log,
         });
@@ -509,12 +564,11 @@ export class WorkerRunner {
           }
 
           const mem = await this.readMemoryPressureFn().catch(() => null);
-          const slot = canStartRenderSlot({
+          const slot = canClaimJobSlot({
             activeCount: this._activeJobs.size,
-            maxConcurrentRenders: this.maxConcurrentRenders,
+            maxConcurrentJobs: this.maxConcurrentJobs,
             memoryPressure: mem,
-            maxRamUsageRatio: this.maxRamUsageRatio,
-            firstRenderRamUsageRatio: this.firstRenderRamUsageRatio,
+            maxRamUsageRatio: this.claimRamUsageRatio,
           });
 
           if (!slot.allowed) {
@@ -524,7 +578,7 @@ export class WorkerRunner {
                 this._lastRamLogAt = now;
                 const pct = Math.round(slot.usedRatio * 100);
                 const capPct = Math.round(slot.maxRamUsageRatio * 100);
-                this.log(`Memory at ${pct}% (>= ${capPct}% safety ceiling; active=${slot.activeCount}/${slot.maxConcurrentRenders}); leaving RAM headroom before claiming next render.`);
+                this.log(`Memory at ${pct}% (>= ${capPct}% OOM safety ceiling; active=${slot.activeCount}/${slot.maxConcurrentJobs}); leaving RAM headroom before claiming next job.`);
               }
             }
             if (this.once && this._activeJobs.size === 0) break;
@@ -554,13 +608,17 @@ export class WorkerRunner {
             continue;
           }
 
+          if (this._activeJobs.has(claim.job_id)) {
+            await this._sleep(this.pollMs);
+            continue;
+          }
           backoffMs = this.pollMs;
           const jobPromise = this._launchClaim(claim);
           if (this.once) {
             await jobPromise;
             break;
           }
-          if (this._activeJobs.size >= this.maxConcurrentRenders) {
+          if (this._activeJobs.size >= this.maxConcurrentJobs) {
             await this._sleep(this.pollMs);
           }
         } catch (err) {
@@ -588,6 +646,7 @@ export class WorkerRunner {
       }
     } finally {
       try { this._abortController.abort(); } catch {}
+      try { this.renderSemaphore.destroy(); } catch {}
       this._stopLeaseHeartbeat();
       this._cleanupPidFile();
     }

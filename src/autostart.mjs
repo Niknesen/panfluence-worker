@@ -17,7 +17,17 @@ import { promisify } from 'node:util';
 import { atomicWriteFile, listResumableJobIds } from './checkpoint.mjs';
 import { DEFAULT_API_URL, DEFAULT_LEASE_TTL_S, DEFAULT_POLL_MS, redactToken } from './cli.mjs';
 import { heartbeatFilePath, jobsDir, panfluenceHome, pidFilePath, workerLogPath } from './platform.mjs';
-import { computeMaxConcurrentRenders, MAX_CONCURRENT_RENDERS, MAX_RAM_PCT, MIN_CONCURRENT_RENDERS, MIN_RAM_PCT } from './resources.mjs';
+import {
+  computeMaxConcurrentJobs,
+  computeMaxConcurrentRenders,
+  formatConcurrencySummary,
+  MAX_CONCURRENT_JOBS,
+  MAX_CONCURRENT_RENDERS,
+  MAX_RAM_PCT,
+  MIN_CONCURRENT_JOBS,
+  MIN_CONCURRENT_RENDERS,
+  MIN_RAM_PCT,
+} from './resources.mjs';
 
 const execFileAsync = promisify(execFileCb);
 
@@ -131,6 +141,10 @@ export function readWorkerConfig({ home = panfluenceHome(), filePath = null } = 
     const raw = JSON.parse(readFileSync(target, 'utf8'));
     if (!raw || typeof raw !== 'object') return null;
     if (typeof raw.token !== 'string' || !raw.token.trim()) return null;
+    const rawMaxJobs = raw.maxJobs !== undefined && raw.maxJobs !== null ? Number(raw.maxJobs) : null;
+    const maxJobs = Number.isInteger(rawMaxJobs) && rawMaxJobs >= MIN_CONCURRENT_JOBS && rawMaxJobs <= MAX_CONCURRENT_JOBS
+      ? rawMaxJobs
+      : null;
     const rawMaxRenders = raw.maxRenders !== undefined && raw.maxRenders !== null ? Number(raw.maxRenders) : null;
     const maxRenders = Number.isInteger(rawMaxRenders) && rawMaxRenders >= MIN_CONCURRENT_RENDERS && rawMaxRenders <= MAX_CONCURRENT_RENDERS
       ? rawMaxRenders
@@ -146,6 +160,7 @@ export function readWorkerConfig({ home = panfluenceHome(), filePath = null } = 
       machineName: typeof raw.machineName === 'string' ? raw.machineName.trim() : '',
       pollMs: Number.isFinite(Number(raw.pollMs)) ? Number(raw.pollMs) : DEFAULT_POLL_MS,
       leaseTtlS: Number.isFinite(Number(raw.leaseTtlS)) ? Number(raw.leaseTtlS) : DEFAULT_LEASE_TTL_S,
+      maxJobs,
       maxRenders,
       maxRamPct,
       bootstrap: raw.bootstrap !== false,
@@ -163,6 +178,7 @@ export function saveWorkerConfig(
     machineName = '',
     pollMs = DEFAULT_POLL_MS,
     leaseTtlS = DEFAULT_LEASE_TTL_S,
+    maxJobs = null,
     maxRenders = null,
     maxRamPct = null,
     bootstrap = true,
@@ -184,7 +200,14 @@ export function saveWorkerConfig(
   if (platform !== 'win32') {
     try { chmodSync(dir, 0o700); } catch {}
   }
-  const cleanMaxRenders = Number.isInteger(Number(maxRenders))
+  const cleanMaxJobs = maxJobs !== null && maxJobs !== undefined && maxJobs !== ''
+    && Number.isInteger(Number(maxJobs))
+    && Number(maxJobs) >= MIN_CONCURRENT_JOBS
+    && Number(maxJobs) <= MAX_CONCURRENT_JOBS
+    ? Number(maxJobs)
+    : null;
+  const cleanMaxRenders = maxRenders !== null && maxRenders !== undefined && maxRenders !== ''
+    && Number.isInteger(Number(maxRenders))
     && Number(maxRenders) >= MIN_CONCURRENT_RENDERS
     && Number(maxRenders) <= MAX_CONCURRENT_RENDERS
     ? Number(maxRenders)
@@ -202,6 +225,7 @@ export function saveWorkerConfig(
     machineName: String(machineName || '').trim().slice(0, 120),
     pollMs: Number.isFinite(Number(pollMs)) ? Number(pollMs) : DEFAULT_POLL_MS,
     leaseTtlS: Number.isFinite(Number(leaseTtlS)) ? Number(leaseTtlS) : DEFAULT_LEASE_TTL_S,
+    ...(cleanMaxJobs !== null ? { maxJobs: cleanMaxJobs } : {}),
     ...(cleanMaxRenders !== null ? { maxRenders: cleanMaxRenders } : {}),
     ...(cleanMaxRamPct !== null ? { maxRamPct: cleanMaxRamPct } : {}),
     bootstrap: Boolean(bootstrap),
@@ -631,6 +655,7 @@ export async function installAutoStart({
   machineName = '',
   pollMs = DEFAULT_POLL_MS,
   leaseTtlS = DEFAULT_LEASE_TTL_S,
+  maxJobs = null,
   maxRenders = null,
   maxRamPct = null,
   bootstrap = true,
@@ -649,7 +674,7 @@ export async function installAutoStart({
   uid = getUidString(),
 } = {}) {
   const saved = saveWorkerConfig(
-    { token, apiUrl, machineName, pollMs, leaseTtlS, maxRenders, maxRamPct, bootstrap },
+    { token, apiUrl, machineName, pollMs, leaseTtlS, maxJobs, maxRenders, maxRamPct, bootstrap },
     { home, filePath: configPath, platform },
   );
   const logFile = workerLogPath(home);
@@ -665,6 +690,7 @@ export async function installAutoStart({
 
   const extraArgs = [];
   if (bootstrap === false) extraArgs.push('--no-bootstrap');
+  if (saved.config.maxJobs !== undefined) extraArgs.push(`--max-jobs=${saved.config.maxJobs}`);
   if (saved.config.maxRenders !== undefined) extraArgs.push(`--max-renders=${saved.config.maxRenders}`);
   if (saved.config.maxRamPct !== undefined) extraArgs.push(`--max-ram-pct=${saved.config.maxRamPct}`);
 
@@ -1032,6 +1058,7 @@ export async function restartAutoStart({
     machineName: cfg.machineName,
     pollMs: cfg.pollMs,
     leaseTtlS: cfg.leaseTtlS,
+    maxJobs: cfg.maxJobs,
     maxRenders: cfg.maxRenders,
     maxRamPct: cfg.maxRamPct,
     bootstrap: cfg.bootstrap,
@@ -1216,6 +1243,15 @@ export async function getAutoStartStatus({
   }
 
   const maxConcurrentRenders = computeMaxConcurrentRenders({ override: cfg?.maxRenders ?? null });
+  const maxConcurrentJobs = computeMaxConcurrentJobs({
+    override: cfg?.maxJobs ?? null,
+    minJobs: maxConcurrentRenders,
+  });
+  const parallelJobs = formatConcurrencySummary({
+    maxConcurrentJobs,
+    maxConcurrentRenders,
+    maxRamPct: cfg?.maxRamPct ?? null,
+  });
 
   return {
     platform,
@@ -1231,7 +1267,9 @@ export async function getAutoStartStatus({
     apiUrl: cfg?.apiUrl || null,
     machineName: cfg?.machineName || null,
     tokenRedacted: cfg ? redactToken(cfg.token) : null,
+    maxConcurrentJobs,
     maxConcurrentRenders,
+    parallelJobs,
     lastHeartbeat,
     resumableJobs,
   };

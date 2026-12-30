@@ -12,12 +12,15 @@ import {
 import { ensureRuntime } from '../src/bootstrap.mjs';
 import { parseArgs, redactToken, usageText, WORKER_VERSION } from '../src/cli.mjs';
 import { LocalWorkerClient } from '../src/client.mjs';
-import { collectHostInfo, panfluenceHome } from '../src/platform.mjs';
+import { getAiAuthHealthSnapshot } from '../src/director.mjs';
+import { collectHostInfo, ensureInteractiveAiAuth, panfluenceHome } from '../src/platform.mjs';
 import {
   computeFfmpegThreads,
+  computeMaxConcurrentJobs,
   computeMaxConcurrentRenders,
   DEFAULT_FIRST_RENDER_RAM_RATIO,
   DEFAULT_MAX_RAM_USAGE_RATIO,
+  formatConcurrencySummary,
 } from '../src/resources.mjs';
 import { runWithBootstrapHeartbeat, WorkerRunner } from '../src/runner.mjs';
 
@@ -39,8 +42,8 @@ async function runBackgroundSetup(opts, explicitCfgPath) {
   const home = panfluenceHome();
   log(`Setting up Panfluence Worker v${WORKER_VERSION} in background mode (token=${redactToken(opts.token)}, api=${opts.apiUrl})...`);
 
-  // Verify token & connectivity immediately before installing auto-start so a typo fails fast.
-  const hostInfo = await collectHostInfo({ home });
+  // Verify token & connectivity immediately before interactive AI login or installing auto-start so a typo fails fast.
+  const hostInfo = await collectHostInfo({ home, probeAuth: true });
   if (opts.machineName) {
     hostInfo.hostname = opts.machineName.slice(0, 120);
   }
@@ -49,32 +52,47 @@ async function runBackgroundSetup(opts, explicitCfgPath) {
     cpuCount: os.cpus().length,
     override: opts.maxRenders,
   });
+  const maxConcurrentJobs = computeMaxConcurrentJobs({
+    totalMemBytes: os.totalmem(),
+    cpuCount: os.cpus().length,
+    override: opts.maxJobs,
+    minJobs: maxConcurrentRenders,
+  });
+
+  const buildSetupHeartbeat = () => ({
+    machine_id: hostInfo.machine_id,
+    hostname: hostInfo.hostname,
+    os_platform: hostInfo.os_platform,
+    arch: hostInfo.arch,
+    cpu_count: hostInfo.cpu_count,
+    ram_gb: hostInfo.ram_gb,
+    gpu_info: hostInfo.gpu_info,
+    has_claude: hostInfo.has_claude,
+    has_codex: hostInfo.has_codex,
+    claude_version: hostInfo.claude_version,
+    codex_version: hostInfo.codex_version,
+    worker_version: hostInfo.worker_version,
+    active_job_id: null,
+    lease_token: null,
+    lease_ttl_s: opts.leaseTtlS,
+    max_concurrent_jobs: maxConcurrentJobs,
+    max_concurrent_renders: maxConcurrentRenders,
+    background_service: true,
+    ...getAiAuthHealthSnapshot({ hostInfo }),
+  });
 
   const client = new LocalWorkerClient({ apiUrl: opts.apiUrl, token: opts.token });
   try {
-    await client.heartbeat({
-      machine_id: hostInfo.machine_id,
-      hostname: hostInfo.hostname,
-      os_platform: hostInfo.os_platform,
-      arch: hostInfo.arch,
-      cpu_count: hostInfo.cpu_count,
-      ram_gb: hostInfo.ram_gb,
-      gpu_info: hostInfo.gpu_info,
-      has_claude: hostInfo.has_claude,
-      has_codex: hostInfo.has_codex,
-      claude_version: hostInfo.claude_version,
-      codex_version: hostInfo.codex_version,
-      worker_version: hostInfo.worker_version,
-      active_job_id: null,
-      lease_token: null,
-      lease_ttl_s: opts.leaseTtlS,
-      max_concurrent_renders: maxConcurrentRenders,
-      background_service: true,
-    }, { retry: false });
+    await client.heartbeat(buildSetupHeartbeat(), { retry: false });
   } catch (err) {
     process.stderr.write(`[panfluence-worker] Could not connect to Panfluence: ${err.message}\n`);
     process.exitCode = 1;
     return;
+  }
+
+  const aiAuthResult = await ensureInteractiveAiAuth({ hostInfo, log });
+  if (aiAuthResult.attempted) {
+    await client.heartbeat(buildSetupHeartbeat(), { retry: false }).catch(() => {});
   }
 
   const res = await installAutoStart({
@@ -83,6 +101,7 @@ async function runBackgroundSetup(opts, explicitCfgPath) {
     machineName: opts.machineName || os.hostname(),
     pollMs: opts.pollMs,
     leaseTtlS: opts.leaseTtlS,
+    maxJobs: opts.maxJobs,
     maxRenders: opts.maxRenders,
     maxRamPct: opts.maxRamPct,
     bootstrap: opts.bootstrap,
@@ -104,7 +123,8 @@ async function runBackgroundSetup(opts, explicitCfgPath) {
     'Your computer is now connected and running quietly in the background! You can safely close this Terminal window — Panfluence will stay online even after you restart your computer.',
     '',
     `  Machine:          ${hostInfo.hostname} (${hostInfo.os_platform}/${hostInfo.arch}, ${hostInfo.ram_gb} GB RAM)`,
-    `  Render cap:       ${maxConcurrentRenders} simultaneous render${maxConcurrentRenders === 1 ? '' : 's'} (${opts.maxRamPct ? `${opts.maxRamPct}%` : '92%/80%'} RAM safety guard active)`,
+    `  Parallel jobs:    ${formatConcurrencySummary({ maxConcurrentJobs, maxConcurrentRenders, maxRamPct: opts.maxRamPct })}`,
+    `  Local AI:         ${hostInfo.has_claude ? (hostInfo.claude_auth_issue ? 'Claude Code (sign-in needed — run: claude auth login)' : 'Claude Code (ready)') : (hostInfo.has_codex ? (hostInfo.codex_auth_issue ? 'Codex CLI (sign-in needed — run: codex login)' : 'Codex CLI (ready)') : 'not detected (install Claude Code and run: claude auth login)')}`,
     `  Background mode:  ${res.method}${hb ? ' (verified live heartbeat)' : (res.active ? ' (starting up)' : ' (installed)')}`,
     `  Logs:             ${res.logPath}`,
     ...(res.desktopLauncherPath ? [`  1-Click Launcher: ${res.desktopLauncherPath}`] : []),
@@ -179,7 +199,7 @@ async function main() {
 
   const home = panfluenceHome();
   log(`Starting v${WORKER_VERSION} in foreground (token=${redactToken(opts.token)}, api=${opts.apiUrl})`);
-  const hostInfo = await collectHostInfo({ home });
+  const hostInfo = await collectHostInfo({ home, probeAuth: true });
   if (opts.machineName) {
     hostInfo.hostname = opts.machineName.slice(0, 120);
   }
@@ -187,6 +207,12 @@ async function main() {
     totalMemBytes: os.totalmem(),
     cpuCount: os.cpus().length,
     override: opts.maxRenders,
+  });
+  const maxConcurrentJobs = computeMaxConcurrentJobs({
+    totalMemBytes: os.totalmem(),
+    cpuCount: os.cpus().length,
+    override: opts.maxJobs,
+    minJobs: maxConcurrentRenders,
   });
   const ffmpegThreads = computeFfmpegThreads(hostInfo.cpu_count || os.cpus().length);
   const backgroundService = process.env.PANFLUENCE_BACKGROUND_SERVICE === '1';
@@ -199,6 +225,7 @@ async function main() {
     client,
     hostInfo,
     leaseTtlS: opts.leaseTtlS,
+    maxConcurrentJobs,
     maxConcurrentRenders,
     backgroundService,
     home,
@@ -209,8 +236,9 @@ async function main() {
   log(
     `Machine: ${hostInfo.hostname} (${hostInfo.os_platform}/${hostInfo.arch}, ${hostInfo.cpu_count} CPU, ${hostInfo.ram_gb} GB RAM`
     + (hostInfo.gpu_info ? `, GPU: ${hostInfo.gpu_info}` : '')
-    + `, maxRenders=${maxConcurrentRenders}, ffmpegThreads=${ffmpegThreads}, ramGuard=${opts.maxRamPct !== null ? `${opts.maxRamPct}%` : '92%/80%'})`,
+    + `, ffmpegThreads=${ffmpegThreads}, ramGuard=${opts.maxRamPct !== null ? `${opts.maxRamPct}%` : '92%/80%'})`,
   );
+  log(`Parallel jobs: ${formatConcurrencySummary({ maxConcurrentJobs, maxConcurrentRenders, maxRamPct: opts.maxRamPct })}`);
   log(
     `Local tools: claude=${hostInfo.has_claude ? (hostInfo.claude_version || 'found') : 'missing'}, `
     + `codex=${hostInfo.has_codex ? (hostInfo.codex_version || 'found') : 'missing'}, `
@@ -219,6 +247,10 @@ async function main() {
   );
   if (!hostInfo.has_claude && !hostInfo.has_codex) {
     log('Notice: Neither `claude` nor `codex` CLI was found on PATH. Install Claude Code or Codex CLI locally for full AI authoring.');
+  } else if (hostInfo.claude_auth_issue) {
+    log('Notice: Claude login expired on your computer — run `claude auth login` to restore Claude authoring.');
+  } else if (hostInfo.codex_auth_issue) {
+    log('Notice: Codex login expired on your computer — run `codex login` to restore Codex authoring.');
   }
 
   const runner = new WorkerRunner({
@@ -230,6 +262,7 @@ async function main() {
     leaseTtlS: opts.leaseTtlS,
     once: opts.once,
     dryRun: opts.dryRun,
+    maxConcurrentJobs,
     maxConcurrentRenders,
     maxRamUsageRatio,
     firstRenderRamUsageRatio,

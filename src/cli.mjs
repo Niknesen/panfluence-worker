@@ -1,6 +1,13 @@
-import { MAX_CONCURRENT_RENDERS, MAX_RAM_PCT, MIN_CONCURRENT_RENDERS, MIN_RAM_PCT } from './resources.mjs';
+import {
+  MAX_CONCURRENT_JOBS,
+  MAX_CONCURRENT_RENDERS,
+  MAX_RAM_PCT,
+  MIN_CONCURRENT_JOBS,
+  MIN_CONCURRENT_RENDERS,
+  MIN_RAM_PCT,
+} from './resources.mjs';
 
-export const WORKER_VERSION = '1.0.6';
+export const WORKER_VERSION = '1.0.7';
 export const DEFAULT_API_URL = 'https://panfluence.com';
 export const DEFAULT_POLL_MS = 5000;
 export const DEFAULT_MAX_BACKOFF_MS = 60000;
@@ -38,7 +45,8 @@ export function usageText() {
     '  --stop                Stop the background worker service',
     '  --restart             Restart the background worker service',
     '  --uninstall           Stop & remove OS auto-start service, wrapper scripts, and saved worker config',
-    `  --max-renders=<N>     Override RAM-aware render concurrency cap (${MIN_CONCURRENT_RENDERS}-${MAX_CONCURRENT_RENDERS})`,
+    `  --max-jobs=<N>        Override parallel claimed/authoring jobs (${MIN_CONCURRENT_JOBS}-${MAX_CONCURRENT_JOBS}, or env PANFLUENCE_MAX_JOBS)`,
+    `  --max-renders=<N>     Override Stage 4 Chromium+FFmpeg render semaphore cap (${MIN_CONCURRENT_RENDERS}-${MAX_CONCURRENT_RENDERS}, or env PANFLUENCE_MAX_RENDERS)`,
     `  --max-ram-pct=<PCT>   Override RAM safety ceiling percentage (${MIN_RAM_PCT}-${MAX_RAM_PCT}, or env PANFLUENCE_MAX_RAM_PCT)`,
     `  --poll-ms=<MS>        Idle poll interval in milliseconds (default: ${DEFAULT_POLL_MS})`,
     `  --lease-ttl=<SEC>     Requested job lease TTL in seconds (default: ${DEFAULT_LEASE_TTL_S})`,
@@ -52,9 +60,13 @@ export function usageText() {
 
 export function parseArgs(argv = process.argv.slice(2), env = process.env, { config = null } = {}) {
   const saved = config && typeof config === 'object' ? config : {};
-  const envMaxRenders = env.PANFLUENCE_MAX_RENDERS !== undefined && env.PANFLUENCE_MAX_RENDERS !== ''
-    ? Number(env.PANFLUENCE_MAX_RENDERS)
+  const rawEnvMaxJobs = env.PANFLUENCE_MAX_JOBS !== undefined ? String(env.PANFLUENCE_MAX_JOBS).trim() : '';
+  const envMaxJobs = rawEnvMaxJobs !== '' ? Number(rawEnvMaxJobs) : null;
+  const savedMaxJobs = saved.maxJobs !== undefined && saved.maxJobs !== null
+    ? Number(saved.maxJobs)
     : null;
+  const rawEnvMaxRenders = env.PANFLUENCE_MAX_RENDERS !== undefined ? String(env.PANFLUENCE_MAX_RENDERS).trim() : '';
+  const envMaxRenders = rawEnvMaxRenders !== '' ? Number(rawEnvMaxRenders) : null;
   const savedMaxRenders = saved.maxRenders !== undefined && saved.maxRenders !== null
     ? Number(saved.maxRenders)
     : null;
@@ -72,7 +84,8 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env, { con
     pollMs: Number.isFinite(Number(saved.pollMs)) ? Number(saved.pollMs) : DEFAULT_POLL_MS,
     maxBackoffMs: DEFAULT_MAX_BACKOFF_MS,
     leaseTtlS: Number.isFinite(Number(saved.leaseTtlS)) ? Number(saved.leaseTtlS) : DEFAULT_LEASE_TTL_S,
-    maxRenders: Number.isInteger(envMaxRenders) ? envMaxRenders : (Number.isInteger(savedMaxRenders) ? savedMaxRenders : null),
+    maxJobs: envMaxJobs !== null ? envMaxJobs : (Number.isInteger(savedMaxJobs) ? savedMaxJobs : null),
+    maxRenders: envMaxRenders !== null ? envMaxRenders : (Number.isInteger(savedMaxRenders) ? savedMaxRenders : null),
     maxRamPct: envMaxRamPct !== null ? envMaxRamPct : (Number.isInteger(savedMaxRamPct) ? savedMaxRamPct : null),
     once: false,
     bootstrap: saved.bootstrap !== false,
@@ -129,10 +142,18 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env, { con
       opts.configPath = String(argv[++i]).trim();
     } else if (arg.startsWith('--config=')) {
       opts.configPath = arg.slice('--config='.length).trim();
+    } else if (arg === '--max-jobs' && i + 1 < argv.length) {
+      const rawVal = String(argv[++i] ?? '').trim();
+      opts.maxJobs = rawVal === '' ? NaN : Number(rawVal);
+    } else if (arg.startsWith('--max-jobs=')) {
+      const rawVal = arg.slice('--max-jobs='.length).trim();
+      opts.maxJobs = rawVal === '' ? NaN : Number(rawVal);
     } else if (arg === '--max-renders' && i + 1 < argv.length) {
-      opts.maxRenders = Number(argv[++i]);
+      const rawVal = String(argv[++i] ?? '').trim();
+      opts.maxRenders = rawVal === '' ? NaN : Number(rawVal);
     } else if (arg.startsWith('--max-renders=')) {
-      opts.maxRenders = Number(arg.slice('--max-renders='.length));
+      const rawVal = arg.slice('--max-renders='.length).trim();
+      opts.maxRenders = rawVal === '' ? NaN : Number(rawVal);
     } else if (arg === '--max-ram-pct' && i + 1 < argv.length) {
       const rawVal = String(argv[++i] ?? '').trim();
       opts.maxRamPct = rawVal === '' ? NaN : Number(rawVal);
@@ -163,6 +184,11 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env, { con
     throw new Error('Specify at most one of --foreground, --install, --uninstall, --status, --stop, or --restart');
   }
 
+  if (opts.maxJobs !== null) {
+    if (!Number.isInteger(opts.maxJobs) || opts.maxJobs < MIN_CONCURRENT_JOBS || opts.maxJobs > MAX_CONCURRENT_JOBS) {
+      throw new Error(`--max-jobs must be an integer between ${MIN_CONCURRENT_JOBS} and ${MAX_CONCURRENT_JOBS}`);
+    }
+  }
   if (opts.maxRenders !== null) {
     if (!Number.isInteger(opts.maxRenders) || opts.maxRenders < MIN_CONCURRENT_RENDERS || opts.maxRenders > MAX_CONCURRENT_RENDERS) {
       throw new Error(`--max-renders must be an integer between ${MIN_CONCURRENT_RENDERS} and ${MAX_CONCURRENT_RENDERS}`);

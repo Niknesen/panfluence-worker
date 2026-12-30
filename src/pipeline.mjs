@@ -661,6 +661,7 @@ export async function executeJob({
   hostInfo,
   dryRun = false,
   ffmpegThreads = computeFfmpegThreads(hostInfo?.cpu_count),
+  renderSemaphore = null,
   authorFn = runLocalAuthoring,
   voiceFn = prepareVoiceTrack,
   transcribeFn = buildWordsManifest,
@@ -984,29 +985,50 @@ export async function executeJob({
         rendered = verified.rendered;
         log(`Resuming job ${jobId}: skipping completed stage 'render' (checksum verified)`);
       } else {
-        if (pauseAttempt === 0) await reportBestEffort('rendering', 65, 'Lighting the scene');
-        let lastRenderPct = 65;
-        rendered = await renderFn({
-          bundle,
-          htmlPath: authored.htmlPath,
-          workDir,
-          inputsDir,
-          outDir,
-          runtime,
-          audioPath: voiceResult?.audioPath || null,
-          wordsManifest,
-          mixManifest: authored.mixManifest || null,
-          ffmpegThreads,
-          dryRun,
-          log,
-          onProgress: (frame, total) => {
-            const pct = Math.min(84, 65 + Math.floor((frame / Math.max(1, total)) * 19));
-            if (pct >= lastRenderPct + 6) {
-              lastRenderPct = pct;
-              reportBestEffort('rendering', pct, 'Rendering final frames').catch(() => {});
-            }
-          },
-        });
+        let releaseRenderSlot = null;
+        if (renderSemaphore) {
+          releaseRenderSlot = await renderSemaphore.acquire({
+            jobId,
+            signal,
+            createAbortError: (msg) => new WorkerInterruptedError(msg),
+            onWait: (info) => {
+              log(`Job ${jobId} waiting for Stage 4 render slot (active=${info.activeCount}/${info.maxConcurrentRenders}, reason=${info.reason || 'busy'}).`);
+              reportBestEffort('rendering', 62, 'Waiting for local render slot').catch(() => {});
+            },
+          });
+        }
+        try {
+          if (signal?.aborted) {
+            throw new WorkerInterruptedError('Worker shutdown aborted Stage 4 render before start');
+          }
+          if (pauseAttempt === 0) await reportBestEffort('rendering', 65, 'Lighting the scene');
+          let lastRenderPct = 65;
+          rendered = await renderFn({
+            bundle,
+            htmlPath: authored.htmlPath,
+            workDir,
+            inputsDir,
+            outDir,
+            runtime,
+            audioPath: voiceResult?.audioPath || null,
+            wordsManifest,
+            mixManifest: authored.mixManifest || null,
+            ffmpegThreads,
+            dryRun,
+            log,
+            onProgress: (frame, total) => {
+              const pct = Math.min(84, 65 + Math.floor((frame / Math.max(1, total)) * 19));
+              if (pct >= lastRenderPct + 6) {
+                lastRenderPct = pct;
+                reportBestEffort('rendering', pct, 'Rendering final frames').catch(() => {});
+              }
+            },
+          });
+        } finally {
+          if (releaseRenderSlot) {
+            releaseRenderSlot();
+          }
+        }
         const reelHashPre = await fileHashes(rendered.reelPath);
         let posterHashPre = null;
         if (rendered.posterPath && existsSync(rendered.posterPath)) {

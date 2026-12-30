@@ -1018,10 +1018,13 @@ export function classifyProviderFailure(err) {
 
 // Remember degraded providers (auth expired / rate limited) for 10 min so subsequent runs start directly on the healthy provider.
 const _degradedProviders = new Map();
+const _providerVerifiedAt = new Map();
 
 export function markProviderDegraded(provider, reason, nowMs = Date.now()) {
   if (!provider) return;
-  _degradedProviders.set(String(provider), {
+  const key = String(provider);
+  _providerVerifiedAt.delete(key);
+  _degradedProviders.set(key, {
     reason: String(reason || 'ai_limit'),
     untilMs: nowMs + PROVIDER_DEGRADED_TTL_MS,
     markedAtMs: nowMs,
@@ -1039,13 +1042,61 @@ export function getDegradedProvider(provider, nowMs = Date.now()) {
   return rec;
 }
 
-export function clearProviderDegraded(provider) {
+export function clearProviderDegraded(provider, nowMs = Date.now()) {
   if (!provider) return;
-  _degradedProviders.delete(String(provider));
+  const key = String(provider);
+  _degradedProviders.delete(key);
+  _providerVerifiedAt.set(key, nowMs);
 }
 
 export function resetProviderHealth() {
   _degradedProviders.clear();
+  _providerVerifiedAt.clear();
+}
+
+/**
+ * Structured local AI auth/degradation snapshot for heartbeat telemetry (POST /v1/local-worker/heartbeat).
+ * Surfaces Claude/Codex login expiration immediately even when fallback succeeds on the secondary CLI.
+ */
+export function getAiAuthHealthSnapshot({ hostInfo = null, nowMs = Date.now() } = {}) {
+  const claudeDeg = getDegradedProvider('claude', nowMs);
+  const codexDeg = getDegradedProvider('codex', nowMs);
+
+  const claudeStartupIssue = Boolean(hostInfo?.claude_auth_issue) && !_providerVerifiedAt.has('claude');
+  const codexStartupIssue = Boolean(hostInfo?.codex_auth_issue) && !_providerVerifiedAt.has('codex');
+
+  const claudeAuthIssue = Boolean(claudeDeg?.reason === 'ai_login' || claudeStartupIssue);
+  const codexAuthIssue = Boolean(codexDeg?.reason === 'ai_login' || codexStartupIssue);
+
+  let degradedProvider = null;
+  let degradedReason = null;
+  let aiAuthMessage = null;
+
+  if (claudeAuthIssue) {
+    degradedProvider = 'claude';
+    degradedReason = 'ai_login';
+    aiAuthMessage = 'Claude login expired on your computer — run claude auth login';
+  } else if (codexAuthIssue) {
+    degradedProvider = 'codex';
+    degradedReason = 'ai_login';
+    aiAuthMessage = 'Codex login expired on your computer — run codex login';
+  } else if (claudeDeg) {
+    degradedProvider = 'claude';
+    degradedReason = claudeDeg.reason || 'ai_limit';
+    aiAuthMessage = 'Claude usage limit reached on your computer — resumes automatically';
+  } else if (codexDeg) {
+    degradedProvider = 'codex';
+    degradedReason = codexDeg.reason || 'ai_limit';
+    aiAuthMessage = 'Codex usage limit reached on your computer — resumes automatically';
+  }
+
+  return {
+    claude_auth_issue: claudeAuthIssue,
+    codex_auth_issue: codexAuthIssue,
+    degraded_ai_provider: degradedProvider,
+    degraded_ai_reason: degradedReason,
+    ai_auth_message: aiAuthMessage,
+  };
 }
 
 export function isDirectorTimeoutError(err) {

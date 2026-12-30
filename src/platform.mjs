@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import readline from 'node:readline';
 import { promisify } from 'node:util';
 import { WORKER_VERSION } from './cli.mjs';
 import { applyPolitePriority } from './resources.mjs';
@@ -180,7 +181,7 @@ export function spawnTool(commandPath, args, options = {}) {
     cwd: options.cwd,
     env: options.env || process.env,
     stdio: options.stdio || ['ignore', 'pipe', 'pipe'],
-    windowsHide: spec.windowsHide,
+    windowsHide: options.windowsHide !== undefined ? Boolean(options.windowsHide) : spec.windowsHide,
     windowsVerbatimArguments: spec.windowsVerbatimArguments,
   });
   if (polite && child && child.pid) {
@@ -207,6 +208,207 @@ export async function probeCommandVersion(commandPath, {
   } catch {
     return '';
   }
+}
+
+const AUTH_UNKNOWN_CMD_RE = /unknown\s+command|unrecognized\s+(?:option|argument|subcommand)|invalid\s+subcommand|no\s+such\s+subcommand/i;
+const CLAUDE_NOT_LOGGED_IN_RE = /not\s+logged\s+in|logged\s*in["']?\s*[:=]\s*false|logged\s+out|token\s+(?:has\s+)?expired|session\s+expired|unauthorized|authentication_error|login\s+required|run\s+[`'"]?claude\s+(?:auth\s+)?login/i;
+const CLAUDE_LOGGED_IN_RE = /logged\s+in|authenticated|claude\.ai|oauth|anthropic/i;
+const CODEX_NOT_LOGGED_IN_RE = /not\s+logged\s+in|logged\s+out|token\s+(?:has\s+)?expired|session\s+expired|unauthorized|login\s+required|run\s+[`'"]?codex\s+login/i;
+const CODEX_LOGGED_IN_RE = /logged\s+in|authenticated|chatgpt|api\s+key/i;
+
+export async function probeClaudeAuthStatus(claudePath, {
+  platform = process.platform,
+  execFileFn = execFileAsync,
+  timeoutMs = 5000,
+} = {}) {
+  if (!claudePath) {
+    return { installed: false, loggedIn: false, status: 'missing', detail: '' };
+  }
+  let stdout = '';
+  let stderr = '';
+  let exitOk = false;
+  try {
+    const spec = buildSpawnSpec(claudePath, ['auth', 'status'], { platform });
+    const res = await execFileFn(spec.command, spec.args, {
+      timeout: timeoutMs,
+      windowsHide: spec.windowsHide,
+      windowsVerbatimArguments: spec.windowsVerbatimArguments,
+    });
+    stdout = String(res?.stdout || '');
+    stderr = String(res?.stderr || '');
+    exitOk = true;
+  } catch (err) {
+    stdout = String(err?.stdout || '');
+    stderr = String(err?.stderr || err?.message || '');
+  }
+  const trimmed = stdout.trim();
+  if (trimmed.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed?.loggedIn === 'boolean') {
+        return parsed.loggedIn
+          ? { installed: true, loggedIn: true, status: 'ok', detail: '' }
+          : { installed: true, loggedIn: false, status: 'ai_login', detail: 'Claude login expired on your computer — run claude auth login' };
+      }
+    } catch {
+      // fall through to text heuristics
+    }
+  }
+  const combined = `${stdout}\n${stderr}`;
+  if (AUTH_UNKNOWN_CMD_RE.test(combined)) {
+    return { installed: true, loggedIn: null, status: 'unknown', detail: '' };
+  }
+  if (CLAUDE_NOT_LOGGED_IN_RE.test(combined)) {
+    return { installed: true, loggedIn: false, status: 'ai_login', detail: 'Claude login expired on your computer — run claude auth login' };
+  }
+  if (exitOk && CLAUDE_LOGGED_IN_RE.test(combined)) {
+    return { installed: true, loggedIn: true, status: 'ok', detail: '' };
+  }
+  return { installed: true, loggedIn: null, status: 'unknown', detail: '' };
+}
+
+export async function probeCodexAuthStatus(codexPath, {
+  platform = process.platform,
+  execFileFn = execFileAsync,
+  timeoutMs = 5000,
+} = {}) {
+  if (!codexPath) {
+    return { installed: false, loggedIn: false, status: 'missing', detail: '' };
+  }
+  let stdout = '';
+  let stderr = '';
+  let exitOk = false;
+  try {
+    const spec = buildSpawnSpec(codexPath, ['login', 'status'], { platform });
+    const res = await execFileFn(spec.command, spec.args, {
+      timeout: timeoutMs,
+      windowsHide: spec.windowsHide,
+      windowsVerbatimArguments: spec.windowsVerbatimArguments,
+    });
+    stdout = String(res?.stdout || '');
+    stderr = String(res?.stderr || '');
+    exitOk = true;
+  } catch (err) {
+    stdout = String(err?.stdout || '');
+    stderr = String(err?.stderr || err?.message || '');
+  }
+  const combined = `${stdout}\n${stderr}`;
+  if (AUTH_UNKNOWN_CMD_RE.test(combined)) {
+    return { installed: true, loggedIn: null, status: 'unknown', detail: '' };
+  }
+  if (CODEX_NOT_LOGGED_IN_RE.test(combined)) {
+    return { installed: true, loggedIn: false, status: 'ai_login', detail: 'Codex login expired on your computer — run codex login' };
+  }
+  if (exitOk && CODEX_LOGGED_IN_RE.test(combined)) {
+    return { installed: true, loggedIn: true, status: 'ok', detail: '' };
+  }
+  return { installed: true, loggedIn: null, status: 'unknown', detail: '' };
+}
+
+function defaultInteractivePrompt(question) {
+  return new Promise((resolve) => {
+    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    rl.question(question, (answer) => {
+      rl.close();
+      resolve(String(answer || '').trim());
+    });
+  });
+}
+
+function defaultRunInteractiveCli(commandPath, args, { platform = process.platform } = {}) {
+  return new Promise((resolve) => {
+    try {
+      const child = spawnTool(commandPath, args, {
+        platform,
+        stdio: 'inherit',
+        windowsHide: false,
+      });
+      child.on('error', () => resolve(1));
+      child.on('close', (code) => resolve(typeof code === 'number' ? code : 1));
+    } catch {
+      resolve(1);
+    }
+  });
+}
+
+/**
+ * During interactive --install setup on a TTY, guide Partners through local Claude/Codex
+ * CLI sign-in in ONE single flow (never prompts or hangs in non-interactive/test environments).
+ */
+export async function ensureInteractiveAiAuth({
+  hostInfo,
+  platform = process.platform,
+  isInteractive = Boolean(process.stdin?.isTTY && process.stdout?.isTTY && process.env.PANFLUENCE_NONINTERACTIVE !== '1'),
+  promptFn = defaultInteractivePrompt,
+  runInteractiveFn = defaultRunInteractiveCli,
+  execFileFn = execFileAsync,
+  log = () => {},
+} = {}) {
+  if (!hostInfo) {
+    return { prompted: false, attempted: false, provider: null, loggedIn: false, status: 'missing' };
+  }
+  if (hostInfo.has_claude && hostInfo.claude_auth_issue) {
+    if (!isInteractive) {
+      log("Note: Claude Code is installed but not signed in yet. Run 'claude auth login' on this computer to enable local AI authoring.");
+      return { prompted: false, attempted: false, provider: 'claude', loggedIn: false, status: 'ai_login' };
+    }
+    const answer = String(await promptFn(
+      'Claude Code is installed on this computer, but not signed in yet. Open browser sign-in now (claude auth login)? [Y/n] ',
+    ) || '').trim();
+    if (answer === '' || /^y(es)?$/i.test(answer)) {
+      log('Launching `claude auth login` to connect your Claude account...');
+      await runInteractiveFn(hostInfo.claude_path || 'claude', ['auth', 'login'], { platform });
+      const post = await probeClaudeAuthStatus(hostInfo.claude_path || 'claude', { platform, execFileFn });
+      hostInfo.claude_auth_status = post.status;
+      hostInfo.claude_auth_issue = post.status === 'ai_login';
+      if (post.status === 'ok') {
+        log('Claude Code signed in! Finishing Panfluence setup...');
+      } else if (hostInfo.claude_auth_issue) {
+        log("Claude sign-in did not complete yet. You can finish anytime by running: claude auth login");
+      }
+      return { prompted: true, attempted: true, provider: 'claude', loggedIn: post.status === 'ok', status: post.status };
+    }
+    log("Skipped Claude sign-in for now. Run 'claude auth login' anytime in Terminal when ready.");
+    return { prompted: true, attempted: false, provider: 'claude', loggedIn: false, status: 'ai_login' };
+  }
+
+  if (!hostInfo.has_claude && hostInfo.has_codex && hostInfo.codex_auth_issue) {
+    if (!isInteractive) {
+      log("Note: Codex CLI is installed but not signed in yet. Run 'codex login' on this computer to enable local AI authoring.");
+      return { prompted: false, attempted: false, provider: 'codex', loggedIn: false, status: 'ai_login' };
+    }
+    const answer = String(await promptFn(
+      'Codex CLI is installed on this computer, but not signed in yet. Open browser sign-in now (codex login)? [Y/n] ',
+    ) || '').trim();
+    if (answer === '' || /^y(es)?$/i.test(answer)) {
+      log('Launching `codex login` to connect your Codex account...');
+      await runInteractiveFn(hostInfo.codex_path || 'codex', ['login'], { platform });
+      const post = await probeCodexAuthStatus(hostInfo.codex_path || 'codex', { platform, execFileFn });
+      hostInfo.codex_auth_status = post.status;
+      hostInfo.codex_auth_issue = post.status === 'ai_login';
+      if (post.status === 'ok') {
+        log('Codex CLI signed in! Finishing Panfluence setup...');
+      } else if (hostInfo.codex_auth_issue) {
+        log("Codex sign-in did not complete yet. You can finish anytime by running: codex login");
+      }
+      return { prompted: true, attempted: true, provider: 'codex', loggedIn: post.status === 'ok', status: post.status };
+    }
+    log("Skipped Codex sign-in for now. Run 'codex login' anytime in Terminal when ready.");
+    return { prompted: true, attempted: false, provider: 'codex', loggedIn: false, status: 'ai_login' };
+  }
+
+  if (!hostInfo.has_claude && !hostInfo.has_codex) {
+    log("Note: Neither 'claude' nor 'codex' CLI was found on PATH. Install Claude Code and run 'claude auth login' for local AI authoring.");
+    return { prompted: false, attempted: false, provider: null, loggedIn: false, status: 'missing' };
+  }
+
+  return {
+    prompted: false,
+    attempted: false,
+    provider: hostInfo.has_claude ? 'claude' : 'codex',
+    loggedIn: true,
+    status: 'ok',
+  };
 }
 
 export async function detectGpu({
@@ -275,15 +477,18 @@ export async function collectHostInfo({
   cpusFn = os.cpus,
   totalmemFn = os.totalmem,
   execFileFn = execFileAsync,
+  probeAuth = false,
 } = {}) {
   const [claudePath, codexPath, gpuInfo] = await Promise.all([
     detectCommand('claude', { platform, execFileFn }),
     detectCommand('codex', { platform, execFileFn }),
     detectGpu({ platform, cpusFn, execFileFn }),
   ]);
-  const [claudeVersion, codexVersion] = await Promise.all([
+  const [claudeVersion, codexVersion, claudeAuth, codexAuth] = await Promise.all([
     probeCommandVersion(claudePath, { platform, execFileFn }),
     probeCommandVersion(codexPath, { platform, execFileFn }),
+    probeAuth ? probeClaudeAuthStatus(claudePath, { platform, execFileFn }) : Promise.resolve(null),
+    probeAuth ? probeCodexAuthStatus(codexPath, { platform, execFileFn }) : Promise.resolve(null),
   ]);
   const cpuList = cpusFn() || [];
   return {
@@ -300,6 +505,8 @@ export async function collectHostInfo({
     codex_path: codexPath,
     claude_version: claudeVersion,
     codex_version: codexVersion,
+    ...(claudeAuth ? { claude_auth_status: claudeAuth.status, claude_auth_issue: claudeAuth.status === 'ai_login' } : {}),
+    ...(codexAuth ? { codex_auth_status: codexAuth.status, codex_auth_issue: codexAuth.status === 'ai_login' } : {}),
     worker_version: WORKER_VERSION,
   };
 }
