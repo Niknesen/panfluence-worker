@@ -305,12 +305,22 @@ export async function probeCodexAuthStatus(codexPath, {
   return { installed: true, loggedIn: null, status: 'unknown', detail: '' };
 }
 
-function defaultInteractivePrompt(question) {
+export function defaultInteractivePrompt(question, { input = process.stdin, output = process.stdout } = {}) {
   return new Promise((resolve) => {
-    const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
+    let settled = false;
+    const rl = readline.createInterface({ input, output });
+    rl.once('close', () => {
+      if (!settled) {
+        settled = true;
+        resolve('n');
+      }
+    });
     rl.question(question, (answer) => {
-      rl.close();
-      resolve(String(answer || '').trim());
+      if (!settled) {
+        settled = true;
+        rl.close();
+        resolve(String(answer || '').trim());
+      }
     });
   });
 }

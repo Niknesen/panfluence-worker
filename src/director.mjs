@@ -1023,9 +1023,12 @@ const _providerVerifiedAt = new Map();
 export function markProviderDegraded(provider, reason, nowMs = Date.now()) {
   if (!provider) return;
   const key = String(provider);
-  _providerVerifiedAt.delete(key);
+  const normalizedReason = String(reason || 'ai_limit');
+  if (normalizedReason === 'ai_login') {
+    _providerVerifiedAt.delete(key);
+  }
   _degradedProviders.set(key, {
-    reason: String(reason || 'ai_limit'),
+    reason: normalizedReason,
     untilMs: nowMs + PROVIDER_DEGRADED_TTL_MS,
     markedAtMs: nowMs,
   });
@@ -1072,11 +1075,14 @@ export function getAiAuthHealthSnapshot({ hostInfo = null, nowMs = Date.now() } 
   let degradedReason = null;
   let aiAuthMessage = null;
 
+  const primaryClaudeHealthy = Boolean(hostInfo?.has_claude) && !claudeAuthIssue && !claudeDeg;
+  const surfaceCodexAuthAlert = codexAuthIssue && (codexDeg?.reason === 'ai_login' || !primaryClaudeHealthy);
+
   if (claudeAuthIssue) {
     degradedProvider = 'claude';
     degradedReason = 'ai_login';
     aiAuthMessage = 'Claude login expired on your computer — run claude auth login';
-  } else if (codexAuthIssue) {
+  } else if (surfaceCodexAuthAlert) {
     degradedProvider = 'codex';
     degradedReason = 'ai_login';
     aiAuthMessage = 'Codex login expired on your computer — run codex login';

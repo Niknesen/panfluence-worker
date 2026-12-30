@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
+import { PassThrough } from 'node:stream';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import {
@@ -20,6 +21,7 @@ import {
   resetProviderHealth,
 } from '../src/director.mjs';
 import {
+  defaultInteractivePrompt,
   ensureInteractiveAiAuth,
   pidFilePath,
   probeClaudeAuthStatus,
@@ -442,6 +444,10 @@ describe('v1.0.7 Split Concurrency (3x parallel authoring + RAM-safe Stage 4 ren
     r2();
     assert.equal(sem.activeCount, 0);
 
+    // R2 regression: destroyed semaphore immediately rejects late acquire() without arming timers
+    sem.destroy();
+    await assert.rejects(() => sem.acquire({ jobId: 'late_after_destroy' }), /aborted/i);
+
     // (b) Fatal 401 from lease heartbeat aborts waiting Stage 4 job immediately and cleans up worker.pid
     const tmp = makeTmpDir('pf-v107-401-');
     try {
@@ -583,6 +589,14 @@ describe('v1.0.7 Split Concurrency (3x parallel authoring + RAM-safe Stage 4 ren
     assert.equal(ttyRes.loggedIn, true);
     assert.equal(ttyHost.claude_auth_issue, false);
     assert.equal(ttyHost.claude_auth_status, 'ok');
+
+    // R2 regression: EOF / Ctrl+D on interactive prompt settles cleanly to 'n' (never hangs or defaults to 'Y')
+    const eofIn = new PassThrough();
+    const eofOut = new PassThrough();
+    const promptPromise = defaultInteractivePrompt('Sign in? [Y/n] ', { input: eofIn, output: eofOut });
+    eofIn.end();
+    const eofAnswer = await promptPromise;
+    assert.equal(eofAnswer, 'n');
   });
 
   it('reports claude_auth_issue and degraded_ai_reason in heartbeat telemetry when Claude hits ai_login and clears on recovery', async () => {
@@ -637,6 +651,22 @@ describe('v1.0.7 Split Concurrency (3x parallel authoring + RAM-safe Stage 4 ren
       assert.equal(recovered.claude_auth_issue, false);
       assert.equal(recovered.degraded_ai_reason, null);
       assert.equal(recovered.ai_auth_message, null);
+
+      // 4. R2 regression: subsequent ai_limit MUST NOT resurrect a cleared startup claude_auth_issue
+      markProviderDegraded('claude', 'ai_limit');
+      const limited = getAiAuthHealthSnapshot({ hostInfo: { has_claude: true, claude_auth_issue: true } });
+      assert.equal(limited.claude_auth_issue, false);
+      assert.equal(limited.degraded_ai_provider, 'claude');
+      assert.equal(limited.degraded_ai_reason, 'ai_limit');
+      assert.match(limited.ai_auth_message, /usage limit/i);
+
+      // 5. R2 regression: healthy Claude-only machine with unused logged-out Codex does not emit alarming top-level banner
+      resetProviderHealth();
+      const unusedCodex = getAiAuthHealthSnapshot({ hostInfo: { has_claude: true, claude_auth_issue: false, has_codex: true, codex_auth_issue: true } });
+      assert.equal(unusedCodex.claude_auth_issue, false);
+      assert.equal(unusedCodex.codex_auth_issue, true);
+      assert.equal(unusedCodex.degraded_ai_reason, null);
+      assert.equal(unusedCodex.ai_auth_message, null);
     } finally {
       resetProviderHealth();
       rmSync(tmp, { recursive: true, force: true });

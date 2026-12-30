@@ -624,9 +624,10 @@ export class WorkerRunner {
         } catch (err) {
           if (err instanceof WorkerApiError && err.fatal) {
             this.log(`Fatal auth error: ${err.message}`);
+            if (!this._fatalErr) this._fatalErr = err;
             this.stopping = true;
             try { this._abortController.abort(); } catch {}
-            throw err;
+            break;
           }
           this.log(`Worker loop error (backing off ${backoffMs}ms): ${err.message}`);
           if (this.once) throw err;

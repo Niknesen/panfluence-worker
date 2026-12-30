@@ -393,6 +393,7 @@ export class RenderSemaphore {
     this._drainPending = false;
     this._ramRetryTimer = null;
     this._lastRamLogAt = 0;
+    this._destroyed = false;
   }
 
   get activeCount() {
@@ -438,7 +439,7 @@ export class RenderSemaphore {
   }
 
   _notifyWaiting(info) {
-    for (const waiter of this._queue) {
+    for (const waiter of [...this._queue]) {
       if (!waiter.settled && !waiter.notifiedWait && typeof waiter.onWait === 'function') {
         waiter.notifiedWait = true;
         try {
@@ -451,7 +452,7 @@ export class RenderSemaphore {
   }
 
   acquire({ jobId = '', signal = null, onWait = null, createAbortError = null } = {}) {
-    if (signal?.aborted) {
+    if (this._destroyed || signal?.aborted) {
       return Promise.reject(this._makeAbortError(createAbortError));
     }
     return new Promise((resolve, reject) => {
@@ -577,6 +578,7 @@ export class RenderSemaphore {
   }
 
   destroy() {
+    this._destroyed = true;
     this._clearRamTimer();
     while (this._queue.length > 0) {
       const waiter = this._queue.shift();

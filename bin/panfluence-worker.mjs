@@ -247,10 +247,13 @@ async function main() {
   );
   if (!hostInfo.has_claude && !hostInfo.has_codex) {
     log('Notice: Neither `claude` nor `codex` CLI was found on PATH. Install Claude Code or Codex CLI locally for full AI authoring.');
-  } else if (hostInfo.claude_auth_issue) {
-    log('Notice: Claude login expired on your computer — run `claude auth login` to restore Claude authoring.');
-  } else if (hostInfo.codex_auth_issue) {
-    log('Notice: Codex login expired on your computer — run `codex login` to restore Codex authoring.');
+  } else {
+    if (hostInfo.claude_auth_issue) {
+      log('Notice: Claude login expired on your computer — run `claude auth login` to restore Claude authoring.');
+    }
+    if (hostInfo.codex_auth_issue) {
+      log('Notice: Codex login expired on your computer — run `codex login` to restore Codex authoring.');
+    }
   }
 
   const runner = new WorkerRunner({

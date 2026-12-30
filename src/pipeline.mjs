@@ -993,7 +993,9 @@ export async function executeJob({
             createAbortError: (msg) => new WorkerInterruptedError(msg),
             onWait: (info) => {
               log(`Job ${jobId} waiting for Stage 4 render slot (active=${info.activeCount}/${info.maxConcurrentRenders}, reason=${info.reason || 'busy'}).`);
-              reportBestEffort('rendering', 62, 'Waiting for local render slot').catch(() => {});
+              if (pauseAttempt === 0) {
+                reportBestEffort('rendering', 62, 'Waiting for local render slot').catch(() => {});
+              }
             },
           });
         }
