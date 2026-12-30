@@ -345,9 +345,13 @@ function defaultRunInteractiveCli(commandPath, args, { platform = process.platfo
   });
 }
 
+export const AI_CLI_INSTALL_PROMPT =
+  'No AI CLI found. Which plan do you have? [1] Claude  [2] ChatGPT  [3] Skip: ';
+export const AI_CLI_NEED_PLAN_NOTE = 'Need a plan? claude.ai/upgrade or chatgpt.com';
+
 /**
  * During interactive --install setup on a TTY, guide Partners through local Claude/Codex
- * CLI sign-in in ONE single flow (never prompts or hangs in non-interactive/test environments).
+ * CLI auto-install + sign-in in ONE single flow (never prompts or hangs in non-interactive/test environments).
  */
 export async function ensureInteractiveAiAuth({
   hostInfo,
@@ -355,6 +359,7 @@ export async function ensureInteractiveAiAuth({
   isInteractive = Boolean(process.stdin?.isTTY && process.stdout?.isTTY && process.env.PANFLUENCE_NONINTERACTIVE !== '1'),
   promptFn = defaultInteractivePrompt,
   runInteractiveFn = defaultRunInteractiveCli,
+  detectCommandFn = detectCommand,
   execFileFn = execFileAsync,
   log = () => {},
 } = {}) {
@@ -412,8 +417,87 @@ export async function ensureInteractiveAiAuth({
   }
 
   if (!hostInfo.has_claude && !hostInfo.has_codex) {
-    log("Note: Neither 'claude' nor 'codex' CLI was found on PATH. Install Claude Code and run 'claude auth login' for local AI authoring.");
-    return { prompted: false, attempted: false, provider: null, loggedIn: false, status: 'missing' };
+    if (!isInteractive) {
+      log(`Note: Neither 'claude' nor 'codex' CLI was found on PATH. ${AI_CLI_NEED_PLAN_NOTE}`);
+      return { prompted: false, attempted: false, installed: false, provider: null, loggedIn: false, status: 'missing' };
+    }
+    const answer = String(await promptFn(AI_CLI_INSTALL_PROMPT) || '').trim();
+    const pick = answer === '1' || /^claude$/i.test(answer)
+      ? 'claude'
+      : (answer === '2' || /^(chatgpt|codex|openai)$/i.test(answer) ? 'codex' : null);
+
+    if (!pick) {
+      log(AI_CLI_NEED_PLAN_NOTE);
+      return { prompted: true, attempted: false, installed: false, provider: null, loggedIn: false, status: 'missing' };
+    }
+
+    const pkgName = pick === 'claude' ? '@anthropic-ai/claude-code' : '@openai/codex';
+    const label = pick === 'claude' ? 'Claude Code' : 'Codex CLI';
+    const loginArgs = pick === 'claude' ? ['auth', 'login'] : ['login'];
+    const loginCmdText = pick === 'claude' ? 'claude auth login' : 'codex login';
+
+    const npmCmd = (await detectCommandFn('npm', { platform, execFileFn })) || 'npm';
+    log(`Installing ${label} (${pkgName})...`);
+    const installCode = await runInteractiveFn(npmCmd, ['install', '-g', pkgName], { platform });
+    if (installCode !== 0) {
+      const retryHint = platform === 'win32'
+        ? `Run Terminal as Administrator and execute: npm install -g ${pkgName}`
+        : `Try: sudo npm install -g ${pkgName}`;
+      log(`Could not auto-install ${label} (npm exited ${installCode}). ${retryHint}, then run: ${loginCmdText}`);
+      return { prompted: true, attempted: true, installed: false, provider: pick, loggedIn: false, status: 'missing' };
+    }
+
+    let resolvedBin = await detectCommandFn(pick, { platform, execFileFn });
+    if (!resolvedBin && npmCmd && npmCmd !== 'npm') {
+      const sibling = path.join(path.dirname(npmCmd), platform === 'win32' ? `${pick}.cmd` : pick);
+      if (existsSync(sibling)) {
+        resolvedBin = sibling;
+      }
+    }
+    const cliBin = resolvedBin || pick;
+    log(`${label} installed! Launching \`${loginCmdText}\` to connect your account...`);
+    const loginCode = await runInteractiveFn(cliBin, loginArgs, { platform });
+
+    const version = await probeCommandVersion(cliBin, { platform, execFileFn });
+    const post = pick === 'claude'
+      ? await probeClaudeAuthStatus(cliBin, { platform, execFileFn })
+      : await probeCodexAuthStatus(cliBin, { platform, execFileFn });
+    const installedOk = Boolean(resolvedBin || loginCode === 0 || version);
+
+    if (pick === 'claude') {
+      if (installedOk) {
+        hostInfo.has_claude = true;
+        hostInfo.claude_path = resolvedBin || cliBin;
+        if (version) hostInfo.claude_version = version;
+      }
+      hostInfo.claude_auth_status = installedOk ? post.status : 'missing';
+      hostInfo.claude_auth_issue = installedOk && post.status === 'ai_login';
+    } else {
+      if (installedOk) {
+        hostInfo.has_codex = true;
+        hostInfo.codex_path = resolvedBin || cliBin;
+        if (version) hostInfo.codex_version = version;
+      }
+      hostInfo.codex_auth_status = installedOk ? post.status : 'missing';
+      hostInfo.codex_auth_issue = installedOk && post.status === 'ai_login';
+    }
+
+    if (installedOk && post.status === 'ok') {
+      log(`${label} signed in! Finishing Panfluence setup...`);
+    } else if (installedOk && post.status === 'ai_login') {
+      log(`${label} sign-in did not complete yet. You can finish anytime by running: ${loginCmdText}`);
+    } else if (!installedOk) {
+      log(`${label} was installed, but wasn't found on PATH yet. Open a new terminal and run: ${loginCmdText}`);
+    }
+
+    return {
+      prompted: true,
+      attempted: true,
+      installed: installedOk,
+      provider: pick,
+      loggedIn: installedOk && post.status === 'ok',
+      status: installedOk ? post.status : 'missing',
+    };
   }
 
   return {

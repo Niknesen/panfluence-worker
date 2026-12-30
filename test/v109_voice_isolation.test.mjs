@@ -156,8 +156,8 @@ function makeHostInfo(overrides = {}) {
 describe('F616 v1.0.9 P0: Stage 2 VoiceMutex Serialization & Out-of-Process Kokoro ONNX Isolation', () => {
   it('bumps package.json and WORKER_VERSION to 1.0.9', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.0.9');
-    assert.equal(WORKER_VERSION, '1.0.9');
+    assert.equal(pkg.version, '1.0.10');
+    assert.equal(WORKER_VERSION, '1.0.10');
     assert.equal(existsSync(DEFAULT_VOICE_WORKER_SCRIPT), true);
   });
 
