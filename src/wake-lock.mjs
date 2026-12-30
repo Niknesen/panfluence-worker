@@ -1,15 +1,16 @@
 import { spawn } from 'node:child_process';
 
-// Windows PowerShell script: holds ES_CONTINUOUS | ES_SYSTEM_REQUIRED (0x80000001)
-// while stdin stays open, then restores ES_CONTINUOUS (0x80000000) cleanly on EOF/exit.
+// Windows PowerShell script: holds ES_CONTINUOUS | ES_SYSTEM_REQUIRED (0x80000001 = 2147483649)
+// while stdin stays open, then restores ES_CONTINUOUS (0x80000000 = 2147483648) cleanly on EOF/exit.
+// Uses decimal uint32 literals so Windows PowerShell 5.1 never parses >= 0x80000000 as negative Int32.
 export const WIN_WAKE_LOCK_PS = [
   "$sig = '[DllImport(\"kernel32.dll\")] public static extern uint SetThreadExecutionState(uint esFlags);';",
   '$k32 = Add-Type -MemberDefinition $sig -Name "PanfluenceWakeLock" -Namespace "Win32" -PassThru;',
   'try {',
-  '  [void]$k32::SetThreadExecutionState([uint32]0x80000001);',
+  '  [void]$k32::SetThreadExecutionState([uint32]2147483649);',
   '  [void][Console]::In.ReadLine();',
   '} finally {',
-  '  try { [void]$k32::SetThreadExecutionState([uint32]0x80000000); } catch {}',
+  '  try { [void]$k32::SetThreadExecutionState([uint32]2147483648); } catch {}',
   '}',
 ].join(' ');
 
@@ -31,14 +32,6 @@ export function createWakeLock({
 } = {}) {
   let refCount = 0;
   let child = null;
-  let stopTimer = null;
-
-  function clearStopTimer() {
-    if (stopTimer) {
-      clearTimeout(stopTimer);
-      stopTimer = null;
-    }
-  }
 
   function spawnInhibitor() {
     if (!enabled || child) return;
@@ -81,7 +74,6 @@ export function createWakeLock({
       });
       proc.on?.('exit', () => {
         if (child === proc) child = null;
-        clearStopTimer();
       });
       proc.unref?.();
     } catch (err) {
@@ -93,7 +85,6 @@ export function createWakeLock({
   }
 
   function stopInhibitor() {
-    clearStopTimer();
     const proc = child;
     child = null;
     if (!proc) return;
@@ -104,12 +95,12 @@ export function createWakeLock({
         } catch {
           try { proc.stdin.destroy?.(); } catch {}
         }
-        // Fallback SIGTERM if stdin EOF does not exit promptly
-        stopTimer = setTimeout(() => {
-          stopTimer = null;
+        // Per-child local fallback SIGTERM timer (cleared on that exact child's exit)
+        const fallbackTimer = setTimeout(() => {
           try { proc.kill?.('SIGTERM'); } catch {}
         }, 500);
-        stopTimer?.unref?.();
+        fallbackTimer?.unref?.();
+        proc.once?.('exit', () => clearTimeout(fallbackTimer));
       } else {
         proc.kill?.('SIGTERM');
       }

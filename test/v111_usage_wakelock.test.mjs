@@ -269,7 +269,10 @@ test('ai-usage: probeCodexUsage reads ~/.codex/auth.json via wham/usage, skips A
 
 test('ai-usage: timeout fail-open, TTL caching, single-flight dedupe, and sanitizer strip', async () => {
   // Timeout fail-open: hanging fetch aborts promptly and returns null
-  const timedOut = await probeClaudeUsage({
+  const keepAlive = setTimeout(() => {}, 1000);
+  let timedOut;
+  try {
+  timedOut = await probeClaudeUsage({
     platform: 'linux',
     homeDir: '/home/tester',
     env: {},
@@ -279,6 +282,9 @@ test('ai-usage: timeout fail-open, TTL caching, single-flight dedupe, and saniti
       signal.addEventListener('abort', () => reject(new Error('Aborted')));
     }),
   });
+  } finally {
+    clearTimeout(keepAlive);
+  }
   assert.equal(timedOut, null);
 
   // Sanitizer strips arbitrary keys & clamps bounds
@@ -400,8 +406,9 @@ test('wake-lock: macOS caffeinate, Windows PowerShell SetThreadExecutionState, L
   assert.ok(winSpawns[0].args.includes('-WindowStyle'));
   assert.ok(winSpawns[0].args.includes(WIN_WAKE_LOCK_PS));
   assert.ok(WIN_WAKE_LOCK_PS.includes('SetThreadExecutionState'));
-  assert.ok(WIN_WAKE_LOCK_PS.includes('0x80000001'));
-  assert.ok(WIN_WAKE_LOCK_PS.includes('0x80000000'));
+  assert.ok(WIN_WAKE_LOCK_PS.includes('[uint32]2147483649'));
+  assert.ok(WIN_WAKE_LOCK_PS.includes('[uint32]2147483648'));
+  assert.ok(!WIN_WAKE_LOCK_PS.includes('0x80000001'), 'Must avoid PowerShell 5.1 signed Int32 hex overflow');
   winLock.release();
   assert.equal(winSpawns[0].child.stdin.writableEnded, true);
   assert.equal(winLock.isHeld, false);
@@ -659,6 +666,93 @@ test('director: honors bundle.ai_preferences primary_provider and when_out pause
     assert.equal(res3.authoredBy, 'codex');
   } finally {
     clearProviderDegraded('claude'); clearProviderDegraded('codex');
+    rmSync(workBase, { recursive: true, force: true });
+  }
+});
+
+test('v1.1.1 R2 regressions: null windowDurationMins fallback, bool clampPct rejection, Windows .cmd spawn spec, and resumeProvider unblock on Make main', async () => {
+  // 1. windowDurationMins: null must fall back to limit_window_seconds instead of Number(null) === 0
+  const parsedNullMins = parseCodexUsageResponse({
+    rate_limit: {
+      primary_window: { used_percent: 33, window_minutes: null, limit_window_seconds: 18000, reset_at: 1798653600 },
+      secondary_window: { used_percent: 12, window_minutes: '', limit_window_seconds: 604800, reset_at: 1799100000 },
+    },
+  });
+  assert.equal(parsedNullMins.session_pct, 33);
+  assert.equal(parsedNullMins.week_pct, 12);
+
+  // 2. Booleans rejected by clampPct / sanitizeAiUsage
+  assert.equal(sanitizeAiUsage({ claude: { session_pct: true, week_pct: false } }), null);
+
+  // 3. Windows .cmd codex_path wrapped via buildSpawnSpec (cmd.exe /d /s /c)
+  let winCmdCall = null;
+  const fakeWinChild = makeFakeChild();
+  fakeWinChild.stdin.on('data', (chunk) => {
+    for (const line of String(chunk).split('\n').filter(Boolean)) {
+      const msg = JSON.parse(line);
+      if (msg.id === 1) fakeWinChild.stdout.write(JSON.stringify({ id: 1, result: {} }) + '\n');
+      if (msg.id === 2) {
+        fakeWinChild.stdout.write(JSON.stringify({
+          id: 2,
+          result: { rateLimits: { primary: { usedPercent: 15, windowDurationMins: 300 } } },
+        }) + '\n');
+      }
+    }
+  });
+  const winRes = await probeCodexUsage({
+    codexPath: 'C:\\Users\\nick\\AppData\\Roaming\\npm\\codex.cmd',
+    platform: 'win32',
+    homeDir: '/home/tester',
+    env: {},
+    readFileFn: () => JSON.stringify({ tokens: { access_token: 'tok_win' } }),
+    fetchFn: async () => ({ ok: false, status: 500 }),
+    spawnFn: (cmd, args, opts) => {
+      winCmdCall = { cmd, args, opts };
+      return fakeWinChild;
+    },
+  });
+  assert.equal(winRes.session_pct, 15);
+  assert.match(winCmdCall.cmd, /cmd\.exe$/i);
+  assert.equal(winCmdCall.opts.windowsVerbatimArguments, true);
+
+  // 4. Stale resumeProvider='claude' does NOT trap a paused job after user switches primary_provider='codex'
+  const workBase = mkdtempSync(path.join(os.tmpdir(), 'pf-v111-r2-dir-'));
+  try {
+    clearProviderDegraded('claude');
+    clearProviderDegraded('codex');
+    const validHtml = '<!doctype html><html><head></head><body><script>window.__panfluenceSeek=function(){};</script></body></html>';
+    const called = [];
+    const res = await runV2Director({
+      bundle: {
+        job_id: 'j_r2_unblock',
+        brief: { script: 'Unblock test' },
+        ai_preferences: { primary_provider: 'codex', when_out: 'pause' },
+      },
+      downloadedAssets: [],
+      voiceResult: { durationS: 5 },
+      wordsManifest: { words: [], duration_s: 5 },
+      workDir: workBase,
+      inputsDir: workBase,
+      runtime: {},
+      hostInfo: { claude_path: '/bin/claude', codex_path: '/bin/codex', has_claude: true, has_codex: true },
+      resumeSessionId: 'stale-claude-sess-1',
+      resumeProvider: 'claude',
+      dryRun: false,
+      buildHeroContextSummaryFn: () => '',
+      sanitizeSocialTitleFn: (t) => String(t || ''),
+      buildSanitizedPackagingFn: (x) => x || { title: 'Test' },
+      extractAndStripPackagingFn: (html) => ({ html, packaging: null }),
+      isResumableJobErrorFn: () => false,
+      maxContinuations: 0,
+      runProcessFn: async (bin) => {
+        called.push(bin);
+        writeFileSync(path.join(workBase, 'index.html'), validHtml, 'utf8');
+        return { stdout: '', stderr: '' };
+      },
+    });
+    assert.deepEqual(called, ['/bin/codex']);
+    assert.equal(res.authoredBy, 'codex');
+  } finally {
     rmSync(workBase, { recursive: true, force: true });
   }
 });

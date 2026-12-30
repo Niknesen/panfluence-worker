@@ -1445,14 +1445,15 @@ export async function runV2Director({
       ? rawPolicy
       : (rawPolicy === 'backup' || rawPolicy === 'switch_backup' ? 'backup' : null);
 
+    const strictNoBackup = fallbackPolicy === 'pause' || fallbackPolicy === 'ask';
+    // Under explicit pause/ask, workspace primary_provider takes precedence over stale resumeProvider
+    // so switching Make main unblocks a paused job instead of trapping it on the exhausted provider.
+    const leadProvider = strictNoBackup
+      ? (preferredPrimary || resumeProvider || 'claude')
+      : (resumeProvider || preferredPrimary || 'claude');
+
     const baseProviders = [];
-    if (resumeProvider === 'codex') {
-      if (hostInfo?.codex_path) baseProviders.push('codex');
-      if (hostInfo?.claude_path) baseProviders.push('claude');
-    } else if (resumeProvider === 'claude') {
-      if (hostInfo?.claude_path) baseProviders.push('claude');
-      if (hostInfo?.codex_path) baseProviders.push('codex');
-    } else if (preferredPrimary === 'codex') {
+    if (leadProvider === 'codex') {
       if (hostInfo?.codex_path) baseProviders.push('codex');
       if (hostInfo?.claude_path) baseProviders.push('claude');
     } else {

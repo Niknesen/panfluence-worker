@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { buildSpawnSpec } from './platform.mjs';
 
 export const CLAUDE_OAUTH_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage?skip_spend=1';
 export const CODEX_WHAM_USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage';
@@ -11,7 +12,7 @@ const STALE_CACHE_GRACE_MS = 15 * 60 * 1000;
 const MAX_ISO_LEN = 40;
 
 function clampPct(raw) {
-  if (raw === null || raw === undefined || raw === '') return null;
+  if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
   const n = Number(raw);
   if (!Number.isFinite(n)) return null;
   return Math.max(0, Math.min(100, Math.round(n)));
@@ -144,9 +145,11 @@ export function parseCodexUsageResponse(data, nowMs = Date.now()) {
 
     const minsRaw = w.windowDurationMins ?? w.window_minutes;
     const secsRaw = w.limit_window_seconds ?? w.window_seconds;
-    const mins = Number.isFinite(Number(minsRaw))
+    const hasMins = minsRaw !== null && minsRaw !== undefined && minsRaw !== '' && typeof minsRaw !== 'boolean' && Number.isFinite(Number(minsRaw));
+    const hasSecs = secsRaw !== null && secsRaw !== undefined && secsRaw !== '' && typeof secsRaw !== 'boolean' && Number.isFinite(Number(secsRaw));
+    const mins = hasMins
       ? Math.round(Number(minsRaw))
-      : (Number.isFinite(Number(secsRaw)) ? Math.round(Number(secsRaw) / 60) : null);
+      : (hasSecs ? Math.round(Number(secsRaw) / 60) : null);
 
     const resetIso = toIsoTimestamp(w.resetsAt ?? w.resets_at ?? w.reset_at);
 
@@ -281,6 +284,7 @@ async function fetchJsonWithTimeout(url, headers, { fetchFn = globalThis.fetch, 
   if (typeof fetchFn !== 'function') return null;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(250, timeoutMs));
+  timer?.unref?.();
   try {
     const res = await fetchFn(url, {
       method: 'GET',
@@ -331,6 +335,7 @@ export async function probeClaudeUsage({
  */
 export function probeCodexAppServer({
   codexPath = 'codex',
+  platform = process.platform,
   spawnFn = spawn,
   timeoutMs = DEFAULT_USAGE_TIMEOUT_MS,
   nowMs = Date.now(),
@@ -340,41 +345,61 @@ export function probeCodexAppServer({
     if (!codexPath) return resolve(null);
     let settled = false;
     let proc = null;
+    let termTimer = null;
     let killTimer = null;
     let outBuf = '';
+
+    const clearExitTimers = () => {
+      if (termTimer) { clearTimeout(termTimer); termTimer = null; }
+      if (killTimer) { clearTimeout(killTimer); killTimer = null; }
+    };
 
     const finish = (val) => {
       if (settled) return;
       settled = true;
       clearTimeout(timeoutTimer);
-      clearTimeout(killTimer);
       if (proc) {
         try { proc.stdin?.end(); } catch {}
-        killTimer = setTimeout(() => {
-          try { proc.kill('SIGTERM'); } catch {}
+        termTimer = setTimeout(() => {
+          termTimer = null;
+          try { proc.kill?.('SIGTERM'); } catch {}
+          killTimer = setTimeout(() => {
+            killTimer = null;
+            try { proc.kill?.('SIGKILL'); } catch {}
+          }, 1500);
+          killTimer?.unref?.();
         }, 400);
-        killTimer?.unref?.();
+        termTimer?.unref?.();
       }
       resolve(val);
     };
 
     const timeoutTimer = setTimeout(() => finish(null), Math.max(250, timeoutMs));
+    timeoutTimer?.unref?.();
 
     try {
       const childEnv = { ...env };
       delete childEnv.PANFLUENCE_WORKER_TOKEN;
-      proc = spawnFn(codexPath, ['app-server'], {
+      const spec = buildSpawnSpec(codexPath, ['app-server'], { platform });
+      proc = spawnFn(spec.command, spec.args, {
         stdio: ['pipe', 'pipe', 'ignore'],
         env: childEnv,
         windowsHide: true,
+        ...(spec.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
       });
     } catch {
       return finish(null);
     }
 
     proc.stdin?.on?.('error', () => {});
-    proc.on('error', () => finish(null));
-    proc.on('exit', () => finish(null));
+    proc.on?.('error', () => {
+      clearExitTimers();
+      finish(null);
+    });
+    proc.on?.('exit', () => {
+      clearExitTimers();
+      finish(null);
+    });
     proc.unref?.();
 
     let initSent = false;
@@ -423,6 +448,7 @@ export function probeCodexAppServer({
  */
 export async function probeCodexUsage({
   codexPath = null,
+  platform = process.platform,
   homeDir = os.homedir(),
   env = process.env,
   readFileFn = (p) => readFileSync(p, 'utf8'),
@@ -450,7 +476,7 @@ export async function probeCodexUsage({
   }
 
   if (enableAppServerFallback && codexPath) {
-    return probeCodexAppServer({ codexPath, spawnFn, timeoutMs, nowMs, env });
+    return probeCodexAppServer({ codexPath, platform, spawnFn, timeoutMs, nowMs, env });
   }
   return null;
 }
@@ -513,6 +539,7 @@ export function createAiUsageTracker({
         Promise.resolve()
           .then(() => probeCodexFn({
             codexPath: hostInfo?.codex_path || null,
+            platform,
             homeDir,
             env,
             timeoutMs: effectiveTimeoutMs,
