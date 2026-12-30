@@ -80,7 +80,7 @@ function mkMockClient(bundle, { onProgress, onFail } = {}) {
 
 describe("F592 v1.0.3: Zero-Fail Self-Healing Local Worker", () => {
   it("exports v1.0.3 constants (8m idle watchdog, 45m outer ceiling, 3 continuations, 10m provider cooldown, 60/120/300s pause backoff)", () => {
-    assert.equal(WORKER_VERSION, '1.1.1');
+    assert.equal(WORKER_VERSION, '1.1.2');
     assert.equal(DIRECTOR_IDLE_TIMEOUT_MS, 8 * 60_000);
     assert.equal(DIRECTOR_MAX_TIMEOUT_MS, 45 * 60_000);
     assert.equal(MAX_DIRECTOR_CONTINUATIONS, 3);

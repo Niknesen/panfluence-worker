@@ -2,6 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { WORKER_VERSION } from './cli.mjs';
 import { buildSpawnSpec } from './platform.mjs';
 
 export const CLAUDE_OAUTH_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage?skip_spend=1';
@@ -437,7 +438,7 @@ export function probeCodexAppServer({
       }
     });
 
-    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'panfluence-worker', version: '1.1.1' } } });
+    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'panfluence-worker', version: WORKER_VERSION } } });
   });
 }
 

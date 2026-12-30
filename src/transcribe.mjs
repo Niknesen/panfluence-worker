@@ -134,6 +134,8 @@ export async function probeMedia(filePath, {
           fps,
           pixFmt: vStream?.pix_fmt || null,
           videoCodec: vStream?.codec_name || null,
+          hasBFrames: vStream && vStream.has_b_frames !== undefined && vStream.has_b_frames !== null ? Number(vStream.has_b_frames) : null,
+          alphaMode: vStream?.tags?.alpha_mode ?? vStream?.tags?.ALPHA_MODE ?? null,
           audioCodec: aStream?.codec_name || null,
           sampleRate: aStream ? Number(aStream.sample_rate) || 0 : 0,
           hasVideo: Boolean(vStream),
@@ -172,9 +174,10 @@ export async function probeMedia(filePath, {
     }
     const fpsMatch = vLine.match(/(\d+(?:\.\d+)?)\s*fps\b/i);
     if (fpsMatch) fps = Number(fpsMatch[1]);
-    const pixMatch = vLine.match(/\b(yuv420p10le|yuv420p10be|yuvj420p|yuvj422p|yuvj444p|yuv420p|yuv422p|yuv444p|rgb24|bgra|nv12)\b/);
-    if (pixMatch) pixFmt = pixMatch[1];
+    const pixMatch = vLine.match(/\b(yuva\w+|rgba\w*|bgra\w*|argb|abgr|gbrap\w*|ya\d+\w*|pal8|ayuv\w*|yuv420p10le|yuv420p10be|yuvj420p|yuvj422p|yuvj444p|yuv420p|yuv422p|yuv444p|rgb24|nv12)\b/i);
+    if (pixMatch) pixFmt = pixMatch[1].toLowerCase();
   }
+  const alphaMode = /\balpha_mode\s*:\s*1\b/i.test(text) ? '1' : null;
   return {
     durationS: Math.round(durationS * 1000) / 1000,
     width,
@@ -182,6 +185,8 @@ export async function probeMedia(filePath, {
     fps,
     pixFmt,
     videoCodec: vLine ? (vLine.match(/Video:\s*([a-z0-9_]+)/i)?.[1] || null) : null,
+    hasBFrames: null,
+    alphaMode,
     audioCodec: aLine ? (aLine.match(/Audio:\s*([a-z0-9_]+)/i)?.[1] || null) : null,
     sampleRate: aLine ? (Number(aLine.match(/(\d+)\s*Hz/i)?.[1]) || 0) : 0,
     hasVideo: Boolean(vLine),

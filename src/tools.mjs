@@ -791,8 +791,8 @@ async function main() {
       if (args.trim > 0) ffArgs.push('-t', String(Math.min(30, args.trim)));
       ffArgs.push(
         '-vf', 'scale=trunc(min(1080\\\\,iw)/2)*2:-2:flags=lanczos,format=yuv420p',
-        '-c:v', 'libx264', '-preset', 'fast', '-crf', '20',
-        '-g', '15', '-keyint_min', '15', '-pix_fmt', 'yuv420p',
+        '-c:v', 'libx264', '-preset', 'fast', '-tune', 'fastdecode', '-crf', '20',
+        '-g', '15', '-keyint_min', '15', '-bf', '0', '-pix_fmt', 'yuv420p',
         '-movflags', '+faststart', '-an', '-f', 'mp4', tmpOut,
       );
       const enc = runFfmpeg(ffArgs);

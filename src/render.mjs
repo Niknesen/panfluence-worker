@@ -1,10 +1,11 @@
-import { createReadStream, existsSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createHash, randomBytes } from 'node:crypto';
+import { createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isPathInsideRoot, spawnTool, terminateProcessTree, WorkerInterruptedError } from './platform.mjs';
 import { applyPolitePriority, computeFfmpegThreads } from './resources.mjs';
-import { probeMedia } from './transcribe.mjs';
+import { findFfprobePath, probeMedia } from './transcribe.mjs';
 import {
   assertNoStyleRefLeak,
   isReservedVendorThreePath,
@@ -48,6 +49,232 @@ export class QualityGateError extends Error {
 }
 
 export const ACCEPTED_OUTPUT_PIX_FMTS = Object.freeze(['yuv420p', 'yuvj420p']);
+export const DEFAULT_FRAME_TIMEOUT_MS = 30_000;
+export const VIDEO_PROXY_EXTENSIONS = Object.freeze(['.mp4', '.mov', '.m4v', '.mkv', '.webm', '.avi']);
+
+/**
+ * Returns true if the probed pixel format or container alpha_mode indicates an alpha channel
+ * (e.g. Blender transparent WebM/VP9 yuva420p, ProRes 4444, RGBA overlays).
+ * Alpha-bearing videos MUST NEVER be transcoded to opaque H.264 proxies.
+ */
+export function hasAlphaPixelFormat(pixFmt, { alphaMode = null } = {}) {
+  if (alphaMode === true || String(alphaMode ?? '').trim() === '1') return true;
+  if (typeof pixFmt !== 'string' || !pixFmt.trim()) return false;
+  return /^(yuva|rgba|bgra|argb|abgr|gbrap|ya\d|pal8|ayuv)/i.test(pixFmt.trim());
+}
+
+/**
+ * Decide whether a local video asset needs a fast-seeking Stage 4 render proxy
+ * (1080p max, zero B-frames, short GOP <= 15, standard yuv420p, compatible codec).
+ */
+export function shouldTranscodeForFastSeek(probe, {
+  ext = '',
+  maxShortSide = 1080,
+  maxLongSide = 1920,
+  maxGopFrames = 15,
+  targetCodec = 'h264',
+  targetFps = 30,
+} = {}) {
+  const normExt = String(ext || '').toLowerCase();
+  if (!probe || !probe.hasVideo) return { needed: false, reason: 'no_video' };
+  if (hasAlphaPixelFormat(probe.pixFmt, { alphaMode: probe.alphaMode })) {
+    return { needed: false, reason: 'alpha_preserved' };
+  }
+  // Conservatively preserve any alpha-capable container/codec when pixel format could not be probed
+  const normCodec = String(probe.videoCodec || '').toLowerCase();
+  if (!probe.pixFmt && (['.webm', '.mov', '.mkv'].includes(normExt) || ['prores', 'vp8', 'vp9', 'qtrle', 'png'].includes(normCodec))) {
+    return { needed: false, reason: normExt === '.webm' ? 'webm_unknown_alpha' : 'unknown_alpha_preserved' };
+  }
+  const expectedExt = targetCodec === 'h264' ? '.mp4' : '.webm';
+  const w = Number(probe.width) || 0;
+  const h = Number(probe.height) || 0;
+  const shortSide = Math.min(w, h);
+  const longSide = Math.max(w, h);
+  if (shortSide > maxShortSide || longSide > maxLongSide) {
+    return { needed: true, reason: 'oversized' };
+  }
+  if (probe.videoCodec && probe.videoCodec !== targetCodec) {
+    return { needed: true, reason: 'codec' };
+  }
+  if (normExt !== expectedExt) {
+    return { needed: true, reason: 'container' };
+  }
+  if (probe.pixFmt && probe.pixFmt !== 'yuv420p') {
+    return { needed: true, reason: 'pix_fmt' };
+  }
+  if (Number(probe.hasBFrames) > 0) {
+    return { needed: true, reason: 'b_frames' };
+  }
+  if (probe.fps && targetFps && Number(probe.fps) > Number(targetFps) + 1.5) {
+    return { needed: true, reason: 'high_fps' };
+  }
+  if (probe.gopFrames === null || probe.gopFrames === undefined || Number(probe.gopFrames) > maxGopFrames) {
+    return { needed: true, reason: 'long_gop' };
+  }
+  return { needed: false, reason: 'already_fast_seek' };
+}
+
+/**
+ * Build FFmpeg args for a fast-seeking ephemeral Stage 4 video render proxy.
+ * Preserves aspect ratio & portrait/landscape orientation (never upscales), strips audio
+ * (Stage 4 audio mix always uses original voice/source audio untouched), eliminates B-frames,
+ * and enforces short GOPs for <10ms frame-accurate random-access seeking inside Chromium.
+ */
+export function buildFastSeekProxyArgs({
+  inputPath,
+  outputPath,
+  targetCodec = 'h264',
+  useVideoToolbox = false,
+  maxShortSide = 1080,
+  maxLongSide = 1920,
+  gop = 12,
+  targetFps = 30,
+  sourceFps = null,
+  threads = 2,
+}) {
+  const safeThreads = String(Math.max(1, Number(threads) || 2));
+  const safeGop = String(Math.max(1, Math.round(Number(gop) || 12)));
+  const vfParts = [];
+  if (sourceFps && targetFps && Number(sourceFps) > Number(targetFps) + 1.5) {
+    vfParts.push(`fps=${Math.round(Number(targetFps))}`);
+  }
+  vfParts.push(
+    `scale=if(gte(iw\\,ih)\\,min(iw\\,${maxLongSide})\\,min(iw\\,${maxShortSide})):if(gte(iw\\,ih)\\,min(ih\\,${maxShortSide})\\,min(ih\\,${maxLongSide})):force_original_aspect_ratio=decrease`,
+    targetCodec === 'vp8'
+      ? 'scale=trunc(iw/2)*2:trunc(ih/2)*2'
+      : 'scale=trunc(iw/2)*2:trunc(ih/2)*2:out_range=tv:out_color_matrix=bt709',
+    'format=yuv420p',
+  );
+  const vf = vfParts.join(',');
+
+  if (targetCodec === 'vp8') {
+    return [
+      '-nostdin', '-y',
+      '-protocol_whitelist', 'file',
+      '-i', inputPath,
+      '-threads', safeThreads,
+      '-vf', vf,
+      '-c:v', 'libvpx',
+      '-deadline', 'realtime',
+      '-cpu-used', '8',
+      '-crf', '18',
+      '-b:v', '8M',
+      '-g', safeGop,
+      '-keyint_min', safeGop,
+      '-lag-in-frames', '0',
+      '-auto-alt-ref', '0',
+      '-slices', String(Math.max(1, Math.min(4, Number(threads) || 2))),
+      '-pix_fmt', 'yuv420p',
+      '-an',
+      '-f', 'webm',
+      outputPath,
+    ];
+  }
+
+  if (useVideoToolbox) {
+    return [
+      '-nostdin', '-y',
+      '-protocol_whitelist', 'file',
+      '-i', inputPath,
+      '-threads', safeThreads,
+      '-vf', vf,
+      '-c:v', 'h264_videotoolbox',
+      '-q:v', '70',
+      '-g', safeGop,
+      '-bf', '0',
+      '-allow_sw', '1',
+      '-pix_fmt', 'yuv420p',
+      '-color_range', 'tv',
+      '-colorspace', 'bt709',
+      '-color_primaries', 'bt709',
+      '-color_trc', 'bt709',
+      '-movflags', '+faststart',
+      '-an',
+      '-f', 'mp4',
+      outputPath,
+    ];
+  }
+
+  return [
+    '-nostdin', '-y',
+    '-protocol_whitelist', 'file',
+    '-i', inputPath,
+    '-threads', safeThreads,
+    '-vf', vf,
+    '-c:v', 'libx264',
+    '-preset', 'ultrafast',
+    '-tune', 'fastdecode',
+    '-crf', '18',
+    '-g', safeGop,
+    '-keyint_min', safeGop,
+    '-sc_threshold', '0',
+    '-bf', '0',
+    '-pix_fmt', 'yuv420p',
+    '-color_range', 'tv',
+    '-colorspace', 'bt709',
+    '-color_primaries', 'bt709',
+    '-color_trc', 'bt709',
+    '-movflags', '+faststart',
+    '-an',
+    '-f', 'mp4',
+    outputPath,
+  ];
+}
+
+/**
+ * Build Chromium headless launch arguments tuned for fast, deterministic Stage 4 frame capture
+ * across macOS, Windows, and Linux without breaking WebGL/Three.js.
+ */
+export function buildChromiumLaunchArgs({ platform = process.platform } = {}) {
+  const args = [
+    '--autoplay-policy=no-user-gesture-required',
+    '--ignore-gpu-blocklist',
+    '--enable-webgl',
+    '--mute-audio',
+    '--disable-ipc-flooding-protection',
+    '--disable-background-timer-throttling',
+    '--disable-renderer-backgrounding',
+    '--disable-backgrounding-occluded-windows',
+    '--disable-extensions',
+    '--disable-component-update',
+    '--no-first-run',
+  ];
+  if (platform === 'linux') {
+    args.push('--disable-dev-shm-usage');
+  }
+  return args;
+}
+
+/**
+ * Per-frame watchdog guard so a hung Chromium renderer tab or stalled CDP call
+ * can never freeze a Stage 4 render slot indefinitely.
+ */
+export function withFrameTimeout(promise, timeoutMs = DEFAULT_FRAME_TIMEOUT_MS, label = 'Stage 4 frame operation', { signal = null } = {}) {
+  if (signal?.aborted) {
+    return Promise.reject(new WorkerInterruptedError(`Stage 4 render aborted (${label})`));
+  }
+  const hasTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;
+  if (!hasTimeout && !signal) return promise;
+  let timer = null;
+  let onAbort = null;
+  const guardPromise = new Promise((_, reject) => {
+    if (hasTimeout) {
+      timer = setTimeout(() => {
+        reject(new Error(`Stage 4 render watchdog timeout after ${timeoutMs}ms (${label})`));
+      }, timeoutMs);
+    }
+    if (signal) {
+      onAbort = () => {
+        reject(new WorkerInterruptedError(`Stage 4 render aborted (${label})`));
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+  return Promise.race([promise, guardPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+  });
+}
 
 /**
  * Build FFmpeg args for Stage 4 MJPEG-to-H.264 video encoding.
@@ -72,7 +299,7 @@ export function buildMjpegEncodeArgs({
     '-threads', String(threads),
     '-vf', `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease:in_range=full:out_range=tv:out_color_matrix=bt709:flags=lanczos,pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2,format=yuv420p`,
     '-c:v', 'libx264',
-    '-preset', 'fast',
+    '-preset', 'veryfast',
     '-crf', '19',
     '-g', String(targetFps * 2),
     '-color_range', 'tv',
@@ -99,6 +326,8 @@ export async function startLocalAssetServer(workDir, {
   allowedRoots = null,
   threeVendorDir = null,
   blockedPaths = null,
+  videoProxyMap = null,
+  proxyRoot = null,
   platform = process.platform,
 } = {}) {
   const workReal = realpathSync(workDir);
@@ -130,7 +359,38 @@ export async function startLocalAssetServer(workDir, {
     } catch {}
   }
 
+  let activeProxyRootReal = null;
+  const setProxyRoot = (dir) => {
+    if (!dir) {
+      activeProxyRootReal = null;
+      return;
+    }
+    try {
+      if (existsSync(dir)) {
+        activeProxyRootReal = realpathSync(dir);
+      }
+    } catch {
+      activeProxyRootReal = null;
+    }
+  };
+  if (proxyRoot) setProxyRoot(proxyRoot);
+
   const server = http.createServer((req, res) => {
+    const isHead = req.method === 'HEAD';
+    const pipeSafe = (stream) => {
+      stream.on('error', () => {
+        try {
+          if (!res.headersSent) {
+            res.writeHead(500);
+            res.end();
+          } else {
+            res.destroy();
+          }
+        } catch {}
+      });
+      res.on('close', () => { if (!res.writableEnded) { try { stream.destroy(); } catch {} } });
+      stream.pipe(res);
+    };
     try {
       const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
       // Reserved offline Three.js r170 namespace (/vendor/three/...) — never falls through to workspace decoys
@@ -147,7 +407,8 @@ export async function startLocalAssetServer(workDir, {
           'Content-Length': String(vst.size),
           'Cache-Control': 'no-store',
         });
-        createReadStream(vendorRes.filePath).pipe(res);
+        if (isHead) { res.end(); return; }
+        pipeSafe(createReadStream(vendorRes.filePath));
         return;
       }
 
@@ -189,14 +450,33 @@ export async function startLocalAssetServer(workDir, {
         res.end('Forbidden');
         return;
       }
-      const st = statSync(real);
-      if (!st.isFile()) {
+      const origSt = statSync(real);
+      if (!origSt.isFile()) {
         res.writeHead(404);
         res.end('Not Found');
         return;
       }
+      let servePath = real;
+      let st = origSt;
       const ext = path.extname(real).toLowerCase();
-      const ct = MIME_TYPES[ext] || 'application/octet-stream';
+      let ct = MIME_TYPES[ext] || 'application/octet-stream';
+      const proxyEntry = videoProxyMap instanceof Map ? videoProxyMap.get(real) : null;
+      if (proxyEntry?.proxyPath && activeProxyRootReal && existsSync(proxyEntry.proxyPath)) {
+        try {
+          const lst = lstatSync(proxyEntry.proxyPath);
+          if (!lst.isSymbolicLink() && lst.isFile() && lst.size > 0) {
+            const proxyReal = realpathSync(proxyEntry.proxyPath);
+            if (
+              isPathInsideRoot(proxyReal, activeProxyRootReal, platform)
+              && !isStyleRefBlockedRequest('', proxyReal, blockedReals, platform)
+            ) {
+              servePath = proxyReal;
+              st = lst;
+              ct = proxyEntry.contentType || MIME_TYPES[path.extname(servePath).toLowerCase()] || ct;
+            }
+          }
+        } catch {}
+      }
       const range = req.headers.range;
       if (range) {
         const m = String(range).match(/^bytes=(\d*)-(\d*)$/);
@@ -219,7 +499,8 @@ export async function startLocalAssetServer(workDir, {
           'Content-Length': String(end - start + 1),
           'Cache-Control': 'no-store',
         });
-        createReadStream(real, { start, end }).pipe(res);
+        if (isHead) { res.end(); return; }
+        pipeSafe(createReadStream(servePath, { start, end }));
         return;
       }
       res.writeHead(200, {
@@ -228,10 +509,17 @@ export async function startLocalAssetServer(workDir, {
         'Accept-Ranges': 'bytes',
         'Cache-Control': 'no-store',
       });
-      createReadStream(real).pipe(res);
+      if (isHead) { res.end(); return; }
+      pipeSafe(createReadStream(servePath));
     } catch (err) {
-      res.writeHead(500);
-      res.end(String(err?.message || err));
+      try {
+        if (!res.headersSent) {
+          res.writeHead(500);
+          res.end(String(err?.message || err));
+        } else {
+          res.destroy();
+        }
+      } catch {}
     }
   });
 
@@ -243,11 +531,20 @@ export async function startLocalAssetServer(workDir, {
   return {
     port: addr.port,
     baseUrl: `http://127.0.0.1:${addr.port}`,
-    close: () => new Promise((resolve) => server.close(() => resolve())),
+    setProxyRoot,
+    close: () => new Promise((resolve) => {
+      server.close(() => resolve());
+      if (typeof server.closeAllConnections === 'function') {
+        try { server.closeAllConnections(); } catch {}
+      }
+    }),
   };
 }
 
-function runFfmpegExec(ffmpegPath, args, { cwd, timeoutMs = 300_000, platform = process.platform, captureStdout = false } = {}) {
+function runFfmpegExec(ffmpegPath, args, { cwd, timeoutMs = 300_000, platform = process.platform, captureStdout = false, signal = null } = {}) {
+  if (signal?.aborted) {
+    return Promise.reject(new WorkerInterruptedError('ffmpeg aborted by worker shutdown'));
+  }
   return new Promise((resolve, reject) => {
     const child = spawnTool(ffmpegPath, args, {
       cwd,
@@ -257,9 +554,25 @@ function runFfmpegExec(ffmpegPath, args, { cwd, timeoutMs = 300_000, platform = 
     });
     const outChunks = [];
     let stderr = '';
-    let timedOut = false;
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = signal ? () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      terminateProcessTree(child, { platform });
+      reject(new WorkerInterruptedError('ffmpeg aborted by worker shutdown'));
+    } : null;
+    if (signal && onAbort) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     const timer = setTimeout(() => {
-      timedOut = true;
+      if (settled) return;
+      settled = true;
+      cleanup();
       terminateProcessTree(child, { platform });
       reject(new Error(`ffmpeg timed out after ${timeoutMs}ms`));
     }, timeoutMs);
@@ -270,20 +583,267 @@ function runFfmpegExec(ffmpegPath, args, { cwd, timeoutMs = 300_000, platform = 
       if (stderr.length < 32_768) stderr += d.toString();
     });
     child.on('error', (err) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(err);
     });
-    child.on('close', (code, signal) => {
-      clearTimeout(timer);
-      if (timedOut) return;
-      if (signal === 'SIGTERM' || signal === 'SIGINT' || signal === 'SIGKILL') {
-        reject(new WorkerInterruptedError(`ffmpeg interrupted by ${signal}`));
+    child.on('close', (code, closeSignal) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (closeSignal === 'SIGTERM' || closeSignal === 'SIGINT' || closeSignal === 'SIGKILL') {
+        reject(new WorkerInterruptedError(`ffmpeg interrupted by ${closeSignal}`));
         return;
       }
       if (code === 0) resolve({ stdout: Buffer.concat(outChunks), stderr });
       else reject(new Error(`ffmpeg exited ${code}: ${stderr.slice(-400)}`));
     });
   });
+}
+
+async function probeVideoMaxGop(filePath, { ffmpegPath = null, ffprobePath = null, platform = process.platform, signal = null } = {}) {
+  const probeBin = ffprobePath || await findFfprobePath({ ffmpegPath, platform });
+  if (!probeBin) return null;
+  try {
+    const res = await runFfmpegExec(
+      probeBin,
+      ['-v', 'error', '-read_intervals', '%+4', '-select_streams', 'v:0', '-show_entries', 'packet=flags', '-of', 'csv=p=0', filePath],
+      { timeoutMs: 15_000, platform, captureStdout: true, signal },
+    );
+    const lines = res.stdout.toString('utf8').split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    if (lines.length === 0) return null;
+    let maxGap = 0;
+    let sinceKey = 0;
+    let sawKey = false;
+    for (const flags of lines) {
+      if (flags.includes('K')) {
+        if (sawKey && sinceKey > maxGap) maxGap = sinceKey;
+        sawKey = true;
+        sinceKey = 1;
+      } else {
+        sinceKey += 1;
+      }
+    }
+    if (sinceKey > maxGap) maxGap = sinceKey;
+    return maxGap;
+  } catch (err) {
+    if (err instanceof WorkerInterruptedError || signal?.aborted) throw err;
+    return null;
+  }
+}
+
+async function detectVideoToolboxEncoder(ffmpegPath, { platform = process.platform, signal = null } = {}) {
+  if (platform !== 'darwin' || !ffmpegPath) return false;
+  try {
+    const res = await runFfmpegExec(
+      ffmpegPath,
+      ['-hide_banner', '-encoders'],
+      { timeoutMs: 10_000, platform, captureStdout: true, signal },
+    );
+    return /\bh264_videotoolbox\b/.test(res.stdout.toString('utf8'));
+  } catch (err) {
+    if (err instanceof WorkerInterruptedError || signal?.aborted) throw err;
+    return false;
+  }
+}
+
+function collectCandidateVideos(workDir, { allowedRoots = null, blockedPaths = null, platform = process.platform, maxDepth = 4 } = {}) {
+  const workReal = realpathSync(workDir);
+  const canonicalRoots = [workReal];
+  for (const r of (Array.isArray(allowedRoots) ? allowedRoots : [])) {
+    if (!r) continue;
+    try {
+      if (existsSync(r)) {
+        const cr = realpathSync(r);
+        if (!canonicalRoots.includes(cr)) canonicalRoots.push(cr);
+      }
+    } catch {}
+  }
+  const blockedReals = [];
+  const styleRefDir = path.join(workReal, STYLE_REF_DIR_NAME);
+  if (existsSync(styleRefDir)) {
+    try { blockedReals.push(realpathSync(styleRefDir)); } catch {}
+  }
+  for (const bp of (Array.isArray(blockedPaths) ? blockedPaths : [])) {
+    if (!bp) continue;
+    try {
+      if (existsSync(bp)) {
+        const cr = realpathSync(bp);
+        if (!blockedReals.includes(cr)) blockedReals.push(cr);
+      }
+    } catch {}
+  }
+
+  const SKIP_DIRS = new Set(['.git', 'node_modules', STYLE_REF_DIR_NAME, '.render_proxies', 'out']);
+  const seenReal = new Map();
+  const walk = (dir, depth) => {
+    if (depth > maxDepth) return;
+    let entries = [];
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      if (!ent?.name || ent.name.startsWith('.')) continue;
+      if (ent.isDirectory() && SKIP_DIRS.has(ent.name)) continue;
+      const full = path.join(dir, ent.name);
+      const rel = path.relative(workReal, full).split(path.sep).join('/');
+      if (isStyleRefBlockedRequest(rel, null, blockedReals, platform)) continue;
+      let st;
+      try { st = statSync(full); } catch { continue; }
+      if (st.isDirectory()) {
+        if (!ent.isSymbolicLink()) walk(full, depth + 1);
+        continue;
+      }
+      if (!st.isFile()) continue;
+      const ext = path.extname(ent.name).toLowerCase();
+      if (!VIDEO_PROXY_EXTENSIONS.includes(ext)) continue;
+      let real;
+      try { real = realpathSync(full); } catch { continue; }
+      if (!canonicalRoots.some((rootDir) => isPathInsideRoot(real, rootDir, platform))) continue;
+      if (isStyleRefBlockedRequest(rel, real, blockedReals, platform)) continue;
+      if (!seenReal.has(real)) {
+        seenReal.set(real, { real, rel, ext: path.extname(real).toLowerCase() || ext });
+      }
+    }
+  };
+  walk(workReal, 0);
+  return Array.from(seenReal.values());
+}
+
+/**
+ * Transcode heavy, oversized, B-frame, or long-GOP video inputs referenced from workDir
+ * into ephemeral fast-seeking local render proxies (without ever mutating original inputs).
+ * Transparently mapped by canonical real path inside startLocalAssetServer().
+ */
+export async function prepareFastSeekVideoProxies({
+  workDir,
+  outDir,
+  allowedRoots = null,
+  blockedPaths = null,
+  ffmpegPath,
+  ffprobePath = null,
+  targetFps = 30,
+  targetCodec = 'h264',
+  gop = null,
+  threads = 2,
+  platform = process.platform,
+  signal = null,
+  log = () => {},
+} = {}) {
+  let proxyDir = null;
+  const proxyMap = new Map();
+  if (!workDir || !existsSync(workDir) || !ffmpegPath) {
+    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0 };
+  }
+  const candidates = collectCandidateVideos(workDir, { allowedRoots, blockedPaths, platform });
+  if (candidates.length === 0) {
+    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0 };
+  }
+
+  let videoToolboxChecked = false;
+  let hasVideoToolbox = false;
+  let transcodedCount = 0;
+  let skippedCount = 0;
+  const outExt = targetCodec === 'vp8' ? '.webm' : '.mp4';
+  const contentType = targetCodec === 'vp8' ? 'video/webm' : 'video/mp4';
+
+  for (const cand of candidates) {
+    if (signal?.aborted) {
+      throw new WorkerInterruptedError('Fast-seek proxy preparation aborted by worker shutdown');
+    }
+    let probe;
+    try {
+      probe = await probeMedia(cand.real, { ffmpegPath, ffprobePath, platform, signal });
+      if (probe.hasVideo && !hasAlphaPixelFormat(probe.pixFmt, { alphaMode: probe.alphaMode })) {
+        probe.gopFrames = await probeVideoMaxGop(cand.real, { ffmpegPath, ffprobePath, platform, signal });
+      }
+    } catch (err) {
+      if (err instanceof WorkerInterruptedError || signal?.aborted) throw err;
+      skippedCount += 1;
+      continue;
+    }
+
+    const decision = shouldTranscodeForFastSeek(probe, {
+      ext: cand.ext,
+      targetCodec,
+      targetFps,
+    });
+    if (!decision.needed) {
+      skippedCount += 1;
+      continue;
+    }
+
+    if (targetCodec === 'h264' && !videoToolboxChecked) {
+      videoToolboxChecked = true;
+      hasVideoToolbox = await detectVideoToolboxEncoder(ffmpegPath, { platform, signal });
+    }
+
+    if (!proxyDir) {
+      mkdirSync(outDir, { recursive: true });
+      proxyDir = mkdtempSync(path.join(outDir, '.render_proxies-'));
+    }
+    const key = createHash('sha256').update(cand.real).digest('hex').slice(0, 16);
+    const nonce = randomBytes(4).toString('hex');
+    const proxyPath = path.join(proxyDir, `proxy_${key}${outExt}`);
+    const tmpPath = path.join(proxyDir, `proxy_${key}.${nonce}.tmp`);
+    const t0 = Date.now();
+    try {
+      let encoded = false;
+      const effectiveGop = Number.isFinite(Number(gop)) && Number(gop) > 0
+        ? Math.round(Number(gop))
+        : (probe.durationS > 0 && probe.durationS <= 180 ? 1 : 8);
+      if (targetCodec === 'h264' && hasVideoToolbox) {
+        try {
+          const vtArgs = buildFastSeekProxyArgs({
+            inputPath: cand.real,
+            outputPath: tmpPath,
+            targetCodec,
+            useVideoToolbox: true,
+            gop: effectiveGop,
+            targetFps,
+            sourceFps: probe.fps,
+            threads,
+          });
+          await runFfmpegExec(ffmpegPath, vtArgs, { cwd: proxyDir, platform, signal, timeoutMs: 300_000 });
+          encoded = true;
+        } catch (vtErr) {
+          if (vtErr instanceof WorkerInterruptedError || signal?.aborted) throw vtErr;
+          hasVideoToolbox = false;
+          try { rmSync(tmpPath, { force: true }); } catch {}
+          log(`Fast-seek proxy VideoToolbox fallback to libx264 for ${cand.rel}: ${vtErr?.message?.slice(0, 120) || vtErr}`);
+        }
+      }
+      if (!encoded) {
+        const args = buildFastSeekProxyArgs({
+          inputPath: cand.real,
+          outputPath: tmpPath,
+          targetCodec,
+          useVideoToolbox: false,
+          gop: effectiveGop,
+          targetFps,
+          sourceFps: probe.fps,
+          threads,
+        });
+        await runFfmpegExec(ffmpegPath, args, { cwd: proxyDir, platform, signal, timeoutMs: 300_000 });
+      }
+      if (existsSync(tmpPath) && statSync(tmpPath).size > 1024) {
+        renameSync(tmpPath, proxyPath);
+        proxyMap.set(cand.real, { proxyPath, contentType });
+        transcodedCount += 1;
+        log(`Prepared fast-seek ${targetCodec.toUpperCase()} proxy for ${cand.rel} (reason=${decision.reason}, ${Date.now() - t0}ms).`);
+      } else {
+        try { rmSync(tmpPath, { force: true }); } catch {}
+        skippedCount += 1;
+      }
+    } catch (err) {
+      try { rmSync(tmpPath, { force: true }); } catch {}
+      if (err instanceof WorkerInterruptedError || signal?.aborted) throw err;
+      log(`Fast-seek proxy skipped for ${cand.rel} (using original): ${err?.message?.slice(0, 160) || err}`);
+      skippedCount += 1;
+    }
+  }
+
+  const proxyRoot = proxyDir && existsSync(proxyDir) ? realpathSync(proxyDir) : null;
+  return { proxyDir, proxyRoot, proxyMap, transcodedCount, skippedCount };
 }
 
 async function loadChromium(playwrightRef) {
@@ -308,7 +868,7 @@ async function loadChromium(playwrightRef) {
  *  - window.__hf.seek(t)        (HyperFrames contract)
  *  - GSAP globalTimeline, CSS/Web Animations, and frame-accurate <video> seeking.
  */
-async function seekPageToTime(page, timeSec) {
+export async function seekPageToTime(page, timeSec) {
   await page.evaluate(async (t) => {
     window.__panfluenceCurrentTime = t;
     const videos = Array.from(document.querySelectorAll('video'));
@@ -341,46 +901,90 @@ async function seekPageToTime(page, timeSec) {
       }
     }
 
-    for (let vi = 0; vi < videos.length; vi += 1) {
-      const v = videos[vi];
-      try {
-        v.pause();
-        const customMutated = handledVideo || v.seeking || Math.abs((v.currentTime || 0) - prevTimes[vi]) > 1e-4;
-        if (customMutated) {
-          if (v.seeking) {
-            await new Promise((resolve) => {
-              let done = false;
-              const finish = () => { if (!done) { done = true; resolve(); } };
-              v.addEventListener('seeked', finish, { once: true });
-              setTimeout(finish, 350);
-            });
+    const hasCanvas = document.querySelector('canvas') !== null;
+    const waitVideoReady = (v, setTarget = null) => new Promise((resolve) => {
+      let done = false;
+      let timer = null;
+      const cleanup = () => {
+        if (timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        try { v.removeEventListener('seeked', onSeeked); } catch {}
+        try { v.removeEventListener('error', finish); } catch {}
+        try { v.removeEventListener('loadeddata', finish); } catch {}
+        try { v.removeEventListener('canplay', finish); } catch {}
+      };
+      const finish = () => {
+        if (!done) {
+          done = true;
+          cleanup();
+          resolve();
+        }
+      };
+      const onSeeked = () => {
+        if (v.readyState >= 2) {
+          finish();
+        } else {
+          v.addEventListener('loadeddata', finish, { once: true });
+          v.addEventListener('canplay', finish, { once: true });
+        }
+      };
+      v.addEventListener('seeked', onSeeked, { once: true });
+      v.addEventListener('error', finish, { once: true });
+      timer = setTimeout(finish, 1500);
+      if (setTarget !== null) {
+        v.currentTime = setTarget;
+      } else if (!v.seeking) {
+        onSeeked();
+      }
+    });
+
+    if (videos.length > 0) {
+      await Promise.all(videos.map((v, vi) => (async () => {
+        try {
+          if (v.error || v.readyState < 1 || (!v.currentSrc && !v.src)) return;
+          v.pause();
+          const customMutated = handledVideo || v.seeking || Math.abs((v.currentTime || 0) - prevTimes[vi]) > 1e-4;
+          if (customMutated) {
+            if (v.seeking) {
+              await waitVideoReady(v, null);
+            }
+            return;
           }
-          continue;
-        }
-        const start = Number(v.dataset.start || 0);
-        const trim = Number(v.dataset.trimStart || 0);
-        const rate = Number(v.dataset.rate || 1) || 1;
-        const rawTarget = Math.max(0, trim + Math.max(0, t - start) * rate);
-        const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : rawTarget;
-        const target = Math.min(Math.max(0, dur - 0.01), rawTarget);
-        if (Math.abs((v.currentTime || 0) - target) > 0.012 && v.readyState >= 1) {
-          await new Promise((resolve) => {
-            let done = false;
-            const finish = () => {
-              if (!done) {
-                done = true;
-                resolve();
-              }
-            };
-            v.addEventListener('seeked', finish, { once: true });
-            setTimeout(finish, 350);
-            v.currentTime = target;
-          });
-        }
-      } catch {}
+          // Skip truly hidden/offscreen <video> elements when no <canvas> exists to read them via drawImage()
+          if (!hasCanvas) {
+            const cs = window.getComputedStyle(v);
+            const rect = v.getBoundingClientRect();
+            const isHidden = cs.display === 'none'
+              || cs.visibility === 'hidden'
+              || cs.visibility === 'collapse'
+              || Number(cs.opacity) <= 0.001
+              || rect.width <= 0
+              || rect.height <= 0;
+            if (isHidden) return;
+          } else {
+            const dsStart = v.dataset.start !== undefined && v.dataset.start !== '' ? Number(v.dataset.start) : null;
+            const dsEnd = v.dataset.end !== undefined && v.dataset.end !== '' ? Number(v.dataset.end) : null;
+            if ((dsStart !== null && Number.isFinite(dsStart) && t < dsStart - 0.05)
+              || (dsEnd !== null && Number.isFinite(dsEnd) && t > dsEnd + 0.05)) {
+              return;
+            }
+          }
+          const start = Number(v.dataset.start || 0);
+          const trim = Number(v.dataset.trimStart || 0);
+          const rate = Number(v.dataset.rate || 1) || 1;
+          const rawTarget = Math.max(0, trim + Math.max(0, t - start) * rate);
+          const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : rawTarget;
+          const target = Math.min(Math.max(0, dur - 0.01), rawTarget);
+          if (Math.abs((v.currentTime || 0) - target) > 0.012) {
+            await waitVideoReady(v, target);
+          }
+        } catch {}
+      })()));
     }
 
-    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    await new Promise((resolve) => requestAnimationFrame(resolve));
   }, timeSec);
 }
 
@@ -399,6 +1003,7 @@ export async function mixMasterAudio({
   ffmpegPath,
   ffmpegThreads = computeFfmpegThreads(),
   platform = process.platform,
+  signal = null,
 } = {}) {
   mkdirSync(path.dirname(outPath), { recursive: true });
   const safeDur = Math.max(1.0, Number(durationS) || 5.0);
@@ -422,7 +1027,7 @@ export async function mixMasterAudio({
         '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le',
         outPath,
       ],
-      { cwd: path.dirname(outPath), platform },
+      { cwd: path.dirname(outPath), platform, signal },
     );
     return { audioPath: outPath, hasVoice: false, hasMusic: false, sfxCount: 0 };
   }
@@ -529,7 +1134,7 @@ export async function mixMasterAudio({
       '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le',
       outPath,
     ],
-    { cwd: path.dirname(outPath), platform },
+    { cwd: path.dirname(outPath), platform, signal },
   );
 
   return {
@@ -580,11 +1185,12 @@ export async function verifyRenderedReel({
   expectedDurationS = null,
   ffmpegPath,
   platform = process.platform,
+  signal = null,
 } = {}) {
   if (!reelPath || !existsSync(reelPath)) {
     throw new QualityGateError('Quality gate failed: reel.mp4 was not produced');
   }
-  const probe = await probeMedia(reelPath, { ffmpegPath, platform });
+  const probe = await probeMedia(reelPath, { ffmpegPath, platform, signal });
   if (!probe.hasVideo) {
     throw new QualityGateError('Quality gate failed: reel.mp4 contains no video stream', { probe });
   }
@@ -632,7 +1238,7 @@ export async function verifyRenderedReel({
   const posterRgbRes = await runFfmpegExec(
     ffmpegPath,
     ['-v', 'error', '-i', posterPath, '-vf', `scale=${thumbW}:${thumbH}`, '-f', 'rawvideo', '-pix_fmt', 'rgb24', 'pipe:1'],
-    { captureStdout: true, platform, timeoutMs: 30_000 },
+    { captureStdout: true, platform, timeoutMs: 30_000, signal },
   );
   const posterLuma = rgbMeanBrightness(posterRgbRes.stdout);
   if (posterLuma < 5.0) {
@@ -662,7 +1268,7 @@ export async function verifyRenderedReel({
         '-pix_fmt', 'rgb24',
         'pipe:1',
       ],
-      { captureStdout: true, platform, timeoutMs: 30_000 },
+      { captureStdout: true, platform, timeoutMs: 30_000, signal },
     );
     if (res.stdout.length >= expectedBytes) {
       const fbuf = res.stdout.subarray(0, expectedBytes);
@@ -714,14 +1320,25 @@ export async function verifyRenderedReel({
  * Stage 3 & 4 — True 30fps Deterministic Frame-Accurate Chromium Compositor + Pro Audio Mix + Quality Gate.
  * Streams every rendered frame directly to ffmpeg via image2pipe (flat RAM, zero giant temp frame folders, ZERO -loop 1!).
  */
-function waitForDrainOrExit(stream, ffDone) {
+function waitForDrainOrExit(stream, ffDone, { signal = null } = {}) {
+  if (signal?.aborted) {
+    return Promise.reject(new WorkerInterruptedError('Stage 4 render aborted while draining ffmpeg stdin'));
+  }
   return new Promise((resolve, reject) => {
     let settled = false;
+    const onAbort = signal ? () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new WorkerInterruptedError('Stage 4 render aborted while draining ffmpeg stdin'));
+    } : null;
     const cleanup = () => {
       stream.off('drain', onDrain);
       stream.off('close', onClose);
       stream.off('error', onError);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
     };
+    if (signal && onAbort) signal.addEventListener('abort', onAbort, { once: true });
     const onDrain = () => {
       if (settled) return;
       settled = true;
@@ -782,6 +1399,9 @@ export async function renderV2Timeline({
   ffmpegThreads = computeFfmpegThreads(),
   platform = process.platform,
   buildPromoExcerptFn = null,
+  frameTimeoutMs = DEFAULT_FRAME_TIMEOUT_MS,
+  enableFastSeekProxies = true,
+  signal = null,
   onProgress = null,
   log = () => {},
 }) {
@@ -807,9 +1427,11 @@ export async function renderV2Timeline({
   let durationS = Number(durationSeconds || wordsManifest?.duration_s) || 0;
   if (durationS <= 0 && audioPath && existsSync(audioPath)) {
     try {
-      const p = await probeMedia(audioPath, { ffmpegPath: runtime.ffmpegPath, platform });
+      const p = await probeMedia(audioPath, { ffmpegPath: runtime.ffmpegPath, platform, signal });
       if (p.durationS > 0.2) durationS = p.durationS;
-    } catch {}
+    } catch (err) {
+      if (err instanceof WorkerInterruptedError || signal?.aborted) throw err;
+    }
   }
   if (durationS <= 0) durationS = 5.0;
   durationS = Math.max(1.0, Math.round(durationS * 1000) / 1000);
@@ -832,10 +1454,12 @@ export async function renderV2Timeline({
       styleBlocked.push(a.localPath);
     }
   }
+  const videoProxyMap = new Map();
   const server = await startLocalAssetServer(serveRoot, {
     allowedRoots: allowedDirs,
     threeVendorDir: effectiveThreeVendor,
     blockedPaths: styleBlocked,
+    videoProxyMap,
     platform,
   });
 
@@ -843,22 +1467,20 @@ export async function renderV2Timeline({
   const masterAudioPath = path.join(outDir, '.master_audio.wav');
   const posterPath = path.join(outDir, 'poster.jpg');
   const reelPath = path.join(outDir, 'reel.mp4');
+  let createdProxyDir = null;
   let browser = null;
   let ffmpegChild = null;
+  let proxiesPrepared = 0;
 
   try {
+    if (signal?.aborted) {
+      throw new WorkerInterruptedError('Stage 4 render aborted by worker shutdown');
+    }
     const executablePath = runtime?.chromiumExecutablePath || process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined;
     browser = await chromium.launch({
       headless: true,
       ...(executablePath ? { executablePath } : {}),
-      args: [
-        '--autoplay-policy=no-user-gesture-required',
-        '--ignore-gpu-blocklist',
-        '--enable-webgl',
-        '--disable-background-timer-throttling',
-        '--disable-renderer-backgrounding',
-        '--disable-backgrounding-occluded-windows',
-      ],
+      args: buildChromiumLaunchArgs({ platform }),
     });
     try { applyPolitePriority(browser.process?.()?.pid, { platform }); } catch {}
 
@@ -867,6 +1489,41 @@ export async function renderV2Timeline({
       deviceScaleFactor: 1,
     });
     const page = await context.newPage();
+
+    if (enableFastSeekProxies) {
+      const h264Supported = await page.evaluate(() => {
+        try {
+          const v = document.createElement('video');
+          return Boolean(
+            v.canPlayType('video/mp4; codecs="avc1.42E01E"')
+            || v.canPlayType('video/mp4; codecs="avc1.640028"'),
+          );
+        } catch {
+          return false;
+        }
+      }).catch(() => true);
+      const proxyRes = await prepareFastSeekVideoProxies({
+        workDir: serveRoot,
+        outDir,
+        allowedRoots: allowedDirs,
+        blockedPaths: styleBlocked,
+        ffmpegPath: runtime.ffmpegPath,
+        targetFps,
+        targetCodec: h264Supported ? 'h264' : 'vp8',
+        threads,
+        platform,
+        signal,
+        log,
+      });
+      createdProxyDir = proxyRes.proxyDir;
+      if (proxyRes.proxyRoot) {
+        server.setProxyRoot(proxyRes.proxyRoot);
+      }
+      for (const [k, v] of proxyRes.proxyMap.entries()) {
+        videoProxyMap.set(k, v);
+      }
+      proxiesPrepared = proxyRes.transcodedCount;
+    }
 
     // Block all non-loopback network egress so Chromium cannot leak local assets or depend on external CDNs
     await page.route('**/*', (route) => {
@@ -953,19 +1610,47 @@ export async function renderV2Timeline({
     let bestPosterBuf = null;
     let bestPosterScore = -1;
 
-    log(`Rendering ${totalFrames} deterministic frames (${targetWidth}x${targetHeight} @ ${targetFps}fps, ${durationS}s)...`);
+    log(`Rendering ${totalFrames} deterministic frames (${targetWidth}x${targetHeight} @ ${targetFps}fps, ${durationS}s, proxies=${proxiesPrepared})...`);
+
+    const loopStartedAt = Date.now();
+    let lastProgressCbAt = loopStartedAt;
+    let lastDiagLogAt = loopStartedAt;
+    const progressStride = Math.max(1, Math.min(targetFps, 15));
 
     for (let f = 0; f < totalFrames; f += 1) {
+      if (signal?.aborted) {
+        throw new WorkerInterruptedError(`Stage 4 render aborted at frame ${f}/${totalFrames}`);
+      }
       if (ffEarlyError) throw ffEarlyError;
       const t = f / targetFps;
-      await seekPageToTime(page, t);
+      await withFrameTimeout(
+        seekPageToTime(page, t),
+        frameTimeoutMs,
+        `frame ${f + 1}/${totalFrames} seek`,
+        { signal },
+      );
       if (ffEarlyError) throw ffEarlyError;
       let frameBuf;
       if (cdp) {
-        const res = await cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 92 });
+        const res = await withFrameTimeout(
+          cdp.send('Page.captureScreenshot', {
+            format: 'jpeg',
+            quality: 92,
+            fromSurface: true,
+            optimizeForSpeed: true,
+          }),
+          frameTimeoutMs,
+          `frame ${f + 1}/${totalFrames} captureScreenshot`,
+          { signal },
+        );
         frameBuf = Buffer.from(res.data, 'base64');
       } else {
-        frameBuf = await page.screenshot({ type: 'jpeg', quality: 92 });
+        frameBuf = await withFrameTimeout(
+          page.screenshot({ type: 'jpeg', quality: 92 }),
+          frameTimeoutMs,
+          `frame ${f + 1}/${totalFrames} page.screenshot`,
+          { signal },
+        );
       }
 
       // Track highest-detail poster candidate (JPEG entropy correlates directly with rich visual content vs blank frames)
@@ -976,16 +1661,24 @@ export async function renderV2Timeline({
 
       if (ffEarlyError) throw ffEarlyError;
       if (!ffmpegChild.stdin.write(frameBuf)) {
-        await waitForDrainOrExit(ffmpegChild.stdin, ffDone);
+        await waitForDrainOrExit(ffmpegChild.stdin, ffDone, { signal });
       }
 
-      if (typeof onProgress === 'function' && (f % targetFps === 0 || f === totalFrames - 1)) {
+      const now = Date.now();
+      if (typeof onProgress === 'function' && (f % progressStride === 0 || (now - lastProgressCbAt) >= 2000 || f === totalFrames - 1)) {
+        lastProgressCbAt = now;
         try { onProgress(f + 1, totalFrames); } catch {}
+      }
+      if ((now - lastDiagLogAt) >= 15_000 || f === totalFrames - 1) {
+        lastDiagLogAt = now;
+        const elapsedMs = Math.max(1, now - loopStartedAt);
+        const msPerFrame = (elapsedMs / (f + 1)).toFixed(1);
+        log(`Stage 4 frame ${f + 1}/${totalFrames} (${((f + 1) / totalFrames * 100).toFixed(0)}%, ${msPerFrame} ms/frame avg)`);
       }
     }
 
     ffmpegChild.stdin.end();
-    await ffDone;
+    await withFrameTimeout(ffDone, 0, 'ffmpeg finalize', { signal });
     ffmpegChild = null;
 
     if (bestPosterBuf) {
@@ -1011,11 +1704,24 @@ export async function renderV2Timeline({
       try { rmSync(videoOnlyPath, { force: true }); } catch {}
     }
     if (browser) {
-      try { await browser.close(); } catch {}
+      const browserProc = browser.process?.();
+      try {
+        await withFrameTimeout(browser.close(), 5_000, 'browser.close');
+      } catch {
+        if (browserProc) {
+          try { terminateProcessTree(browserProc, { platform, graceMs: 1000 }); } catch {}
+        }
+      }
     }
     await server.close();
+    if (createdProxyDir) {
+      try { rmSync(createdProxyDir, { recursive: true, force: true }); } catch {}
+    }
   }
 
+  if (signal?.aborted) {
+    throw new WorkerInterruptedError('Stage 4 render aborted before audio mix');
+  }
   // Stage 4: Pro Audio Mix (voice + ducked music + SFX -> EBU R128 -14 LUFS)
   const audioMixResult = await mixMasterAudio({
     voicePath: audioPath,
@@ -1025,6 +1731,7 @@ export async function renderV2Timeline({
     ffmpegPath: runtime.ffmpegPath,
     ffmpegThreads: threads,
     platform,
+    signal,
   });
 
   // Final mux with promo-preserving MP4 metadata & +faststart
@@ -1061,7 +1768,7 @@ export async function renderV2Timeline({
       '-shortest',
       reelPath,
     ],
-    { cwd: outDir, platform },
+    { cwd: outDir, platform, signal },
   );
 
   // Clean intermediate files before quality gate
@@ -1078,6 +1785,7 @@ export async function renderV2Timeline({
     expectedDurationS: durationS,
     ffmpegPath: runtime.ffmpegPath,
     platform,
+    signal,
   });
 
   return {

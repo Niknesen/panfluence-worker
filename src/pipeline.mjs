@@ -564,6 +564,9 @@ export async function runLocalRender({
   fps = null,
   ffmpegThreads = computeFfmpegThreads(),
   platform = process.platform,
+  frameTimeoutMs = undefined,
+  enableFastSeekProxies = undefined,
+  signal = null,
   onProgress = null,
   log = () => {},
 }) {
@@ -584,6 +587,9 @@ export async function runLocalRender({
     fps,
     ffmpegThreads,
     platform,
+    ...(frameTimeoutMs !== undefined ? { frameTimeoutMs } : {}),
+    ...(enableFastSeekProxies !== undefined ? { enableFastSeekProxies } : {}),
+    signal,
     buildPromoExcerptFn: buildPromoPreservingExcerpt,
     onProgress,
     log,
@@ -666,6 +672,40 @@ function inferCheckpointPercent(verified) {
  *   - Retries transient errors with exponential backoff while preserving completed stages.
  *   - Keeps raw CLI diagnostics strictly in ~/.panfluence/worker.log (never sent to Panfluence).
  */
+/**
+ * Smooth Stage 4 render progress reporter:
+ * Emits whenever percent advances by >= minPctStep (default +2%), OR >= maxIntervalMs (default 20s)
+ * has elapsed while frame count advanced, OR on the final frame if not yet at endPct.
+ */
+export function createRenderProgressReporter({
+  startPct = 65,
+  endPct = 84,
+  minPctStep = 2,
+  maxIntervalMs = 20_000,
+  nowFn = Date.now,
+  onReport = () => {},
+} = {}) {
+  const span = Math.max(1, endPct - startPct);
+  let lastReportedPct = startPct;
+  let lastReportedFrame = 0;
+  let lastEmitAt = nowFn();
+  return function handleFrameProgress(frame, total) {
+    const safeFrame = Math.max(0, Number(frame) || 0);
+    const safeTotal = Math.max(1, Number(total) || 1);
+    const pct = Math.min(endPct, startPct + Math.floor((safeFrame / safeTotal) * span));
+    const now = nowFn();
+    const advancedEnoughPct = pct >= lastReportedPct + minPctStep;
+    const reachedEnd = safeFrame >= safeTotal && pct > lastReportedPct;
+    const heartbeatDue = safeFrame > lastReportedFrame && (now - lastEmitAt) >= maxIntervalMs;
+    if (advancedEnoughPct || reachedEnd || heartbeatDue) {
+      if (pct > lastReportedPct) lastReportedPct = pct;
+      if (safeFrame > lastReportedFrame) lastReportedFrame = safeFrame;
+      lastEmitAt = now;
+      onReport(lastReportedPct, { frame: safeFrame, total: safeTotal });
+    }
+  };
+}
+
 export async function executeJob({
   client,
   claim,
@@ -1049,7 +1089,15 @@ export async function executeJob({
             throw new WorkerInterruptedError('Worker shutdown aborted Stage 4 render before start');
           }
           if (pauseAttempt === 0) await reportBestEffort('rendering', 65, 'Lighting the scene');
-          let lastRenderPct = 65;
+          const onRenderProgress = createRenderProgressReporter({
+            startPct: 65,
+            endPct: 84,
+            minPctStep: 2,
+            maxIntervalMs: 20_000,
+            onReport: (pct) => {
+              reportBestEffort('rendering', pct, 'Rendering final frames').catch(() => {});
+            },
+          });
           rendered = await renderFn({
             bundle,
             htmlPath: authored.htmlPath,
@@ -1063,14 +1111,9 @@ export async function executeJob({
             mixManifest: authored.mixManifest || null,
             ffmpegThreads,
             dryRun,
+            signal,
             log,
-            onProgress: (frame, total) => {
-              const pct = Math.min(84, 65 + Math.floor((frame / Math.max(1, total)) * 19));
-              if (pct >= lastRenderPct + 6) {
-                lastRenderPct = pct;
-                reportBestEffort('rendering', pct, 'Rendering final frames').catch(() => {});
-              }
-            },
+            onProgress: onRenderProgress,
           });
         } finally {
           if (releaseRenderSlot) {
