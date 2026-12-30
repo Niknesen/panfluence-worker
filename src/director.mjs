@@ -1437,8 +1437,22 @@ export async function runV2Director({
       };
     }
 
+    const rawPrefs = bundle?.ai_preferences && typeof bundle.ai_preferences === 'object' ? bundle.ai_preferences : {};
+    const rawPrimary = String(rawPrefs.primary_provider || '').trim().toLowerCase();
+    const preferredPrimary = rawPrimary === 'codex' || rawPrimary === 'claude' ? rawPrimary : null;
+    const rawPolicy = String(rawPrefs.when_out || rawPrefs.fallback_policy || '').trim().toLowerCase();
+    const fallbackPolicy = rawPolicy === 'pause' || rawPolicy === 'ask'
+      ? rawPolicy
+      : (rawPolicy === 'backup' || rawPolicy === 'switch_backup' ? 'backup' : null);
+
     const baseProviders = [];
     if (resumeProvider === 'codex') {
+      if (hostInfo?.codex_path) baseProviders.push('codex');
+      if (hostInfo?.claude_path) baseProviders.push('claude');
+    } else if (resumeProvider === 'claude') {
+      if (hostInfo?.claude_path) baseProviders.push('claude');
+      if (hostInfo?.codex_path) baseProviders.push('codex');
+    } else if (preferredPrimary === 'codex') {
       if (hostInfo?.codex_path) baseProviders.push('codex');
       if (hostInfo?.claude_path) baseProviders.push('claude');
     } else {
@@ -1452,17 +1466,22 @@ export async function runV2Director({
       });
     }
 
-    // Prefer healthy providers first; push degraded providers (auth/limit within 10 min) behind healthy ones.
-    const nowStart = nowFn();
-    const healthyProviders = [];
-    const degradedProviders = [];
-    for (const p of baseProviders) {
-      if (getDegradedProvider(p, nowStart)) degradedProviders.push(p);
-      else healthyProviders.push(p);
-    }
-    providers = [...healthyProviders, ...degradedProviders];
-    if (healthyProviders.length > 0 && degradedProviders.length > 0) {
-      log(`Starting directly on healthy provider ${healthyProviders[0]} (skipping recently degraded ${degradedProviders.join(', ')} unless needed).`);
+    // Honor explicit pause/ask policy: keep work on the chosen primary provider rather than silently switching to backup.
+    if (fallbackPolicy === 'pause' || fallbackPolicy === 'ask') {
+      providers = [baseProviders[0]];
+    } else {
+      // Prefer healthy providers first; push degraded providers (auth/limit within 10 min) behind healthy ones.
+      const nowStart = nowFn();
+      const healthyProviders = [];
+      const degradedProviders = [];
+      for (const p of baseProviders) {
+        if (getDegradedProvider(p, nowStart)) degradedProviders.push(p);
+        else healthyProviders.push(p);
+      }
+      providers = [...healthyProviders, ...degradedProviders];
+      if (healthyProviders.length > 0 && degradedProviders.length > 0) {
+        log(`Starting directly on healthy provider ${healthyProviders[0]} (skipping recently degraded ${degradedProviders.join(', ')} unless needed).`);
+      }
     }
 
     const prompt = buildV2DirectorPrompt({

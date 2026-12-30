@@ -14,8 +14,8 @@ import {
 describe('F616 v1.0.10: 1-Command Interactive AI CLI Auto-Install + Login', () => {
   it('bumps package.json and WORKER_VERSION to 1.0.10', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.0');
-    assert.equal(WORKER_VERSION, '1.1.0');
+    assert.equal(pkg.version, '1.1.1');
+    assert.equal(WORKER_VERSION, '1.1.1');
     assert.equal(
       AI_CLI_INSTALL_PROMPT,
       'No AI CLI found. Which plan do you have? [1] Claude  [2] ChatGPT  [3] Skip: ',

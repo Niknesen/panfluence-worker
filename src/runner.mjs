@@ -5,7 +5,9 @@ import {
   isLeaseExpiredError,
   WorkerApiError,
 } from './client.mjs';
+import { createAiUsageTracker } from './ai-usage.mjs';
 import { getAiAuthHealthSnapshot } from './director.mjs';
+import { createWakeLock } from './wake-lock.mjs';
 import { executeJob, isResumableJobError, WorkerInterruptedError } from './pipeline.mjs';
 import { heartbeatFilePath, panfluenceHome, pidFilePath } from './platform.mjs';
 import {
@@ -179,6 +181,8 @@ export class WorkerRunner {
     env = process.env,
     readMemoryPressureFn = readMemoryPressure,
     executeJobFn = executeJob,
+    usageTracker = null,
+    wakeLock = null,
     log = () => {},
   }) {
     this.client = client;
@@ -225,6 +229,8 @@ export class WorkerRunner {
     this.readMemoryPressureFn = readMemoryPressureFn;
     this.executeJobFn = executeJobFn;
     this.log = log;
+    this.usageTracker = usageTracker || (this.dryRun ? null : createAiUsageTracker({ hostInfo: this.hostInfo, nowFn: this.nowFn, env: this.env }));
+    this.wakeLock = wakeLock || createWakeLock({ enabled: !this.dryRun, log: this.log });
 
     this.stopping = false;
     this.updateRestartRequested = false;
@@ -267,6 +273,7 @@ export class WorkerRunner {
     try { this._abortController.abort(); } catch {}
     if (this._activeJobs.size === 0) {
       this._stopLeaseHeartbeat();
+      try { this.wakeLock?.releaseAll(); } catch {}
     }
     this._wake();
   }
@@ -335,8 +342,16 @@ export class WorkerRunner {
     }
   }
 
+  _refreshUsageBestEffort({ force = false } = {}) {
+    if (!this.usageTracker || typeof this.usageTracker.maybeRefresh !== 'function') return;
+    try {
+      Promise.resolve(this.usageTracker.maybeRefresh({ force })).catch(() => {});
+    } catch {}
+  }
+
   _heartbeatPayload(active = null, memoryPressure = null) {
     const aiHealth = getAiAuthHealthSnapshot({ hostInfo: this.hostInfo });
+    const aiUsage = this.usageTracker?.getCached?.() || null;
     return {
       machine_id: this.hostInfo.machine_id,
       hostname: this.hostInfo.hostname,
@@ -360,6 +375,7 @@ export class WorkerRunner {
       active_jobs: this._activeJobs.size,
       active_renders: this.renderSemaphore.activeCount,
       ...aiHealth,
+      ...(aiUsage ? { ai_usage: aiUsage } : {}),
       ...(memoryPressure && Number.isFinite(memoryPressure.usedRatio)
         ? { ram_used_pct: Math.round(memoryPressure.usedRatio * 100) }
         : {}),
@@ -466,6 +482,7 @@ export class WorkerRunner {
   }
 
   async _sendHeartbeat(active = null, { retry = true, memoryPressure = null } = {}) {
+    this._refreshUsageBestEffort({ force: false });
     const res = await this.client.heartbeat(this._heartbeatPayload(active, memoryPressure), { retry });
     this._recordHeartbeatFile(memoryPressure);
     this._lastUpdateCheckAt = this.nowFn();
@@ -622,6 +639,7 @@ export class WorkerRunner {
     // so sync throws or sync stop() calls cannot leak a slot or cancel active lease heartbeats.
     const entry = { claim, promise: null };
     this._activeJobs.set(claim.job_id, entry);
+    try { this.wakeLock?.acquire(); } catch {}
     this._ensureLeaseHeartbeat();
 
     const runPromise = (async () => {
@@ -703,9 +721,11 @@ export class WorkerRunner {
         }
       } finally {
         this._activeJobs.delete(claim.job_id);
+        try { this.wakeLock?.release(); } catch {}
         if (this._activeJobs.size === 0) {
           this._stopLeaseHeartbeat();
         }
+        this._refreshUsageBestEffort({ force: true });
         // R2 fix #3: Never clobber active_job_id to null while a sibling job is still active.
         await this._sendHeartbeat(this._currentActiveClaim(), { retry: false }).catch(() => {});
         this._wake();
@@ -721,6 +741,7 @@ export class WorkerRunner {
     let hadTransientError = false;
     this._writePidFile();
     this._startWakeWatcher();
+    this._refreshUsageBestEffort({ force: true });
 
     try {
       const startupResumable = listResumableJobIds(this.runtime?.jobsDir);
@@ -882,6 +903,7 @@ export class WorkerRunner {
       try { this._abortController.abort(); } catch {}
       try { this.voiceMutex.destroy(); } catch {}
       try { this.renderSemaphore.destroy(); } catch {}
+      try { this.wakeLock?.releaseAll(); } catch {}
       this._stopWakeWatcher();
       this._stopLeaseHeartbeat();
       this._cleanupPidFile();

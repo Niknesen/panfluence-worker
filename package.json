@@ -1,6 +1,6 @@
 {
   "name": "panfluence-worker",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "Cross-platform local V2 rendering worker for Panfluence (macOS, Windows, Linux \u2014 30fps deterministic Chromium seek-walk compositor, local multi-turn AI Director, word-timed captions, ducked music & SFX, Kokoro-82M + Edge-TTS voice, auto-start service, RAM-aware cap).",
   "type": "module",
   "license": "MIT",
