@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile, listResumableJobIds } from './checkpoint.mjs';
 import {
@@ -16,6 +16,7 @@ import {
   isAllowedRemoteAction,
   isSafeJobId,
   readControlState,
+  scrubDiagnosticsText,
   writeControlState,
 } from './remote-control.mjs';
 import {
@@ -252,6 +253,7 @@ export class WorkerRunner {
     this._latestUpdateMeta = null;
     this._processedCommandIds = new Map();
     this._inflightCommandIds = new Set();
+    this._reackingCommandIds = new Set();
     this._commandQueuePromise = Promise.resolve();
     this._updateVerified = false;
     this._pendingUpdate = null;
@@ -549,8 +551,19 @@ export class WorkerRunner {
     if (!entry) return false;
     const normalizedAction = String(action || 'abort').trim().toLowerCase();
     const keepCp = preserveCheckpoint === undefined ? normalizedAction !== 'cancel' : Boolean(preserveCheckpoint);
-    entry.releaseOnAbort = Boolean(entry.releaseOnAbort || releaseOnAbort);
-    entry.abortReasonAction = normalizedAction;
+    const alreadyCancelled = entry.preserveCheckpoint === false || entry.abortReasonAction === 'cancel';
+    if (!keepCp) {
+      entry.preserveCheckpoint = false;
+      entry.abortReasonAction = 'cancel';
+      if (!alreadyCancelled) {
+        entry.releaseOnAbort = Boolean(releaseOnAbort);
+      }
+    } else if (!alreadyCancelled) {
+      entry.releaseOnAbort = Boolean(entry.releaseOnAbort || releaseOnAbort);
+      if (!entry.abortReasonAction) {
+        entry.abortReasonAction = normalizedAction;
+      }
+    }
     if (!entry.jobAbort.signal.aborted) {
       const msg = reason || `Job ${jobId} aborted (${normalizedAction})`;
       this.log(msg);
@@ -594,12 +607,14 @@ export class WorkerRunner {
     this._processedCommandIds.set(id, ackPayload);
   }
 
-  async _sendCommandAck(ackPayload) {
-    if (typeof this.client?.ackCommand !== 'function') return;
+  async _sendCommandAck(ackPayload, { retry = false } = {}) {
+    if (typeof this.client?.ackCommand !== 'function') return true;
     try {
-      await this.client.ackCommand(ackPayload, { retry: false });
+      await this.client.ackCommand(ackPayload, { retry });
+      return true;
     } catch (err) {
       this.log(`Remote command ACK warning (${ackPayload.command_id}): ${err?.message || String(err)}`);
+      return false;
     }
   }
 
@@ -611,10 +626,13 @@ export class WorkerRunner {
       if (!id) continue;
       if (this._inflightCommandIds.has(id)) continue;
       if (this._processedCommandIds.has(id)) {
-        // Idempotent recovery: never re-run the command; optionally re-ACK cached result.
+        // Idempotent recovery: never re-run the command; re-ACK cached result without piling up concurrent POSTs.
         const cached = this._processedCommandIds.get(id);
-        if (cached) {
-          this._sendCommandAck(cached).catch(() => {});
+        if (cached && !this._reackingCommandIds.has(id)) {
+          this._reackingCommandIds.add(id);
+          this._sendCommandAck(cached).catch(() => {}).finally(() => {
+            this._reackingCommandIds.delete(id);
+          });
         }
         continue;
       }
@@ -661,7 +679,36 @@ export class WorkerRunner {
     return abortedJobIds;
   }
 
+  _safeRemoveJobCheckpointDir(jobId) {
+    try {
+      if (!isSafeJobId(jobId)) return { ok: false, error: 'invalid_job_id', existed: false };
+      const jobsRoot = this.runtime?.jobsDir || defaultJobsDir(this.home);
+      const jobRoot = safeJobPath(jobsRoot, jobId);
+      if (!isPathInsideRoot(jobRoot, jobsRoot) || path.resolve(jobRoot) === path.resolve(jobsRoot)) {
+        return { ok: false, error: 'unsafe_job_path', existed: false };
+      }
+      let lstat = null;
+      try { lstat = lstatSync(jobRoot); } catch {}
+      if (lstat && lstat.isSymbolicLink()) {
+        return { ok: false, error: 'symlink_refused', existed: true };
+      }
+      if (lstat) {
+        const realRoot = realpathSync(jobsRoot);
+        const realJob = realpathSync(jobRoot);
+        if (!isPathInsideRoot(realJob, realRoot) || realJob === realRoot) {
+          return { ok: false, error: 'unsafe_job_path', existed: true };
+        }
+        rmSync(realJob, { recursive: true, force: true });
+        return { ok: true, existed: true };
+      }
+      return { ok: true, existed: false };
+    } catch (err) {
+      return { ok: false, error: scrubDiagnosticsText(String(err?.message || err)).slice(0, 200), existed: false };
+    }
+  }
+
   async _executeRemoteCommand(cmd) {
+    if (this.stopping) return;
     const { id, action, params } = cmd;
     if (!isAllowedRemoteAction(action)) {
       this.log(`Rejected unsupported remote control action: '${String(action).slice(0, 64)}'`);
@@ -730,9 +777,14 @@ export class WorkerRunner {
         } else {
           const jobsRoot = this.runtime?.jobsDir || defaultJobsDir(this.home);
           const jobRoot = safeJobPath(jobsRoot, jobId);
+          let preLstat = null;
+          try { preLstat = lstatSync(jobRoot); } catch {}
           if (!isPathInsideRoot(jobRoot, jobsRoot) || path.resolve(jobRoot) === path.resolve(jobsRoot)) {
             ack = { command_id: id, status: 'failed', result: { ok: false, error: 'unsafe_job_path' } };
+          } else if (preLstat && preLstat.isSymbolicLink()) {
+            ack = { command_id: id, status: 'failed', result: { ok: false, error: 'symlink_refused' } };
           } else {
+            const existedBefore = Boolean(preLstat);
             const entry = this._activeJobs.get(jobId);
             const wasActive = this._abortSingleJob(jobId, {
               action: 'cancel',
@@ -744,22 +796,41 @@ export class WorkerRunner {
               await Promise.race([
                 entry.promise.catch(() => {}),
                 new Promise((resolve) => {
-                  const t = setTimeout(resolve, 3000);
+                  const t = setTimeout(resolve, 9000);
                   if (typeof t.unref === 'function') t.unref();
                 }),
               ]);
             }
-            const existed = existsSync(jobRoot);
-            if (existed) {
-              rmSync(jobRoot, { recursive: true, force: true });
+            if (this._activeJobs.has(jobId)) {
+              ack = {
+                command_id: id,
+                status: 'failed',
+                result: { ok: false, action: 'clear_job_checkpoint', job_id: jobId, error: 'active_job_did_not_settle', was_active: wasActive },
+              };
+            } else {
+              const rmRes = this._safeRemoveJobCheckpointDir(jobId);
+              if (!rmRes.ok) {
+                ack = {
+                  command_id: id,
+                  status: 'failed',
+                  result: { ok: false, action: 'clear_job_checkpoint', job_id: jobId, error: rmRes.error },
+                };
+              } else {
+                this._pendingResumeJobIds.delete(jobId);
+                this._deterministicBackoffByJob.delete(jobId);
+                ack = {
+                  command_id: id,
+                  status: 'acked',
+                  result: {
+                    ok: true,
+                    action: 'clear_job_checkpoint',
+                    job_id: jobId,
+                    cleared: Boolean(existedBefore || rmRes.existed),
+                    was_active: wasActive,
+                  },
+                };
+              }
             }
-            this._pendingResumeJobIds.delete(jobId);
-            this._deterministicBackoffByJob.delete(jobId);
-            ack = {
-              command_id: id,
-              status: 'acked',
-              result: { ok: true, action: 'clear_job_checkpoint', job_id: jobId, cleared: existed, was_active: wasActive },
-            };
           }
         }
       } else if (action === 'fetch_diagnostics') {
@@ -850,9 +921,10 @@ export class WorkerRunner {
                   },
                 };
                 this._recordProcessedCommand(id, ack);
-                await this._sendCommandAck(ack);
+                await this._sendCommandAck(ack, { retry: true });
                 this.updateRestartRequested = true;
                 this.stopping = true;
+                try { this._abortController.abort(); } catch {}
                 this._wake();
                 return;
               }
@@ -877,17 +949,22 @@ export class WorkerRunner {
           result: { ok: true, action: 'restart', restarting: true, aborted_jobs: abortedJobs },
         };
         this._recordProcessedCommand(id, ack);
-        await this._sendCommandAck(ack);
+        await this._sendCommandAck(ack, { retry: true });
         this.restartRequested = true;
         this.stopping = true;
+        try { this._abortController.abort(); } catch {}
         this._wake();
         return;
       }
     } catch (err) {
+      if (!this.stopping) {
+        if (action === 'force_update') this._forceUpdating = false;
+        if (action === 'restart') this._restarting = false;
+      }
       ack = {
         command_id: id,
         status: 'failed',
-        result: { ok: false, action, error: String(err?.message || err).slice(0, 400) },
+        result: { ok: false, action, error: scrubDiagnosticsText(String(err?.message || err)).slice(0, 400) },
       };
     }
 
@@ -1044,6 +1121,7 @@ export class WorkerRunner {
       progressPct: 0,
       frame: null,
       totalFrames: null,
+      preserveCheckpoint: true,
       releaseOnAbort: false,
       abortReasonAction: null,
       completed: false,
@@ -1099,8 +1177,9 @@ export class WorkerRunner {
         ) {
           jobErr = abortErrorFromSignal(entry.jobAbort.signal, rawJobErr?.message || 'Job aborted remotely');
         }
-        if (jobErr instanceof WorkerJobAbortedError || jobErr?.isRemoteJobAbort) {
-          if (jobErr.action === 'cancel' || jobErr.preserveCheckpoint === false) {
+        if (jobErr instanceof WorkerJobAbortedError || jobErr?.isRemoteJobAbort || entry.preserveCheckpoint === false) {
+          if (entry.preserveCheckpoint === false || jobErr?.action === 'cancel' || jobErr?.preserveCheckpoint === false) {
+            this._safeRemoveJobCheckpointDir(claim.job_id);
             this._pendingResumeJobIds.delete(claim.job_id);
             this._deterministicBackoffByJob.delete(claim.job_id);
             this._resumableBackoffMs = 0;
@@ -1115,6 +1194,7 @@ export class WorkerRunner {
             this.log(`Job ${claim.job_id} aborted remotely (${jobErr.action}); checkpoint preserved on disk.`);
           }
         } else if (isJobCancelledError(jobErr)) {
+          this._safeRemoveJobCheckpointDir(claim.job_id);
           this._pendingResumeJobIds.delete(claim.job_id);
           this._deterministicBackoffByJob.delete(claim.job_id);
           this._resumableBackoffMs = 0;
@@ -1307,7 +1387,7 @@ export class WorkerRunner {
             continue;
           }
 
-          if (this._pendingUpdate && !this._updating) {
+          if (this.stopping || this._forceUpdating || this._restarting || this._updating || this.claimsPaused || (this._pendingUpdate && !this._updating)) {
             continue;
           }
 
@@ -1324,9 +1404,19 @@ export class WorkerRunner {
           if (!claim) {
             if (this.once) break;
             await this._sendHeartbeat(this._currentActiveClaim(), { retry: false, memoryPressure: mem }).catch(() => {});
-            if (this._pendingUpdate && !this._updating) continue;
+            if (this.stopping || this._forceUpdating || this._restarting || this.claimsPaused || (this._pendingUpdate && !this._updating)) continue;
             await this._sleep(backoffMs);
             backoffMs = Math.min(this.maxBackoffMs, Math.round(backoffMs * 1.5));
+            continue;
+          }
+
+          if (this.stopping || this._forceUpdating || this._restarting || this._updating || this.claimsPaused) {
+            if (typeof this.client?.releaseJob === 'function') {
+              await this.client.releaseJob(claim.job_id, {
+                leaseToken: claim.lease_token,
+                reason: this._forceUpdating ? 'force_update' : (this._restarting ? 'restart' : 'claims_paused'),
+              }).catch(() => {});
+            }
             continue;
           }
 

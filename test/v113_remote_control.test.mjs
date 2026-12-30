@@ -605,3 +605,183 @@ test('v1.1.3 fetch_diagnostics strictly scrubs all secrets and caps payload <= 1
     rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('v1.1.3 R2: hardened secret scrubber catches JSON headers, URL basic auth, CLI flags, non-eyJ JWTs, sk_live_, and >128KB single-line', () => {
+  const home = makeTmpHome();
+  try {
+    const nonEyjJwt = 'eyJhbGciOiJIUzI1NiJ9.eyIxMjMiOiJ2YWwifQ.sig123456789abcdef';
+    const extraSecrets = [
+      'super_secret_cookie_999',
+      'super_secret_cookie_888',
+      'my_secret_raw_token_999',
+      'SuperSecretPass123',
+      'my_cli_secret_value_777',
+      'cli_pass_secret_888',
+      nonEyjJwt,
+      'sk_live_1234567890abcdef123456',
+      'sk_test_abcdef1234567890abcdef',
+    ];
+    const lines = [
+      `{"Cookie": "session_id=${extraSecrets[0]}"}`,
+      `{"Set-Cookie": "sid=${extraSecrets[1]}; HttpOnly"}`,
+      `{"Authorization": "Token ${extraSecrets[2]}"}`,
+      `Proxy https://admin:${extraSecrets[3]}@proxy.example.com/path`,
+      `panfluence-worker --token ${extraSecrets[4]} --password ${extraSecrets[5]}`,
+      `JWT=${extraSecrets[6]}`,
+      `Stripe ${extraSecrets[7]} and ${extraSecrets[8]}`,
+    ];
+    for (const line of lines) {
+      const scrubbed = scrubDiagnosticsText(line);
+      for (const s of extraSecrets) {
+        assert.equal(scrubbed.includes(s), false, `R2 scrubber leaked ${s} in: ${scrubbed}`);
+      }
+    }
+
+    // >128KB single line without newline must not emit a mid-token truncated leak
+    const hugeLine = `${'a'.repeat(140_000)}pflw_midtoken_secret_99999`;
+    writeFileSync(workerLogPath(home), hugeLine, 'utf8');
+    const diag = collectDiagnostics({ home, hostInfo: makeHostInfo() });
+    assert.equal(JSON.stringify(diag).includes('midtoken_secret'), false);
+    assert.ok(diag.log_tail[0].includes('truncated'));
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('v1.1.3 R2: cancel during retry sleep cleans checkpoint, symlink clear refused, active clear reports cleared=true, and claim-race releases lease', async () => {
+  const { symlinkSync } = await import('node:fs');
+  const { withFrameTimeout } = await import('../src/render.mjs');
+  const home = makeTmpHome();
+  const jobsDir = path.join(home, 'jobs');
+  try {
+    // 1) withFrameTimeout on already-aborted signal MUST attach .catch() so rejecting inner promise causes zero UnhandledPromiseRejection
+    const preAborted = new AbortController();
+    preAborted.abort();
+    const doomed = new Promise((_r, rej) => setTimeout(() => rej(new Error('Target closed')), 10));
+    await assert.rejects(() => withFrameTimeout(doomed, 5000, 'pre-aborted', { signal: preAborted.signal }));
+    await sleep(30);
+
+    // 2) Cancel during retry backoff sleep in executeJob MUST clean up jobRoot
+    const retryJobId = 'aaaa9999aaaa9999';
+    const retryRoot = path.join(jobsDir, retryJobId);
+    const retryAbort = new AbortController();
+    await assert.rejects(
+      () => executeJob({
+        client: {
+          reportProgress: async () => ({ ok: true }),
+          getBundle: async () => {
+            throw new Error('transient studio hiccup');
+          },
+        },
+        claim: { job_id: retryJobId, lease_token: 'lease-retry' },
+        runtime: { home, jobsDir },
+        hostInfo: makeHostInfo(),
+        dryRun: true,
+        signal: retryAbort.signal,
+        transientDelaysMs: [5000],
+        sleepFn: (ms, sig) => {
+          setTimeout(() => retryAbort.abort(new WorkerJobAbortedError('cancel', 'Cancelled during retry sleep')), 15);
+          return new Promise((resolve, reject) => {
+            const t = setTimeout(resolve, ms);
+            sig?.addEventListener('abort', () => {
+              clearTimeout(t);
+              reject(abortErrorFromSignal(sig));
+            }, { once: true });
+          });
+        },
+      }),
+      (err) => err instanceof WorkerJobAbortedError && err.action === 'cancel',
+    );
+    assert.equal(existsSync(retryRoot), false, 'cancel during retry sleep must delete jobRoot');
+
+    // 3) clear_job_checkpoint refuses symlinked job dir
+    const outsideDir = mkdtempSync(path.join(os.tmpdir(), 'pf-outside-'));
+    const symJobId = 'bbbb8888bbbb8888';
+    try {
+      symlinkSync(outsideDir, path.join(jobsDir, symJobId));
+      const acks = [];
+      const runner = new WorkerRunner({
+        client: { heartbeat: async () => ({ ok: true }), claim: async () => ({ job: null }), ackCommand: async (a) => { acks.push(a); } },
+        runtime: { home, jobsDir },
+        hostInfo: makeHostInfo(),
+        autoUpdate: false,
+        dryRun: true,
+        home,
+      });
+      await runner._executeRemoteCommand({ id: 'cmd-sym-1', action: 'clear_job_checkpoint', params: { job_id: symJobId } });
+      assert.equal(acks.at(-1).status, 'failed');
+      assert.equal(acks.at(-1).result.error, 'symlink_refused');
+      assert.equal(existsSync(outsideDir), true, 'outside symlink target must NEVER be deleted');
+    } finally {
+      rmSync(outsideDir, { recursive: true, force: true });
+    }
+
+    // 4) clear_job_checkpoint on an active job whose directory existed reports cleared=true accurately
+    const activeClearId = 'cccc7777cccc7777';
+    const activeClearRoot = path.join(jobsDir, activeClearId);
+    mkdirSync(activeClearRoot, { recursive: true });
+    writeCheckpoint(activeClearRoot, createEmptyCheckpoint(activeClearId));
+    const acks2 = [];
+    const runner2 = new WorkerRunner({
+      client: {
+        heartbeat: async () => ({ ok: true, lease_renewed: true }),
+        claim: async () => ({ job: null }),
+        releaseJob: async () => ({ ok: true }),
+        ackCommand: async (a) => { acks2.push(a); },
+      },
+      runtime: { home, jobsDir },
+      hostInfo: makeHostInfo(),
+      autoUpdate: false,
+      dryRun: true,
+      home,
+      executeJobFn: async ({ signal }) => {
+        await new Promise((_r, rej) => signal.addEventListener('abort', () => {
+          rmSync(activeClearRoot, { recursive: true, force: true });
+          rej(abortErrorFromSignal(signal));
+        }, { once: true }));
+      },
+    });
+    const p = runner2._launchClaim({ job_id: activeClearId, lease_token: 'lease-clr' });
+    await sleep(15);
+    await runner2._executeRemoteCommand({ id: 'cmd-clr-active-1', action: 'clear_job_checkpoint', params: { job_id: activeClearId } });
+    await p;
+    assert.equal(acks2.at(-1).status, 'acked');
+    assert.equal(acks2.at(-1).result.cleared, true, 'must report cleared=true when checkpoint existed before abort');
+    assert.equal(acks2.at(-1).result.was_active, true);
+
+    // 5) pause_claims arriving while client.claim() is in flight releases the claimed lease instead of launching
+    const released = [];
+    let launched = 0;
+    const runner3 = new WorkerRunner({
+      client: {
+        heartbeat: async () => ({ ok: true, lease_renewed: true }),
+        claim: async () => {
+          runner3.claimsPaused = true;
+          return { job: { job_id: 'dddd6666dddd6666', lease_token: 'lease-race' } };
+        },
+        releaseJob: async (jid, opts) => {
+          released.push({ jid, ...opts });
+          runner3.stop('SIGTERM');
+          return { ok: true };
+        },
+        ackCommand: async () => ({ ok: true }),
+      },
+      runtime: { home, jobsDir },
+      hostInfo: makeHostInfo(),
+      pollMs: 20,
+      autoUpdate: false,
+      dryRun: true,
+      home,
+      readMemoryPressureFn: async () => ({ usedRatio: 0.2 }),
+      executeJobFn: async () => {
+        launched += 1;
+      },
+    });
+    await runner3.run();
+    assert.equal(launched, 0, 'must NOT launch a job claimed during pause_claims race');
+    assert.equal(released.length, 1);
+    assert.equal(released[0].jid, 'dddd6666dddd6666');
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});

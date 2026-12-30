@@ -780,6 +780,7 @@ export async function executeJob({
         message,
         checkpointStage,
         ...(pausedReason ? { pausedReason } : {}),
+        ...(signal ? { signal } : {}),
       });
     } catch (err) {
       if (isJobCancelledError(err) || isLeaseExpiredError(err) || (err instanceof WorkerApiError && err.fatal)) {
@@ -789,6 +790,22 @@ export async function executeJob({
     }
   };
 
+  const cleanupIfCancelledErr = (err) => {
+    const effective = (
+      signal?.aborted
+      && !(err instanceof WorkerJobAbortedError)
+      && (signal.reason instanceof WorkerJobAbortedError || signal.reason?.isRemoteJobAbort)
+    )
+      ? abortErrorFromSignal(signal, err?.message || 'Job aborted remotely')
+      : err;
+    if (classifyWorkerError(effective).kind === 'cancelled') {
+      log(`Job ${jobId} was cancelled or removed on server; cleaning up local checkpoint.`);
+      safeRemoveDir(jobRoot);
+    }
+    return effective;
+  };
+
+  try {
   while (true) {
     if (signal?.aborted) {
       throw abortErrorFromSignal(signal, `Job ${jobId} interrupted by worker shutdown`);
@@ -1285,7 +1302,7 @@ export async function executeJob({
           motion_mad: Number(rendered.qualityGate?.maxMotionMad || 0),
           resumed_from_checkpoint: Boolean(existingCp),
         },
-      });
+      }, signal ? { signal } : undefined);
       log(`Completed job ${jobId} -> ${done.status} (${reelHash.bytes} bytes)`);
       safeRemoveDir(jobRoot);
       return done;
@@ -1404,5 +1421,8 @@ export async function executeJob({
       log(`Job ${jobId} recoverable error at stage '${currentStage}' (attempt ${transientAttempt}/${maxTransientRetries}); preserving checkpoint & retrying in ${Math.round(waitMs / 1000)}s. Diagnostic: ${diag}`);
       await sleepFn(waitMs, signal);
     }
+  }
+  } catch (outerErr) {
+    throw cleanupIfCancelledErr(outerErr);
   }
 }

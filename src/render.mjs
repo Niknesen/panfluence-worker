@@ -251,6 +251,9 @@ export function buildChromiumLaunchArgs({ platform = process.platform } = {}) {
  */
 export function withFrameTimeout(promise, timeoutMs = DEFAULT_FRAME_TIMEOUT_MS, label = 'Stage 4 frame operation', { signal = null } = {}) {
   if (signal?.aborted) {
+    if (promise && typeof promise.catch === 'function') {
+      promise.catch(() => {});
+    }
     return Promise.reject(new WorkerInterruptedError(`Stage 4 render aborted (${label})`));
   }
   const hasTimeout = Number.isFinite(timeoutMs) && timeoutMs > 0;

@@ -50,20 +50,22 @@ export function scrubDiagnosticsText(raw) {
 
   // Worker tokens (pflw_*)
   text = text.replace(/\bpflw_[A-Za-z0-9._-]{4,}/gi, '[REDACTED_WORKER_TOKEN]');
-  // Anthropic / OpenAI / generic sk-* keys
-  text = text.replace(/\bsk-(?:ant|proj|live|test|or)-[A-Za-z0-9._-]{6,}/gi, '[REDACTED_API_KEY]');
-  text = text.replace(/\bsk-[A-Za-z0-9._-]{16,}/g, '[REDACTED_API_KEY]');
-  // GitHub / Slack / Google / AWS / Stripe-style tokens
+  // Anthropic / OpenAI / Stripe / generic sk-* and sk_* keys
+  text = text.replace(/\bsk[-_](?:ant|proj|live|test|or)[-_][A-Za-z0-9._-]{6,}/gi, '[REDACTED_API_KEY]');
+  text = text.replace(/\bsk[-_][A-Za-z0-9._-]{16,}/g, '[REDACTED_API_KEY]');
+  // GitHub / Slack / Google / AWS tokens
   text = text.replace(/\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{16,}/g, '[REDACTED_SECRET]');
   text = text.replace(/\bgithub_pat_[A-Za-z0-9_]{16,}/g, '[REDACTED_SECRET]');
   text = text.replace(/\bxox[baprs]-[A-Za-z0-9-]{10,}/g, '[REDACTED_SECRET]');
   text = text.replace(/\bAIza[0-9A-Za-z_-]{20,}/g, '[REDACTED_SECRET]');
   text = text.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED_SECRET]');
-  // JWTs (header.payload.signature)
-  text = text.replace(/\beyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/g, '[REDACTED_JWT]');
-  // Authorization / Cookie headers (line-bounded)
-  text = text.replace(/(authorization\s*[:=]\s*)[^\r\n,;]+/gi, '$1[REDACTED]');
-  text = text.replace(/((?:set-)?cookie\s*[:=]\s*)[^\r\n]+/gi, '$1[REDACTED]');
+  // JWTs (header.payload.signature — payload base64 starts with ey...)
+  text = text.replace(/\beyJ[A-Za-z0-9_-]{6,}\.ey[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}/g, '[REDACTED_JWT]');
+  // URL embedded credentials (scheme://user:pass@host)
+  text = text.replace(/([a-z][a-z0-9+.-]*:\/\/)([^\/\s:@"'<>]+):([^\/\s@"'<>]+)@/gi, '$1[REDACTED]:[REDACTED]@');
+  // Authorization / Cookie / Set-Cookie headers (plain or JSON-quoted)
+  text = text.replace(/(["']?authorization["']?\s*[:=]\s*["']?)[^\r\n,;"}']+/gi, '$1[REDACTED]');
+  text = text.replace(/(["']?(?:set-)?cookie["']?\s*[:=]\s*["']?)[^\r\n"}']+/gi, '$1[REDACTED]');
   // Bearer / Basic tokens anywhere in logs
   text = text.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{6,}/gi, '$1 [REDACTED]');
   // Signed URL / query secrets
@@ -71,7 +73,18 @@ export function scrubDiagnosticsText(raw) {
     /([?&](?:sig|signature|token|access_token|refresh_token|id_token|apikey|api_key|key|x-goog-signature|x-goog-credential|x-amz-signature|x-amz-security-token|x-amz-credential)=)[^&\s"'<>]+/gi,
     '$1[REDACTED]',
   );
-  // Key-value secret assignments (JSON, env, CLI flags, log lines)
+  // Space-separated CLI secret flags (--token <val>, --password <val>, --api-key <val>, etc.)
+  text = text.replace(
+    /(--(?:worker[_-]?token|api[_-]?key|access[_-]?token|refresh[_-]?token|oauth[_-]?token|session[_-]?token|id[_-]?token|lease[_-]?token|client[_-]?secret|app[_-]?key|password|passwd|pwd|secret|token)\s+["']?)([^\s"',;}{)\]]+)/gi,
+    (match, prefix, val) => {
+      const cleaned = String(val || '').replace(/^["']|["']$/g, '');
+      if (!cleaned || cleaned.startsWith('-') || cleaned === '[REDACTED]' || cleaned === '<none>') {
+        return match;
+      }
+      return `${prefix}[REDACTED]`;
+    },
+  );
+  // Key-value secret assignments (JSON, env, CLI --flag=val, log lines)
   text = text.replace(
     /((?:--)?(?:worker[_-]?token|api[_-]?key|access[_-]?token|refresh[_-]?token|oauth[_-]?token|session[_-]?token|id[_-]?token|lease[_-]?token|client[_-]?secret|app[_-]?key|x-rf-app-key|x-rf-token|x-rf-lease-token|password|passwd|pwd|secret|token)["']?\s*[:=]\s*["']?)([^\s"',;}{)\]]+)/gi,
     (match, prefix, val) => {
@@ -108,9 +121,10 @@ export function readScrubbedLogTail(logPath, {
     let chunk = buf.subarray(0, bytesRead).toString('utf8');
     if (offset > 0) {
       const firstNl = chunk.indexOf('\n');
-      if (firstNl !== -1) {
-        chunk = chunk.slice(firstNl + 1);
+      if (firstNl === -1) {
+        return ['[log line truncated: exceeded tail read window without newline]'];
       }
+      chunk = chunk.slice(firstNl + 1);
     }
     const lines = chunk
       .replace(/\r\n/g, '\n')

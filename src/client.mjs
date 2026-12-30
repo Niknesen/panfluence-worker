@@ -201,7 +201,7 @@ export class LocalWorkerClient {
     );
   }
 
-  reportProgress(jobId, { leaseToken, stage, percent, message, checkpointStage = null, pausedReason = null }) {
+  reportProgress(jobId, { leaseToken, stage, percent, message, checkpointStage = null, pausedReason = null, signal = null }) {
     const body = {
       lease_token: leaseToken,
       stage,
@@ -215,8 +215,8 @@ export class LocalWorkerClient {
       body.paused_reason = pausedReason;
     }
     return withRetry(
-      () => this._json('POST', `/v1/local-worker/jobs/${encodeURIComponent(jobId)}/progress`, body),
-      { ...this.retry, maxAttempts: Math.min(3, this.retry.maxAttempts) },
+      () => this._json('POST', `/v1/local-worker/jobs/${encodeURIComponent(jobId)}/progress`, body, {}, { signal }),
+      { ...this.retry, maxAttempts: Math.min(3, this.retry.maxAttempts), signal },
     );
   }
 
@@ -444,6 +444,9 @@ export class LocalWorkerClient {
         throw err;
       } finally {
         if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+        if (!stream.destroyed) {
+          try { stream.destroy(); } catch {}
+        }
       }
     }, { ...this.retry, signal });
   }

@@ -185,10 +185,12 @@ export function spawnTool(commandPath, args, options = {}) {
   const platform = options.platform || process.platform;
   const polite = Boolean(options.polite);
   const spec = buildSpawnSpec(commandPath, args, { platform, polite });
+  const useDetachedGroup = options.detached !== undefined ? Boolean(options.detached) : platform !== 'win32';
   const child = spawn(spec.command, spec.args, {
     cwd: options.cwd,
     env: options.env || process.env,
     stdio: options.stdio || ['ignore', 'pipe', 'pipe'],
+    ...(useDetachedGroup ? { detached: true } : {}),
     windowsHide: options.windowsHide !== undefined ? Boolean(options.windowsHide) : spec.windowsHide,
     windowsVerbatimArguments: spec.windowsVerbatimArguments,
   });
@@ -838,11 +840,23 @@ export function terminateProcessTree(child, { platform = process.platform, grace
     try { child.kill(); } catch {}
     return;
   }
-  try { child.kill('SIGTERM'); } catch {}
+  const killPosixTree = (sig) => {
+    let sentGroup = false;
+    if (pid) {
+      try {
+        process.kill(-pid, sig);
+        sentGroup = true;
+      } catch {}
+    }
+    if (!sentGroup) {
+      try { child.kill(sig); } catch {}
+    }
+  };
+  killPosixTree('SIGTERM');
   if (graceMs > 0) {
     const t = setTimeout(() => {
       if (child.exitCode === null && child.signalCode === null) {
-        try { child.kill('SIGKILL'); } catch {}
+        killPosixTree('SIGKILL');
       }
     }, graceMs);
     if (typeof t.unref === 'function') t.unref();

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './checkpoint.mjs';
-import { isPathInsideRoot, safeJobPath } from './platform.mjs';
+import { abortErrorFromSignal, isPathInsideRoot, safeJobPath } from './platform.mjs';
 import {
   assertNoStyleRefLeak,
   buildCutoutHelperScript,
@@ -1621,6 +1621,9 @@ export async function runV2Director({
       ...extra,
     });
     for (let idx = 0; idx < providers.length; idx += 1) {
+      if (signal?.aborted) {
+        throw abortErrorFromSignal(signal, 'Stage 3 authoring aborted');
+      }
       const provider = providers[idx];
       activeSessionId = null;
       let rawOut = '';
@@ -1628,7 +1631,8 @@ export async function runV2Director({
       let providerOuterCeiling = false;
 
       const recordProviderError = (err, { sessionId = null } = {}) => {
-        if (isResumableJobErrorFn(err)) throw err;
+        if (signal?.aborted) throw abortErrorFromSignal(signal, err?.message || 'Stage 3 authoring aborted');
+        if (err?.isRemoteJobAbort || isResumableJobErrorFn(err)) throw err;
         const kind = classifyProviderFailure(err);
         if (trySalvageOnExit(provider, err, { sessionId, failureKind: kind })) {
           return { salvaged: true, kind };
@@ -1680,6 +1684,9 @@ export async function runV2Director({
           }
         }
 
+        if (signal?.aborted) {
+          throw abortErrorFromSignal(signal, 'Stage 3 authoring aborted');
+        }
         if (!providerBlockedKind && (!ranInitial || !tryExtractHtml(rawOut))) {
           if (!ranInitial) {
             const freshSessionId = randomUUID();
@@ -1709,7 +1716,8 @@ export async function runV2Director({
         // Seamless Auto-Continue (up to maxContinuations passes) on the exact same Claude session.
         let contPass = 0;
         while (
-          !providerBlockedKind
+          !signal?.aborted
+          && !providerBlockedKind
           && !tryExtractHtml(rawOut)
           && activeSessionId
           && contPass < effectiveMaxContinuations
@@ -1767,6 +1775,9 @@ export async function runV2Director({
           }
         }
 
+        if (signal?.aborted) {
+          throw abortErrorFromSignal(signal, 'Stage 3 authoring aborted');
+        }
         if (!providerBlockedKind && (!ranInitial || !tryExtractHtml(rawOut))) {
           if (!ranInitial) {
             codexTail = '';
@@ -1794,7 +1805,8 @@ export async function runV2Director({
         // Seamless Auto-Continue (up to maxContinuations passes) on the exact same Codex session.
         let contPass = 0;
         while (
-          !providerBlockedKind
+          !signal?.aborted
+          && !providerBlockedKind
           && !tryExtractHtml(rawOut)
           && activeSessionId
           && contPass < effectiveMaxContinuations
