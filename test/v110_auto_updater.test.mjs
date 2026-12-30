@@ -131,8 +131,8 @@ function seedStagedApp(home, version, { entryScript = null } = {}) {
 describe('v1.1.0 version & CLI opt-out', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.0 and supports --no-auto-update / PANFLUENCE_AUTO_UPDATE=0', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.7');
-    assert.equal(WORKER_VERSION, '1.1.7');
+    assert.equal(pkg.version, '1.1.8');
+    assert.equal(WORKER_VERSION, '1.1.8');
     assert.match(usageText(), /--no-auto-update/);
 
     const oDefault = parseArgs(['--token=pflw_test_1'], {});

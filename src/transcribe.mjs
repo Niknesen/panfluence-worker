@@ -1,8 +1,30 @@
+import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { tryImportTransformers } from './bootstrap.mjs';
 import { atomicWriteFile } from './checkpoint.mjs';
-import { detectCommand, spawnTool, terminateProcessTree, WorkerInterruptedError } from './platform.mjs';
-import { computeFfmpegThreads } from './resources.mjs';
+import {
+  detectCommand,
+  panfluenceHome,
+  runtimeDir,
+  spawnTool,
+  terminateProcessTree,
+  WorkerInterruptedError,
+} from './platform.mjs';
+import { applyPolitePriority, computeFfmpegThreads } from './resources.mjs';
+import {
+  DEFAULT_WHISPER_DTYPE,
+  DEFAULT_WHISPER_MODEL,
+  WHISPER_WORKER_ERROR_PREFIX,
+  WHISPER_WORKER_LOG_PREFIX,
+  WHISPER_WORKER_RESULT_PREFIX,
+} from './whisper-worker.mjs';
+
+export const DEFAULT_WHISPER_WORKER_SCRIPT = fileURLToPath(new URL('./whisper-worker.mjs', import.meta.url));
+export const DEFAULT_ONNX_WHISPER_TIMEOUT_MS = 300_000;
+export const DEFAULT_SILENCE_GAP_MIN_S = 0.6;
 
 function isInterruptErr(err, signal = null) {
   return Boolean(
@@ -224,6 +246,90 @@ export async function probeMedia(filePath, {
   };
 }
 
+async function detectSilencesRaw(audioPath, {
+  ffmpegPath,
+  durationS = 0,
+  noiseDb = -32,
+  minSilenceS = 0.12,
+  platform = process.platform,
+  signal = null,
+} = {}) {
+  if (!ffmpegPath || !audioPath || !existsSync(audioPath) || durationS <= 0) {
+    return [];
+  }
+  if (signal?.aborted) {
+    throw new WorkerInterruptedError('Silence detection aborted by worker shutdown');
+  }
+  const res = await runToolCapture(
+    ffmpegPath,
+    [
+      '-hide_banner',
+      '-i', audioPath,
+      '-af', `silencedetect=noise=${noiseDb}dB:d=${minSilenceS}`,
+      '-f', 'null',
+      '-',
+    ],
+    { timeoutMs: 45_000, platform, polite: true, signal },
+  );
+  const silences = [];
+  let openStart = null;
+  for (const line of String(res.stderr || '').split(/\r?\n/)) {
+    const mStart = line.match(/silence_start:\s*(-?\d+(?:\.\d+)?)/);
+    if (mStart) {
+      openStart = Math.max(0, Number(mStart[1]));
+      continue;
+    }
+    const mEnd = line.match(/silence_end:\s*(-?\d+(?:\.\d+)?)/);
+    if (mEnd) {
+      const end = Math.min(durationS, Math.max(0, Number(mEnd[1])));
+      const start = openStart !== null ? openStart : 0;
+      if (end > start) silences.push({ start, end });
+      openStart = null;
+    }
+  }
+  if (openStart !== null && openStart < durationS) {
+    silences.push({ start: openStart, end: durationS });
+  }
+  return silences;
+}
+
+function silencesToSpeechSegments(silences, durationS) {
+  if (!Array.isArray(silences) || silences.length === 0) {
+    return durationS > 0 ? [{ start: 0, end: durationS }] : [];
+  }
+  const speech = [];
+  let cursor = 0;
+  for (const s of silences) {
+    if (s.start - cursor > 0.04) {
+      speech.push({ start: round3(cursor), end: round3(s.start) });
+    }
+    cursor = Math.max(cursor, s.end);
+  }
+  if (durationS - cursor > 0.04) {
+    speech.push({ start: round3(cursor), end: round3(durationS) });
+  }
+  return speech.length > 0 ? speech : [{ start: 0, end: durationS }];
+}
+
+function formatSilenceGaps(silences, minSilenceS = DEFAULT_SILENCE_GAP_MIN_S) {
+  const threshold = Math.max(0.05, Number(minSilenceS) || DEFAULT_SILENCE_GAP_MIN_S);
+  const gaps = [];
+  for (const s of (Array.isArray(silences) ? silences : [])) {
+    const start = Number(s?.start);
+    const end = Number(s?.end);
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) continue;
+    const dur = end - start;
+    if (dur + 1e-6 >= threshold) {
+      gaps.push({
+        start: round3(start),
+        end: round3(end),
+        duration: round3(dur),
+      });
+    }
+  }
+  return gaps;
+}
+
 /**
  * Measure active speech islands [start, end] in an audio file using ffmpeg silencedetect.
  */
@@ -242,55 +348,78 @@ export async function detectSpeechSegments(audioPath, {
     throw new WorkerInterruptedError('Speech detection aborted by worker shutdown');
   }
   try {
-    const res = await runToolCapture(
+    const silences = await detectSilencesRaw(audioPath, {
       ffmpegPath,
-      [
-        '-hide_banner',
-        '-i', audioPath,
-        '-af', `silencedetect=noise=${noiseDb}dB:d=${minSilenceS}`,
-        '-f', 'null',
-        '-',
-      ],
-      { timeoutMs: 45_000, platform, polite: true, signal },
-    );
-    const silences = [];
-    let openStart = null;
-    for (const line of String(res.stderr || '').split(/\r?\n/)) {
-      const mStart = line.match(/silence_start:\s*(-?\d+(?:\.\d+)?)/);
-      if (mStart) {
-        openStart = Math.max(0, Number(mStart[1]));
-        continue;
-      }
-      const mEnd = line.match(/silence_end:\s*(-?\d+(?:\.\d+)?)/);
-      if (mEnd) {
-        const end = Math.min(durationS, Math.max(0, Number(mEnd[1])));
-        const start = openStart !== null ? openStart : 0;
-        if (end > start) silences.push({ start, end });
-        openStart = null;
-      }
-    }
-    if (openStart !== null && openStart < durationS) {
-      silences.push({ start: openStart, end: durationS });
-    }
-    if (silences.length === 0) {
-      return [{ start: 0, end: durationS }];
-    }
-    const speech = [];
-    let cursor = 0;
-    for (const s of silences) {
-      if (s.start - cursor > 0.04) {
-        speech.push({ start: round3(cursor), end: round3(s.start) });
-      }
-      cursor = Math.max(cursor, s.end);
-    }
-    if (durationS - cursor > 0.04) {
-      speech.push({ start: round3(cursor), end: round3(durationS) });
-    }
-    return speech.length > 0 ? speech : [{ start: 0, end: durationS }];
+      durationS,
+      noiseDb,
+      minSilenceS,
+      platform,
+      signal,
+    });
+    return silencesToSpeechSegments(silences, durationS);
   } catch (err) {
     if (isInterruptErr(err, signal)) throw err;
     return [{ start: 0, end: durationS }];
   }
+}
+
+/**
+ * Detect acoustic dead-air silence gaps >= minSilenceS (default 0.6s) using ffmpeg silencedetect.
+ * Returns [{ start, end, duration }] in seconds.
+ */
+export async function detectSilenceGaps(audioPath, {
+  ffmpegPath,
+  durationS = 0,
+  noiseDb = -32,
+  minSilenceS = DEFAULT_SILENCE_GAP_MIN_S,
+  platform = process.platform,
+  signal = null,
+} = {}) {
+  if (!ffmpegPath || !audioPath || !existsSync(audioPath) || durationS <= 0) {
+    return [];
+  }
+  if (signal?.aborted) {
+    throw new WorkerInterruptedError('Silence gap detection aborted by worker shutdown');
+  }
+  try {
+    const silences = await detectSilencesRaw(audioPath, {
+      ffmpegPath,
+      durationS,
+      noiseDb,
+      minSilenceS,
+      platform,
+      signal,
+    });
+    return formatSilenceGaps(silences, minSilenceS);
+  } catch (err) {
+    if (isInterruptErr(err, signal)) throw err;
+    return [];
+  }
+}
+
+/**
+ * Fallback silence-gap derivation from word timestamps when FFmpeg acoustic scan is unavailable.
+ */
+export function deriveSilenceGapsFromWords(words, durationS = 0, { minSilenceS = DEFAULT_SILENCE_GAP_MIN_S } = {}) {
+  const list = Array.isArray(words) ? words : [];
+  if (list.length === 0) return [];
+  const threshold = Math.max(0.05, Number(minSilenceS) || DEFAULT_SILENCE_GAP_MIN_S);
+  const raw = [];
+  if (Number.isFinite(list[0].start) && list[0].start >= threshold) {
+    raw.push({ start: 0, end: list[0].start });
+  }
+  for (let i = 1; i < list.length; i += 1) {
+    const prevEnd = Number(list[i - 1].end);
+    const curStart = Number(list[i].start);
+    if (Number.isFinite(prevEnd) && Number.isFinite(curStart) && curStart - prevEnd >= threshold) {
+      raw.push({ start: prevEnd, end: curStart });
+    }
+  }
+  const lastEnd = Number(list[list.length - 1].end);
+  if (Number.isFinite(durationS) && Number.isFinite(lastEnd) && durationS - lastEnd >= threshold) {
+    raw.push({ start: lastEnd, end: durationS });
+  }
+  return formatSilenceGaps(raw, threshold);
 }
 
 function round3(n) {
@@ -515,6 +644,246 @@ export async function tryLocalWhisper({
   }
 }
 
+/**
+ * Built-in zero-dependency local ONNX Whisper ASR via isolated out-of-process src/whisper-worker.mjs.
+ * Preserves zero-RAM-retention parent daemon isolation (0 MB ONNX retained after child exit),
+ * strips worker secrets from child env, caps OMP_NUM_THREADS, enforces polite priority & AbortSignal tree kill.
+ */
+export async function tryLocalOnnxWhisper({
+  audioPath,
+  language = null,
+  workDir = null,
+  runtime = null,
+  home = null,
+  rtDir = null,
+  cacheDir = null,
+  ffmpegPath = null,
+  transformersRef = null,
+  modelId = null,
+  dtype = DEFAULT_WHISPER_DTYPE,
+  timeoutMs = DEFAULT_ONNX_WHISPER_TIMEOUT_MS,
+  voiceMutex = null,
+  jobId = null,
+  platform = process.platform,
+  signal = null,
+  workerScript = DEFAULT_WHISPER_WORKER_SCRIPT,
+  nodePath = process.execPath,
+  log = () => {},
+} = {}) {
+  if (signal?.aborted) {
+    throw new WorkerInterruptedError('Local ONNX Whisper aborted by worker shutdown');
+  }
+  if (!audioPath || !existsSync(audioPath)) return null;
+
+  const effectiveFfmpeg = ffmpegPath || runtime?.ffmpegPath || await detectCommand('ffmpeg', { platform });
+  if (!effectiveFfmpeg) return null;
+
+  const effectiveHome = home || runtime?.home || panfluenceHome();
+  const effectiveRtDir = rtDir || runtime?.runtimeDir || runtimeDir(effectiveHome);
+  const effectiveCacheDir = cacheDir || path.join(effectiveRtDir, 'hf-cache');
+  const effectiveModelId = String(modelId || process.env.PANFLUENCE_WHISPER_MODEL || DEFAULT_WHISPER_MODEL).trim() || DEFAULT_WHISPER_MODEL;
+
+  const isDefaultWorker = workerScript === DEFAULT_WHISPER_WORKER_SCRIPT;
+  let effectiveTransformersRef = transformersRef || runtime?.transformersRef || null;
+  if (!effectiveTransformersRef && isDefaultWorker) {
+    effectiveTransformersRef = await tryImportTransformers(effectiveRtDir);
+    if (!effectiveTransformersRef) {
+      return null;
+    }
+  }
+
+  let releaseVoiceSlot = null;
+  if (voiceMutex && typeof voiceMutex.acquire === 'function') {
+    releaseVoiceSlot = await voiceMutex.acquire({
+      jobId: jobId || 'whisper',
+      signal,
+      createAbortError: (msg) => new WorkerInterruptedError(msg),
+    });
+  }
+
+  try {
+    if (signal?.aborted) {
+      throw new WorkerInterruptedError('Local ONNX Whisper aborted by worker shutdown');
+    }
+    mkdirSync(effectiveCacheDir, { recursive: true });
+
+    const childEnv = { ...process.env };
+    for (const key of Object.keys(childEnv)) {
+      const upper = key.toUpperCase();
+      if (upper === 'PANFLUENCE_WORKER_TOKEN' || upper === 'PANFLUENCE_TOKEN') {
+        delete childEnv[key];
+      }
+    }
+    childEnv.HF_HOME = effectiveCacheDir;
+    childEnv.TRANSFORMERS_CACHE = effectiveCacheDir;
+    if (!childEnv.OMP_NUM_THREADS) {
+      const cpus = os.cpus()?.length || 4;
+      childEnv.OMP_NUM_THREADS = String(Math.min(4, Math.max(1, Math.floor(cpus / 2))));
+    }
+
+    const payload = {
+      op: 'whisper',
+      audioPath,
+      ffmpegPath: effectiveFfmpeg,
+      language: language ?? null,
+      home: effectiveHome,
+      rtDir: effectiveRtDir,
+      cacheDir: effectiveCacheDir,
+      modelId: effectiveModelId,
+      dtype,
+      transformersRef: effectiveTransformersRef,
+      platform,
+    };
+
+    const result = await new Promise((resolve, reject) => {
+      const child = spawn(nodePath, [workerScript], {
+        cwd: workDir || undefined,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        detached: platform !== 'win32',
+        windowsHide: true,
+        env: childEnv,
+      });
+      child.stdout?.setEncoding('utf8');
+      child.stderr?.setEncoding('utf8');
+      if (child.pid) {
+        applyPolitePriority(child.pid, { platform });
+      }
+
+      let settled = false;
+      let stdoutLineBuf = '';
+      let stderrTail = '';
+      let parsedResult = null;
+      let parsedError = null;
+
+      const cleanupListeners = () => {
+        clearTimeout(timer);
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      };
+
+      const handleStdoutLine = (rawLine) => {
+        const line = rawLine.replace(/\r$/, '');
+        if (!line) return;
+        if (line.startsWith(WHISPER_WORKER_LOG_PREFIX)) {
+          try {
+            const msg = JSON.parse(line.slice(WHISPER_WORKER_LOG_PREFIX.length));
+            log(String(msg));
+          } catch {}
+          return;
+        }
+        if (line.startsWith(WHISPER_WORKER_RESULT_PREFIX)) {
+          try {
+            parsedResult = JSON.parse(line.slice(WHISPER_WORKER_RESULT_PREFIX.length));
+          } catch {}
+          return;
+        }
+        if (line.startsWith(WHISPER_WORKER_ERROR_PREFIX)) {
+          try {
+            parsedError = JSON.parse(line.slice(WHISPER_WORKER_ERROR_PREFIX.length));
+          } catch {}
+        }
+      };
+
+      const onAbort = signal ? () => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        terminateProcessTree(child, { platform });
+        reject(new WorkerInterruptedError('Local ONNX Whisper aborted by worker shutdown'));
+      } : null;
+
+      if (signal && onAbort) {
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      const safeTimeoutMs = Math.max(50, Number(timeoutMs) || DEFAULT_ONNX_WHISPER_TIMEOUT_MS);
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        terminateProcessTree(child, { platform });
+        reject(new Error(`Local ONNX Whisper subprocess timed out after ${safeTimeoutMs}ms`));
+      }, safeTimeoutMs);
+
+      child.stdout?.on('data', (chunk) => {
+        stdoutLineBuf += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        let nlIdx;
+        while ((nlIdx = stdoutLineBuf.indexOf('\n')) !== -1) {
+          const line = stdoutLineBuf.slice(0, nlIdx);
+          stdoutLineBuf = stdoutLineBuf.slice(nlIdx + 1);
+          handleStdoutLine(line);
+        }
+      });
+
+      child.stderr?.on('data', (chunk) => {
+        stderrTail += typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+        if (stderrTail.length > 4096) {
+          stderrTail = stderrTail.slice(-4096);
+        }
+      });
+
+      child.on('error', (err) => {
+        if (settled) return;
+        settled = true;
+        cleanupListeners();
+        reject(new Error(`Local ONNX Whisper subprocess failed to start: ${err.message}`));
+      });
+
+      child.on('close', (code, sig) => {
+        if (stdoutLineBuf.trim()) {
+          handleStdoutLine(stdoutLineBuf);
+          stdoutLineBuf = '';
+        }
+        cleanupListeners();
+        if (settled) return;
+        settled = true;
+
+        if (code === 0 && parsedResult && Array.isArray(parsedResult.words)) {
+          resolve(parsedResult);
+          return;
+        }
+        const errSnippet = stderrTail.trim().slice(-300);
+        if (parsedError?.message) {
+          reject(new Error(`Local ONNX Whisper subprocess error: ${parsedError.message}`));
+        } else if (sig) {
+          reject(new Error(`Local ONNX Whisper subprocess crashed with signal ${sig}${errSnippet ? `: ${errSnippet}` : ''}`));
+        } else if (code !== 0) {
+          reject(new Error(`Local ONNX Whisper subprocess exited with code ${code}${errSnippet ? `: ${errSnippet}` : ''}`));
+        } else {
+          reject(new Error('Local ONNX Whisper subprocess returned missing result payload'));
+        }
+      });
+
+      child.stdin?.on('error', () => {
+        // ignore EPIPE if child crashed before reading stdin
+      });
+      try {
+        child.stdin?.end(JSON.stringify(payload));
+      } catch {
+        // close/error handler will settle
+      }
+    });
+
+    if (!result || !Array.isArray(result.words) || result.words.length === 0) {
+      return null;
+    }
+    log(`Local ONNX Whisper (${result.model || effectiveModelId}) extracted ${result.words.length} exact word timestamps.`);
+    return {
+      method: result.method || 'whisper_onnx_local',
+      model: result.model || effectiveModelId,
+      text: String(result.text || '').trim() || result.words.map((w) => w.word).join(' '),
+      words: result.words,
+    };
+  } catch (err) {
+    if (isInterruptErr(err, signal)) throw err;
+    log(`Local ONNX Whisper unavailable/failed (${err?.message || String(err)}); falling back.`);
+    return null;
+  } finally {
+    if (releaseVoiceSlot) {
+      releaseVoiceSlot();
+    }
+  }
+}
+
 export async function buildWordsManifest({
   audioPath = null,
   sourceVideoPath = null,
@@ -525,9 +894,11 @@ export async function buildWordsManifest({
   fallbackDurationS = 5.0,
   workDir,
   runtime = null,
+  voiceMutex = null,
   platform = process.platform,
   signal = null,
   tryWhisperFn = tryLocalWhisper,
+  tryOnnxWhisperFn = tryLocalOnnxWhisper,
   log = () => {},
 } = {}) {
   if (signal?.aborted) {
@@ -571,6 +942,7 @@ export async function buildWordsManifest({
       if (norm.length > 0) {
         aligned = {
           method: asr.method || 'whisper_local',
+          ...(asr.model ? { model: asr.model } : {}),
           words: norm,
           phrases: groupWordsIntoPhrases(norm),
         };
@@ -579,15 +951,75 @@ export async function buildWordsManifest({
     }
   }
 
+  if (!aligned && audioPath && existsSync(audioPath) && typeof tryOnnxWhisperFn === 'function') {
+    const asr = await tryOnnxWhisperFn({
+      audioPath,
+      language,
+      workDir,
+      runtime,
+      voiceMutex,
+      platform,
+      signal,
+      log,
+    });
+    if (asr && Array.isArray(asr.words) && asr.words.length > 0) {
+      const norm = normalizeTimedWords(asr.words, durationS);
+      if (norm.length > 0) {
+        aligned = {
+          method: asr.method || 'whisper_onnx_local',
+          ...(asr.model ? { model: asr.model } : {}),
+          words: norm,
+          phrases: groupWordsIntoPhrases(norm),
+        };
+        if (!finalText) finalText = asr.text || norm.map((w) => w.word).join(' ');
+      }
+    }
+  }
+
+  let silenceGaps = null;
   if (!aligned) {
-    const speechSegments = (audioPath && existsSync(audioPath) && ffmpegPath)
-      ? await detectSpeechSegments(audioPath, { ffmpegPath, durationS, platform, signal })
-      : [{ start: 0.08, end: Math.max(0.25, durationS - 0.08) }];
+    let speechSegments = [{ start: 0.08, end: Math.max(0.25, durationS - 0.08) }];
+    if (audioPath && existsSync(audioPath) && ffmpegPath) {
+      try {
+        const silences = await detectSilencesRaw(audioPath, {
+          ffmpegPath,
+          durationS,
+          noiseDb: -32,
+          minSilenceS: 0.12,
+          platform,
+          signal,
+        });
+        speechSegments = silencesToSpeechSegments(silences, durationS);
+        silenceGaps = formatSilenceGaps(silences, DEFAULT_SILENCE_GAP_MIN_S);
+      } catch (err) {
+        if (isInterruptErr(err, signal)) throw err;
+        speechSegments = [{ start: 0, end: durationS }];
+        silenceGaps = [];
+      }
+    }
     aligned = alignWordsToSpeech({
       text: finalText,
       durationS,
       speechSegments,
     });
+  }
+
+  if (silenceGaps === null) {
+    if (audioPath && existsSync(audioPath) && ffmpegPath) {
+      silenceGaps = await detectSilenceGaps(audioPath, {
+        ffmpegPath,
+        durationS,
+        minSilenceS: DEFAULT_SILENCE_GAP_MIN_S,
+        platform,
+        signal,
+      });
+    } else if (aligned.words.length > 0) {
+      silenceGaps = deriveSilenceGapsFromWords(aligned.words, durationS, {
+        minSilenceS: DEFAULT_SILENCE_GAP_MIN_S,
+      });
+    } else {
+      silenceGaps = [];
+    }
   }
 
   const manifest = {
@@ -596,9 +1028,11 @@ export async function buildWordsManifest({
     fps,
     total_frames: totalFrames,
     method: aligned.method,
+    ...(aligned.model ? { model: aligned.model } : {}),
     text: finalText,
     words: aligned.words,
     phrases: aligned.phrases,
+    silence_gaps: silenceGaps,
   };
 
   const wordsPath = path.join(workDir, 'words.json');

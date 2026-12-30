@@ -98,6 +98,31 @@ async function tryImportKokoro(rtDir) {
   return null;
 }
 
+
+export async function tryImportTransformers(rtDir) {
+  const candidates = [
+    path.join(rtDir, 'node_modules', '@huggingface', 'transformers', 'dist', 'transformers.node.mjs'),
+    path.join(rtDir, 'node_modules', '@huggingface', 'transformers', 'dist', 'transformers.js'),
+    path.join(rtDir, 'node_modules', '@huggingface', 'transformers', 'dist', 'transformers.node.cjs'),
+  ];
+  for (const p of candidates) {
+    if (existsSync(p)) return p;
+  }
+  // Resolve @huggingface/transformers WITHOUT importing onnxruntime-node native bindings into the parent daemon.
+  try {
+    const req = createRequire(import.meta.url);
+    const pkgPath = req.resolve('@huggingface/transformers/package.json');
+    if (pkgPath && existsSync(pkgPath)) return '@huggingface/transformers';
+  } catch {}
+  try {
+    if (typeof import.meta.resolve === 'function') {
+      const resolved = await import.meta.resolve('@huggingface/transformers');
+      if (resolved) return '@huggingface/transformers';
+    }
+  } catch {}
+  return null;
+}
+
 export async function ensureRuntime({
   home = panfluenceHome(),
   autoInstall = true,
@@ -123,6 +148,7 @@ export async function ensureRuntime({
   }
   let playwrightRef = await tryImportPlaywright(rtDir);
   let kokoroRef = await tryImportKokoro(rtDir);
+  let transformersRef = await tryImportTransformers(rtDir);
   let threeVendorDir = tryLocateThreeVendor(rtDir);
 
   if (autoInstall && (!ffmpegPath || !playwrightRef)) {
@@ -172,8 +198,29 @@ export async function ensureRuntime({
           windowsVerbatimArguments: kSpec.windowsVerbatimArguments,
         });
         kokoroRef = await tryImportKokoro(rtDir);
+        if (!transformersRef) {
+          transformersRef = await tryImportTransformers(rtDir);
+        }
       } catch (err) {
         log(`Optional kokoro-js install skipped (${err.message}); Edge-TTS neural fallback remains available.`);
+      }
+    }
+  }
+
+  if (autoInstall && !transformersRef) {
+    const npmCmd = await detectCommand('npm', { platform, execFileFn });
+    if (npmCmd) {
+      try {
+        log(`Installing optional local ONNX Whisper runtime (@huggingface/transformers) into ${rtDir}...`);
+        const tfSpec = buildSpawnSpec(npmCmd, ['install', '--no-audit', '--no-fund', '--prefix', rtDir, '@huggingface/transformers'], { platform });
+        await execFileFn(tfSpec.command, tfSpec.args, {
+          timeout: 300_000,
+          windowsHide: tfSpec.windowsHide,
+          windowsVerbatimArguments: tfSpec.windowsVerbatimArguments,
+        });
+        transformersRef = await tryImportTransformers(rtDir);
+      } catch (err) {
+        log(`Optional @huggingface/transformers install skipped (${err.message}); local ONNX Whisper ASR unavailable.`);
       }
     }
   }
@@ -204,6 +251,7 @@ export async function ensureRuntime({
     ffmpegPath,
     playwrightRef,
     kokoroRef,
+    transformersRef,
     threeVendorDir,
   };
 }

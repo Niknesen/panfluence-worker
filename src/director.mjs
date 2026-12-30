@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync } from 'node:fs';
+import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './checkpoint.mjs';
 import { abortErrorFromSignal, isPathInsideRoot, safeJobPath } from './platform.mjs';
@@ -150,6 +150,30 @@ let durationS = ${Number(durationS) || 10};
 try {
   const wordsDoc = JSON.parse(readFileSync(path.join(WORK_REAL, 'words.json'), 'utf8'));
   if (Number(wordsDoc.duration_s) > 0.5) durationS = Number(wordsDoc.duration_s);
+} catch {}
+try {
+  const mixDoc = JSON.parse(readFileSync(path.join(WORK_REAL, 'mix_manifest.json'), 'utf8'));
+  const rawMixDur = mixDoc?.duration_s ?? mixDoc?.duration_seconds;
+  let appliedMixDur = false;
+  if (rawMixDur !== null && rawMixDur !== undefined && rawMixDur !== '' && typeof rawMixDur !== 'boolean') {
+    const mixDur = Number(rawMixDur);
+    if (Number.isFinite(mixDur) && mixDur >= 0.5 && mixDur <= 3600) {
+      durationS = mixDur;
+      appliedMixDur = true;
+    }
+  }
+  if (!appliedMixDur && !(typeof mixDoc?.voice_path === 'string' && mixDoc.voice_path.trim()) && Array.isArray(mixDoc?.voice_segments) && mixDoc.voice_segments.length > 0) {
+    let segSum = 0;
+    for (const seg of mixDoc.voice_segments.slice(0, 64)) {
+      if (!seg || typeof seg !== 'object' || typeof seg.start === 'boolean' || typeof seg.end === 'boolean') continue;
+      const s = Number(seg.start);
+      const e = Number(seg.end);
+      if (!Number.isFinite(s) || !Number.isFinite(e) || s < 0 || e <= s + 0.02 || e > 3601) continue;
+      segSum += (e - s);
+    }
+    segSum = Math.round(segSum * 1000) / 1000;
+    if (segSum >= 0.5 && segSum <= 3600) durationS = segSum;
+  }
 } catch {}
 
 const htmlPath = path.join(WORK_REAL, 'index.html');
@@ -579,6 +603,10 @@ export function stageDirectorWorkspace({
       render_profile: { width, height, fps, duration_s: durationS, total_frames: Math.ceil(durationS * fps) },
       brief,
       assets: stagedAssets,
+      workspace_contract: {
+        words_json: 'words.json (word-level timestamps, phrases, and silence_gaps >= 0.6s)',
+        mix_manifest_json: 'mix_manifest.json (music, sfx, optional duration_s, optional voice_path regular file inside workspace, or optional voice_segments [{start,end}])',
+      },
     }, null, 2) + '\n',
   );
 
@@ -697,7 +725,7 @@ export function buildV2DirectorPrompt({
     'Workspace files (all relative to current directory):',
     '- `brief.json`: full user brief, Hero/brand identity, wishes, render dimensions, and asset manifest.',
     '- `template_spec.json`: selected template style_table, style_config, palette, accent, and spec.',
-    `- \`words.json\`: exact word-level timestamps and caption phrases (${durationS}s, ${totalFrames} frames @ ${fps} fps).`,
+    `- \`words.json\`: exact word-level timestamps, caption phrases, and detected \`silence_gaps\` (\`[{start, end, duration}]\` >= 0.6s) (${durationS}s, ${totalFrames} frames @ ${fps} fps).`,
   ];
 
   if (stagedAssets.reference_contact) {
@@ -738,6 +766,7 @@ export function buildV2DirectorPrompt({
     '2. `mix_manifest.json`:',
     '   - Choose one fitting track from `assets/music/` (when available) with ducking + fade settings, plus timestamped SFX hits from `assets/sfx/` aligned to visual cuts/beats:',
     '     `{"music":{"file":"assets/music/...","volume_db":-16,"duck_db":-8,"fade_in_s":0.35,"fade_out_s":0.9,"start_offset_s":0},"sfx":[{"file":"assets/sfx/whoosh.wav","at_s":0.0,"volume_db":-10}]}`',
+    '   - Optional edited voice/cut fields: `"voice_path":"assets/voice_cut.wav"` (regular non-symlink media file with audio inside this workspace) or `"voice_segments":[{"start":0.0,"end":4.5}]` plus `"duration_s":12.5` to mix an edited voice track and set the final render duration.',
     '3. `packaging.json`:',
     '   - Platform-adapted social marketing metadata: `{"title":"<=90 chars scroll-stopping hook","text":"punchy caption grounded in reel content, Hero profile, and user wishes","hashtags":["#tag1","#tag2"]}` (NEVER include internal instructions or "// template" suffixes).',
     '',
@@ -1088,6 +1117,57 @@ function resolveConfinedAudioFile(workDir, relFile, allowedRoots, blockedReals =
   return real;
 }
 
+/**
+ * Strictly resolve a regular, non-symlink file confined inside workDir (never inputsDir,
+ * never symlinks at any path component, never _style_ref/ or blocked style-ref paths).
+ */
+export function resolveConfinedWorkDirRegularFile(workDir, relFile, blockedReals = [], platform = process.platform) {
+  if (typeof relFile !== 'string' || !relFile.trim()) return null;
+  if (isStyleRefBlockedRequest(relFile, null, blockedReals, platform)) return null;
+  let logical;
+  try {
+    logical = safeJobPath(workDir, relFile);
+  } catch {
+    return null;
+  }
+  if (!existsSync(logical)) return null;
+  let workReal;
+  try {
+    workReal = realpathSync(workDir);
+  } catch {
+    return null;
+  }
+  const relNorm = relFile.replace(/\\/g, '/');
+  const parts = relNorm.split('/').filter(Boolean);
+  let cursor = path.resolve(workDir);
+  for (const seg of parts) {
+    cursor = path.join(cursor, seg);
+    let lst;
+    try {
+      lst = lstatSync(cursor);
+    } catch {
+      return null;
+    }
+    if (lst.isSymbolicLink()) return null;
+  }
+  let targetLstat;
+  try {
+    targetLstat = lstatSync(logical);
+  } catch {
+    return null;
+  }
+  if (targetLstat.isSymbolicLink() || !targetLstat.isFile()) return null;
+  let real;
+  try {
+    real = realpathSync(logical);
+  } catch {
+    return null;
+  }
+  if (!isPathInsideRoot(real, workReal, platform)) return null;
+  if (isStyleRefBlockedRequest(relFile, real, blockedReals, platform)) return null;
+  return real;
+}
+
 export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, durationS, { inputsDir = null, blockedPaths = null } = {}) {
   const fallback = buildDefaultMixManifest(stagedAssets, durationS);
   const doc = rawManifest && typeof rawManifest === 'object' ? rawManifest : {};
@@ -1141,6 +1221,44 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
     }
   }
 
+  // Optional edited voice track (strictly regular non-symlink file inside workDir; blocks .., abs, symlinks, _style_ref/)
+  let voicePathRel = null;
+  let voiceResolvedPath = null;
+  if (typeof doc.voice_path === 'string' && doc.voice_path.trim()) {
+    try {
+      const trimmedVoice = doc.voice_path.trim();
+      const realVoice = resolveConfinedWorkDirRegularFile(workDir, trimmedVoice, blockedReals);
+      if (realVoice) {
+        voicePathRel = trimmedVoice;
+        voiceResolvedPath = realVoice;
+      }
+    } catch {
+      voicePathRel = null;
+      voiceResolvedPath = null;
+    }
+  }
+
+  // Optional voice keep-segments [{ start, end }] when editing raw source audio without a separate cut file
+  let voiceSegments = null;
+  if (!voiceResolvedPath && Array.isArray(doc.voice_segments) && doc.voice_segments.length > 0) {
+    const maxSegEnd = Math.max(Number(durationS) || 0, 3600);
+    const cleanSegs = [];
+    for (const seg of doc.voice_segments.slice(0, 64)) {
+      if (!seg || typeof seg !== 'object') continue;
+      if (typeof seg.start === 'boolean' || typeof seg.end === 'boolean') continue;
+      const s = Number(seg.start);
+      const e = Number(seg.end);
+      if (!Number.isFinite(s) || !Number.isFinite(e) || s < 0 || e <= s + 0.02 || e > maxSegEnd + 1) continue;
+      cleanSegs.push({
+        start: Math.round(s * 1000) / 1000,
+        end: Math.round(e * 1000) / 1000,
+      });
+    }
+    if (cleanSegs.length > 0) {
+      voiceSegments = cleanSegs;
+    }
+  }
+
   const rawDur = doc.duration_s ?? doc.duration_seconds;
   let authoredDurationS = null;
   if (rawDur !== null && rawDur !== undefined && rawDur !== '' && typeof rawDur !== 'boolean') {
@@ -1149,7 +1267,10 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
       authoredDurationS = Math.round(parsedDur * 1000) / 1000;
     }
   }
-  const effectiveDurationS = authoredDurationS || durationS;
+  const segDurSum = voiceSegments
+    ? Math.round(voiceSegments.reduce((acc, seg) => acc + (seg.end - seg.start), 0) * 1000) / 1000
+    : 0;
+  const effectiveDurationS = authoredDurationS || (segDurSum >= 0.5 ? segDurSum : durationS);
 
   const rawSfx = Array.isArray(doc.sfx) ? doc.sfx : fallback.sfx;
   const sfx = [];
@@ -1173,6 +1294,8 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
   return {
     version: 1,
     ...(authoredDurationS !== null ? { duration_s: authoredDurationS } : {}),
+    ...(voicePathRel && voiceResolvedPath ? { voice_path: voicePathRel, voice_resolved_path: voiceResolvedPath } : {}),
+    ...(voiceSegments ? { voice_segments: voiceSegments } : {}),
     music,
     sfx,
   };

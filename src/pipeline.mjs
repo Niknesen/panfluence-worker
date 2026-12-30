@@ -999,6 +999,7 @@ export async function executeJob({
             fallbackDurationS: dryRun ? 4.0 : 6.0,
             workDir,
             runtime,
+            ...(dryRun ? { tryWhisperFn: null, tryOnnxWhisperFn: null } : {}),
             signal,
             log,
           });

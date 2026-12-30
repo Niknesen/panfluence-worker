@@ -154,6 +154,7 @@ test('v1.0.0 transcribe: acoustic speech-island detection, exact word alignment,
       workDir: tmp,
       runtime: { ffmpegPath: 'ffmpeg' },
       tryWhisperFn: async () => null,
+      tryOnnxWhisperFn: async () => null,
     });
     assert.equal(existsSync(wordsPath), true);
     assert.equal(manifest.method, 'acoustic_forced_align');
@@ -522,6 +523,7 @@ test('v1.0.0 REAL 30fps Chromium seek-walk compositor + pro audio mix + quality 
       workDir,
       runtime: { ffmpegPath: 'ffmpeg' },
       tryWhisperFn: async () => null,
+      tryOnnxWhisperFn: async () => null,
     });
 
     const bundle = {

@@ -4,7 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isPathInsideRoot, linkAbortSignals, spawnTool, terminateProcessTree, WorkerInterruptedError } from './platform.mjs';
+import { isPathInsideRoot, linkAbortSignals, safeJobPath, spawnTool, terminateProcessTree, WorkerInterruptedError } from './platform.mjs';
 import { applyPolitePriority, computeFfmpegThreads, readMemoryPressure } from './resources.mjs';
 import { findFfprobePath, probeMedia } from './transcribe.mjs';
 import {
@@ -1837,9 +1837,144 @@ export async function seekPageToTime(page, timeSec, {
  *  - Timestamped SFX hits (adelay + gain)
  *  - EBU R128 loudness normalized (-14 LUFS, -1.5 dBFS true peak, 48kHz stereo WAV)
  */
+function isRegularNonSymlinkInWorkDir(workDir, relFile, blockedReals = [], platform = process.platform) {
+  if (typeof relFile !== 'string' || !relFile.trim()) return null;
+  if (isStyleRefBlockedRequest(relFile, null, blockedReals, platform)) return null;
+  let logical;
+  try {
+    logical = safeJobPath(workDir, relFile);
+  } catch {
+    return null;
+  }
+  if (!existsSync(logical)) return null;
+  let workReal;
+  try {
+    workReal = realpathSync(workDir);
+  } catch {
+    return null;
+  }
+  const relNorm = relFile.replace(/\\/g, '/');
+  const parts = relNorm.split('/').filter(Boolean);
+  let cursor = path.resolve(workDir);
+  for (const seg of parts) {
+    cursor = path.join(cursor, seg);
+    let lst;
+    try {
+      lst = lstatSync(cursor);
+    } catch {
+      return null;
+    }
+    if (lst.isSymbolicLink()) return null;
+  }
+  let targetLstat;
+  try {
+    targetLstat = lstatSync(logical);
+  } catch {
+    return null;
+  }
+  if (targetLstat.isSymbolicLink() || !targetLstat.isFile()) return null;
+  let real;
+  try {
+    real = realpathSync(logical);
+  } catch {
+    return null;
+  }
+  if (!isPathInsideRoot(real, workReal, platform)) return null;
+  if (isStyleRefBlockedRequest(relFile, real, blockedReals, platform)) return null;
+  return real;
+}
+
+/**
+ * Strictly resolve optional edited voice_path or voice_segments from mixManifest.
+ * Enforces workDir confinement, regular non-symlink files only, and _style_ref/ blocking.
+ */
+export function resolveEditedVoiceFromMixManifest(mixManifest, {
+  workDir = null,
+  blockedPaths = null,
+  platform = process.platform,
+} = {}) {
+  if (!mixManifest || typeof mixManifest !== 'object') {
+    return { voicePath: null, voiceSegments: [], segmentsDurationS: 0 };
+  }
+  const blockedReals = [];
+  if (workDir) {
+    const srDir = path.join(workDir, STYLE_REF_DIR_NAME);
+    if (existsSync(srDir)) {
+      try { blockedReals.push(realpathSync(srDir)); } catch {}
+    }
+  }
+  for (const bp of (Array.isArray(blockedPaths) ? blockedPaths : [])) {
+    if (!bp) continue;
+    try {
+      if (existsSync(bp)) {
+        const cr = realpathSync(bp);
+        if (!blockedReals.includes(cr)) blockedReals.push(cr);
+      }
+    } catch {}
+  }
+
+  let resolvedVoice = null;
+  const rawRel = typeof mixManifest.voice_path === 'string' ? mixManifest.voice_path.trim() : '';
+  const rawAbs = typeof mixManifest.voice_resolved_path === 'string' ? mixManifest.voice_resolved_path.trim() : '';
+
+  if (workDir) {
+    if (rawRel) {
+      resolvedVoice = isRegularNonSymlinkInWorkDir(workDir, rawRel, blockedReals, platform);
+    } else if (rawAbs) {
+      const hasControlChars = /[\x00-\x1f\x7f]/.test(rawAbs);
+      const isWinPlatform = platform === 'win32';
+      const isStrictAbs = isWinPlatform
+        ? /^[a-zA-Z]:[\\/]/.test(rawAbs)
+        : rawAbs.startsWith('/');
+      const hasParentSeg = rawAbs.replace(/\\/g, '/').split('/').some((seg) => seg === '..');
+      if (!hasControlChars && isStrictAbs && !hasParentSeg) {
+        try {
+          const workReal = realpathSync(workDir);
+          const absResolved = path.resolve(rawAbs);
+          let relFromWork = path.relative(workReal, absResolved).split(path.sep).join('/');
+          if (!relFromWork || relFromWork.startsWith('..') || path.isAbsolute(relFromWork)) {
+            relFromWork = path.relative(path.resolve(workDir), absResolved).split(path.sep).join('/');
+          }
+          if (relFromWork && !relFromWork.startsWith('..') && !path.isAbsolute(relFromWork)) {
+            resolvedVoice = isRegularNonSymlinkInWorkDir(workDir, relFromWork, blockedReals, platform);
+          }
+        } catch {
+          resolvedVoice = null;
+        }
+      }
+    }
+  }
+
+  const voiceSegments = [];
+  if (!resolvedVoice && Array.isArray(mixManifest.voice_segments) && mixManifest.voice_segments.length > 0) {
+    for (const seg of mixManifest.voice_segments.slice(0, 64)) {
+      if (!seg || typeof seg !== 'object') continue;
+      if (typeof seg.start === 'boolean' || typeof seg.end === 'boolean') continue;
+      const s = Number(seg.start);
+      const e = Number(seg.end);
+      if (!Number.isFinite(s) || !Number.isFinite(e) || s < 0 || e <= s + 0.02 || e > 3601) continue;
+      voiceSegments.push({
+        start: Math.round(s * 1000) / 1000,
+        end: Math.round(e * 1000) / 1000,
+      });
+    }
+  }
+  const segmentsDurationS = voiceSegments.length > 0
+    ? Math.round(voiceSegments.reduce((acc, seg) => acc + (seg.end - seg.start), 0) * 1000) / 1000
+    : 0;
+
+  return {
+    voicePath: resolvedVoice,
+    voiceSegments,
+    segmentsDurationS,
+  };
+}
+
 export async function mixMasterAudio({
   voicePath = null,
   mixManifest = null,
+  workDir = null,
+  blockedPaths = null,
   durationS = 5.0,
   outPath,
   ffmpegPath,
@@ -1850,7 +1985,12 @@ export async function mixMasterAudio({
   mkdirSync(path.dirname(outPath), { recursive: true });
   const safeDur = Math.max(1.0, Number(durationS) || 5.0);
   const threads = String(Math.max(1, Number(ffmpegThreads) || 2));
-  const hasVoice = Boolean(voicePath && existsSync(voicePath));
+  const editedVoice = resolveEditedVoiceFromMixManifest(mixManifest, { workDir, blockedPaths, platform });
+  const effectiveVoicePath = editedVoice.voicePath || voicePath;
+  const activeVoiceSegments = (!editedVoice.voicePath && editedVoice.voiceSegments.length > 0)
+    ? editedVoice.voiceSegments
+    : null;
+  const hasVoice = Boolean(effectiveVoicePath && existsSync(effectiveVoicePath));
   const musicSpec = mixManifest?.music?.resolvedPath && existsSync(mixManifest.music.resolvedPath)
     ? mixManifest.music
     : null;
@@ -1882,12 +2022,33 @@ export async function mixMasterAudio({
   let voiceIdx = -1;
   if (hasVoice) {
     voiceIdx = idx;
-    inputs.push('-i', voicePath);
+    inputs.push('-i', effectiveVoicePath);
     idx += 1;
-    // Pad/trim voice to exact reel duration and convert to 48kHz stereo
-    filters.push(
-      `[${voiceIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[v_raw]`,
-    );
+    if (activeVoiceSegments && activeVoiceSegments.length === 1) {
+      const seg = activeVoiceSegments[0];
+      filters.push(
+        `[${voiceIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=start=${seg.start.toFixed(3)}:end=${seg.end.toFixed(3)},asetpts=PTS-STARTPTS,apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[v_raw]`,
+      );
+    } else if (activeVoiceSegments && activeVoiceSegments.length > 1) {
+      const splitLabels = activeVoiceSegments.map((_, k) => `[vs_${k}]`).join('');
+      filters.push(`[${voiceIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit=${activeVoiceSegments.length}${splitLabels}`);
+      const concatLabels = [];
+      for (let k = 0; k < activeVoiceSegments.length; k += 1) {
+        const seg = activeVoiceSegments[k];
+        filters.push(
+          `[vs_${k}]atrim=start=${seg.start.toFixed(3)}:end=${seg.end.toFixed(3)},asetpts=PTS-STARTPTS[vc_${k}]`,
+        );
+        concatLabels.push(`[vc_${k}]`);
+      }
+      filters.push(
+        `${concatLabels.join('')}concat=n=${activeVoiceSegments.length}:v=0:a=1,apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[v_raw]`,
+      );
+    } else {
+      // Pad/trim voice to exact reel duration and convert to 48kHz stereo
+      filters.push(
+        `[${voiceIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[v_raw]`,
+      );
+    }
   }
 
   let musicLabel = null;
@@ -1982,6 +2143,8 @@ export async function mixMasterAudio({
   return {
     audioPath: outPath,
     hasVoice,
+    usedEditedVoice: Boolean(editedVoice.voicePath || (hasVoice && activeVoiceSegments)),
+    voicePath: hasVoice ? effectiveVoicePath : null,
     hasMusic: Boolean(musicLabel),
     musicFile: musicSpec?.file || null,
     sfxCount: sfxList.length,
@@ -2232,6 +2395,7 @@ export function resolveCompositionDuration({
   explicitDurationS = null,
   pageDurationS = null,
   mixDurationS = null,
+  editedVoiceDurationS = null,
   bundleDurationS = null,
   wordsDurationS = null,
   audioDurationS = null,
@@ -2245,6 +2409,7 @@ export function resolveCompositionDuration({
   const chosen = valid(explicitDurationS)
     || valid(pageDurationS)
     || valid(mixDurationS)
+    || valid(editedVoiceDurationS)
     || valid(wordsDurationS)
     || valid(audioDurationS)
     || valid(bundleDurationS)
@@ -2645,18 +2810,6 @@ export async function renderV2Timeline({
   const targetHeight = Math.round(Number(height || profile.height) || 1920);
   const targetFps = Math.round(Number(fps || profile.fps) || 30);
 
-  let audioDurationS = 0;
-  if (audioPath && existsSync(audioPath)) {
-    try {
-      const p = await probeMedia(audioPath, { ffmpegPath: runtime.ffmpegPath, platform, signal });
-      if (p.durationS > 0.2) audioDurationS = p.durationS;
-    } catch (err) {
-      if (err instanceof WorkerInterruptedError || signal?.aborted) throw err;
-    }
-  }
-  const threads = Math.max(1, Number(ffmpegThreads || computeFfmpegThreads()));
-  const chromium = await loadChromium(runtime.playwrightRef);
-
   const serveRoot = workDir || path.dirname(htmlPath);
   const relHtml = path.relative(serveRoot, htmlPath).split(path.sep).join('/');
   const allowedDirs = [serveRoot];
@@ -2671,6 +2824,51 @@ export async function renderV2Timeline({
       styleBlocked.push(a.localPath);
     }
   }
+
+  const editedVoice = resolveEditedVoiceFromMixManifest(mixManifest, {
+    workDir: serveRoot,
+    blockedPaths: styleBlocked,
+    platform,
+  });
+  let effectiveVoicePath = audioPath;
+  let editedVoiceDurationS = null;
+  let audioDurationS = 0;
+
+  if (editedVoice.voicePath) {
+    try {
+      const p = await probeMedia(editedVoice.voicePath, { ffmpegPath: runtime.ffmpegPath, platform, signal });
+      if (p.hasAudio !== false && p.durationS > 0.2) {
+        effectiveVoicePath = editedVoice.voicePath;
+        editedVoiceDurationS = p.durationS;
+        audioDurationS = p.durationS;
+        log(`Using edited voice track from mix_manifest.json (${mixManifest?.voice_path || path.basename(editedVoice.voicePath)}, ${p.durationS}s).`);
+      } else {
+        log(`Ignoring edited mix_manifest voice_path (${mixManifest?.voice_path || editedVoice.voicePath}): no playable audio stream detected.`);
+      }
+    } catch (err) {
+      if (err instanceof WorkerInterruptedError || signal?.aborted) throw err;
+      log(`Edited mix_manifest voice_path probe warning (${err?.message || String(err)}); falling back to raw voice track.`);
+    }
+  }
+
+  if (editedVoiceDurationS === null && audioPath && existsSync(audioPath)) {
+    try {
+      const p = await probeMedia(audioPath, { ffmpegPath: runtime.ffmpegPath, platform, signal });
+      if (p.durationS > 0.2) audioDurationS = p.durationS;
+    } catch (err) {
+      if (err instanceof WorkerInterruptedError || signal?.aborted) throw err;
+    }
+    if (editedVoice.voiceSegments.length > 0 && editedVoice.segmentsDurationS >= 0.5) {
+      editedVoiceDurationS = editedVoice.segmentsDurationS;
+    }
+  }
+
+  const effectiveMixManifest = (editedVoice.voicePath && effectiveVoicePath !== editedVoice.voicePath && mixManifest && typeof mixManifest === 'object')
+    ? { ...mixManifest, voice_path: undefined, voice_resolved_path: undefined }
+    : mixManifest;
+
+  const threads = Math.max(1, Number(ffmpegThreads || computeFfmpegThreads()));
+  const chromium = await loadChromium(runtime.playwrightRef);
   const videoProxyMap = new Map();
   const server = await startLocalAssetServer(serveRoot, {
     allowedRoots: allowedDirs,
@@ -2796,6 +2994,7 @@ export async function renderV2Timeline({
       explicitDurationS: durationSeconds,
       pageDurationS: pageMeta.pageDurationS,
       mixDurationS: mixManifest?.duration_s ?? mixManifest?.duration_seconds ?? null,
+      editedVoiceDurationS,
       bundleDurationS: bundle?.duration_seconds ?? bundle?.render_profile?.duration_s ?? bundle?.brief?.duration_s ?? null,
       wordsDurationS: wordsManifest?.duration_s ?? null,
       audioDurationS,
@@ -3171,8 +3370,10 @@ export async function renderV2Timeline({
   }
   // Stage 4: Pro Audio Mix (voice + ducked music + SFX -> EBU R128 -14 LUFS)
   const audioMixResult = await mixMasterAudio({
-    voicePath: audioPath,
-    mixManifest,
+    voicePath: effectiveVoicePath,
+    mixManifest: effectiveMixManifest,
+    workDir: serveRoot,
+    blockedPaths: styleBlocked,
     durationS,
     outPath: masterAudioPath,
     ffmpegPath: runtime.ffmpegPath,

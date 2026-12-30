@@ -44,8 +44,8 @@ function makeFakeChild(opts = {}) {
 
 test('v1.1.1 version matches package.json and WORKER_VERSION', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.1.7');
-  assert.equal(WORKER_VERSION, '1.1.7');
+  assert.equal(pkg.version, '1.1.8');
+  assert.equal(WORKER_VERSION, '1.1.8');
 });
 
 test('ai-usage: probeClaudeUsage reads ~/.claude/.credentials.json with exact Anthropic headers and strips secrets', async () => {
