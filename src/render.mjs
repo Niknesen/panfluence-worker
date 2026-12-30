@@ -243,12 +243,13 @@ export function isExistingProxyFilename(filePath) {
 /**
  * Decide whether a local video asset needs a fast-seeking Stage 4 render proxy
  * (1080p max, zero B-frames, short GOP <= 15, standard yuv420p, compatible codec).
- * Already-created *_proxy.mp4 files that are browser-ready (<=1080p, matching codec/container,
- * yuv420p, <= targetFps) are never wastefully re-transcoded into a proxy of a proxy.
+ * NEVER blindly skips by filename (*_proxy.mp4): every video must verify
+ * gopFrames <= maxGopFrames AND hasBFrames === 0 (plus <=1080p, yuv420p, matching codec/container,
+ * <= targetFps) before skipping with reason="already_fast_seek". Legacy long-GOP or B-frame
+ * proxies are always fast-seek transcoded so Chromium never stalls seeking 250+ frames per frame.
  */
 export function shouldTranscodeForFastSeek(probe, {
   ext = '',
-  relPath = '',
   maxShortSide = 1080,
   maxLongSide = 1920,
   maxGopFrames = 15,
@@ -273,35 +274,58 @@ export function shouldTranscodeForFastSeek(probe, {
   if (shortSide > maxShortSide || longSide > maxLongSide) {
     return { needed: true, reason: 'oversized' };
   }
-  if (probe.videoCodec && probe.videoCodec !== targetCodec) {
+  const normTargetCodec = String(targetCodec || '').trim().toLowerCase();
+  const normPixFmt = String(probe.pixFmt || '').trim().toLowerCase();
+  if (!normCodec || normCodec !== normTargetCodec) {
     return { needed: true, reason: 'codec' };
   }
   if (normExt !== expectedExt) {
     return { needed: true, reason: 'container' };
   }
-  if (probe.pixFmt && probe.pixFmt !== 'yuv420p') {
+  if (!normPixFmt || normPixFmt !== 'yuv420p') {
     return { needed: true, reason: 'pix_fmt' };
   }
   const isHighFps = Boolean(probe.fps && targetFps && Number(probe.fps) > Number(targetFps) + 1.5);
-  if (
-    isExistingProxyFilename(relPath)
-    && !isHighFps
-    && probe.videoCodec === targetCodec
-    && w > 0
-    && h > 0
-  ) {
-    return { needed: false, reason: 'already_proxy' };
-  }
-  if (Number(probe.hasBFrames) > 0) {
+  const hasBFramesNum = (probe.hasBFrames === null || probe.hasBFrames === undefined || probe.hasBFrames === '')
+    ? null
+    : Number(probe.hasBFrames);
+  if (hasBFramesNum !== null && (!Number.isFinite(hasBFramesNum) || hasBFramesNum > 0)) {
     return { needed: true, reason: 'b_frames' };
   }
   if (isHighFps) {
     return { needed: true, reason: 'high_fps' };
   }
-  if (probe.gopFrames === null || probe.gopFrames === undefined || Number(probe.gopFrames) > maxGopFrames) {
+  const gopNum = (probe.gopFrames === null || probe.gopFrames === undefined || probe.gopFrames === '')
+    ? null
+    : Number(probe.gopFrames);
+  if (gopNum === null || !Number.isFinite(gopNum) || gopNum <= 0 || gopNum > maxGopFrames) {
     return { needed: true, reason: 'long_gop' };
   }
+  if (hasBFramesNum !== 0) {
+    return { needed: true, reason: 'b_frames' };
+  }
   return { needed: false, reason: 'already_fast_seek' };
+}
+
+export const MAX_ALL_INTRA_PROXY_DURATION_S = 45;
+
+/**
+ * Choose fast-seek proxy GOP length from clip duration:
+ *  - Short clips (known duration <= 45s): GOP = 1 (all-intra for instant single-frame seek;
+ *    note h264_videotoolbox still clamps to >= 15 in buildH264EncoderArgs to avoid Apple Silicon stalls)
+ *  - Long clips (> 45s) or unknown duration: GOP = 15 (zero B-frames, <8ms Chromium seek,
+ *    10x faster encode at 1/5 the disk I/O vs all-intra on 111s-302s clips)
+ */
+export function computeFastSeekProxyGop(durationS, {
+  maxAllIntraDurationS = MAX_ALL_INTRA_PROXY_DURATION_S,
+  shortGop = 1,
+  longGop = 15,
+} = {}) {
+  const dur = Number(durationS);
+  if (Number.isFinite(dur) && dur > 0 && dur <= maxAllIntraDurationS) {
+    return shortGop;
+  }
+  return longGop;
 }
 
 /**
@@ -309,6 +333,9 @@ export function shouldTranscodeForFastSeek(probe, {
  * Preserves aspect ratio & portrait/landscape orientation (never upscales), strips audio
  * (Stage 4 audio mix always uses original voice/source audio untouched), eliminates B-frames,
  * and enforces short GOPs for <10ms frame-accurate random-access seeking inside Chromium.
+ * When probe shows input is already <= maxShortSide x maxLongSide, even-dimensioned, yuv420p,
+ * explicit BT.709 TV-range, and targetCodec === "h264", omits redundant CPU swscale filters
+ * completely so transcoding runs 5x-10x faster (pure decode -> encoder).
  */
 export function buildFastSeekProxyArgs({
   inputPath,
@@ -319,24 +346,63 @@ export function buildFastSeekProxyArgs({
   useVideoToolbox = false,
   maxShortSide = 1080,
   maxLongSide = 1920,
-  gop = 15,
+  gop = null,
   targetFps = 30,
   sourceFps = null,
+  sourceWidth = null,
+  sourceHeight = null,
+  sourcePixFmt = null,
+  sourceColorSpace = null,
+  sourceColorRange = null,
+  sourceDurationS = null,
+  probe = null,
   threads = 2,
 }) {
   const safeThreads = String(Math.max(1, Number(threads) || 2));
-  const safeGop = String(Math.max(1, Math.round(Number(gop) || 15)));
+  const effWidth = Number(sourceWidth ?? probe?.width) || 0;
+  const effHeight = Number(sourceHeight ?? probe?.height) || 0;
+  const effPixFmt = String(sourcePixFmt ?? probe?.pixFmt ?? '').trim().toLowerCase();
+  const effFps = sourceFps ?? probe?.fps ?? null;
+  const effColorSpace = String(sourceColorSpace ?? probe?.colorSpace ?? '').trim().toLowerCase();
+  const effColorRange = String(sourceColorRange ?? probe?.colorRange ?? '').trim().toLowerCase();
+  const effDurationS = sourceDurationS ?? probe?.durationS ?? null;
+
+  const resolvedGop = Number.isFinite(Number(gop)) && Number(gop) > 0
+    ? Math.max(1, Math.round(Number(gop)))
+    : computeFastSeekProxyGop(effDurationS);
+  const safeGop = String(resolvedGop);
+
+  const needsFpsCap = Boolean(effFps && targetFps && Number(effFps) > Number(targetFps) + 1.5);
+  const shortSide = Math.min(effWidth, effHeight);
+  const longSide = Math.max(effWidth, effHeight);
+  const dimensionsReady = effWidth > 0 && effHeight > 0
+    && (effWidth % 2 === 0) && (effHeight % 2 === 0)
+    && shortSide <= maxShortSide && longSide <= maxLongSide;
+  // Require explicit BT.709 TV-range before omitting swscale, because buildH264EncoderArgs
+  // always tags output as TV-range BT.709 (skipping on untagged BT.601 or PC-range inputs would shift colors).
+  const colorReady = effColorSpace === 'bt709' && effColorRange === 'tv';
+  const skipScaleFilter = targetCodec === 'h264'
+    && dimensionsReady
+    && effPixFmt === 'yuv420p'
+    && colorReady;
+
   const vfParts = [];
-  if (sourceFps && targetFps && Number(sourceFps) > Number(targetFps) + 1.5) {
+  if (needsFpsCap) {
     vfParts.push(`fps=${Math.round(Number(targetFps))}`);
   }
-  vfParts.push(
-    `scale=if(gte(iw\\,ih)\\,min(iw\\,${maxLongSide})\\,min(iw\\,${maxShortSide})):if(gte(iw\\,ih)\\,min(ih\\,${maxShortSide})\\,min(ih\\,${maxLongSide})):force_original_aspect_ratio=decrease`,
-    targetCodec === 'vp8'
-      ? 'scale=trunc(iw/2)*2:trunc(ih/2)*2'
-      : 'scale=trunc(iw/2)*2:trunc(ih/2)*2:out_range=tv:out_color_matrix=bt709',
-    'format=yuv420p',
-  );
+  if (!skipScaleFilter) {
+    if (!dimensionsReady) {
+      vfParts.push(
+        `scale=if(gte(iw\\,ih)\\,min(iw\\,${maxLongSide})\\,min(iw\\,${maxShortSide})):if(gte(iw\\,ih)\\,min(ih\\,${maxShortSide})\\,min(ih\\,${maxLongSide})):force_original_aspect_ratio=decrease`,
+      );
+    }
+    vfParts.push(
+      targetCodec === 'vp8'
+        ? 'scale=trunc(iw/2)*2:trunc(ih/2)*2'
+        : 'scale=trunc(iw/2)*2:trunc(ih/2)*2:out_range=tv:out_color_matrix=bt709',
+      'format=yuv420p',
+    );
+  }
   const vf = vfParts.join(',');
 
   if (targetCodec === 'vp8') {
@@ -345,7 +411,7 @@ export function buildFastSeekProxyArgs({
       '-protocol_whitelist', 'file',
       '-i', inputPath,
       '-threads', safeThreads,
-      '-vf', vf,
+      ...(vf ? ['-vf', vf] : []),
       '-c:v', 'libvpx',
       '-deadline', 'realtime',
       '-cpu-used', '8',
@@ -367,7 +433,7 @@ export function buildFastSeekProxyArgs({
   const encArgs = buildH264EncoderArgs({
     encoder: effectiveEncoder,
     mode: 'proxy',
-    gop: Number(gop) || 15,
+    gop: resolvedGop,
     targetFps,
     threads,
     vtRateControl,
@@ -378,7 +444,7 @@ export function buildFastSeekProxyArgs({
     '-protocol_whitelist', 'file',
     '-i', inputPath,
     '-threads', safeThreads,
-    '-vf', vf,
+    ...(vf ? ['-vf', vf] : []),
     ...encArgs,
     '-movflags', '+faststart',
     '-an',
@@ -1371,14 +1437,6 @@ export async function prepareFastSeekVideoProxies({
     let probe;
     try {
       probe = await probeMedia(cand.real, { ffmpegPath, ffprobePath, platform, signal });
-      const earlyDecision = isExistingProxyFilename(cand.rel)
-        ? shouldTranscodeForFastSeek(probe, { ext: cand.ext, relPath: cand.rel, targetCodec, targetFps })
-        : null;
-      if (earlyDecision && !earlyDecision.needed) {
-        log(`Skipping fast-seek proxy re-transcode for ${cand.rel} (reason=${earlyDecision.reason}).`);
-        skippedCount += 1;
-        continue;
-      }
       if (probe.hasVideo && !hasAlphaPixelFormat(probe.pixFmt, { alphaMode: probe.alphaMode })) {
         probe.gopFrames = await probeVideoMaxGop(cand.real, { ffmpegPath, ffprobePath, platform, signal });
       }
@@ -1389,11 +1447,11 @@ export async function prepareFastSeekVideoProxies({
     }
     const decision = shouldTranscodeForFastSeek(probe, {
       ext: cand.ext,
-      relPath: cand.rel,
       targetCodec,
       targetFps,
     });
     if (!decision.needed) {
+      log(`Skipping fast-seek proxy for ${cand.rel} (reason=${decision.reason}, gop=${probe.gopFrames ?? 'n/a'}, bf=${probe.hasBFrames ?? 'n/a'}).`);
       skippedCount += 1;
       continue;
     }
@@ -1475,7 +1533,7 @@ export async function prepareFastSeekVideoProxies({
       const t0 = Date.now();
       const effectiveGop = Number.isFinite(Number(gop)) && Number(gop) > 0
         ? Math.round(Number(gop))
-        : 15;
+        : computeFastSeekProxyGop(probe?.durationS);
 
       try {
         let encoded = false;
@@ -1500,6 +1558,7 @@ export async function prepareFastSeekVideoProxies({
               gop: effectiveGop,
               targetFps,
               sourceFps: probe.fps,
+              probe,
               threads: perJobThreads,
             });
             await runFfmpegExec(ffmpegPath, hwArgs, { cwd: proxyDir, platform, signal, timeoutMs: hwCapMs });
@@ -1533,6 +1592,7 @@ export async function prepareFastSeekVideoProxies({
             gop: effectiveGop,
             targetFps,
             sourceFps: probe.fps,
+            probe,
             threads: perJobThreads,
           });
           await runFfmpegExec(ffmpegPath, swArgs, { cwd: proxyDir, platform, signal, timeoutMs: swCapMs });
@@ -2196,10 +2256,11 @@ export function resolveCompositionDuration({
 /**
  * Compute safe parallel Stage 4 capture lane count scaled by CPU cores, total RAM, free RAM,
  * video asset presence, and total frame count to prevent unified-memory swap thrashing:
- *  - < 11.5 GiB RAM, <= 2 CPU cores, or < 2 GiB free RAM -> 1 lane
- *  - <= 18 GiB unified-memory laptops (e.g. 16GB/18GB Apple Silicon & 16GB Windows):
- *      * NEVER exceed 2 lanes (even when macOS purgeable cache inflates availableBytes)
- *      * Cap to 1 lane when totalFrames > 1800 OR (hasVideoAssets && totalFrames > 900)
+ *  - <= 12 GiB RAM (<= 12.5 GiB), <= 2 CPU cores, or < 2.5 GiB available RAM -> 1 lane
+ *  - 14-18.5 GiB unified-memory laptops (e.g. 16GB M1 Pro, 18GB M3 Pro, 16GB Windows):
+ *      * NEVER exceed 2 lanes (3+ lanes swap-thrash 16GB unified memory)
+ *      * Sweet spot: 2 lanes for long/video reels when cpuCount >= 6 (and >= 2.5 GiB free)
+ *      * Drops to 1 lane on < 6 cores for long/video reels, <= 12 GiB laptops, or < 2.5 GiB free
  *  - >= 24 GiB RAM:
  *      * 2 lanes for long video reels (hasVideoAssets && totalFrames > 900)
  *      * 3-4 lanes for short reels and 3D/non-video reels (scaled by CPU + free RAM)
@@ -2231,13 +2292,14 @@ export function computeRenderLanes({
     ? Number(freeMemBytes) / (1024 ** 3)
     : null;
   const hasVideo = Boolean(hasVideoAssets) || (Number(candidateVideoCount) > 0);
+  const isLongOrVideoReel = safeFrames > 1800 || (hasVideo && safeFrames > 900);
 
-  if (cpus <= 2 || ramGb < 11.5) return 1;
-  if (freeGb !== null && freeGb < 2.0) return 1;
+  if (cpus <= 2 || ramGb <= 12.5) return 1;
+  if (freeGb !== null && freeGb < 2.5) return 1;
 
   let lanes = 2;
   if (ramGb <= 18.5) {
-    lanes = (safeFrames > 1800 || (hasVideo && safeFrames > 900)) ? 1 : 2;
+    lanes = (isLongOrVideoReel && (ramGb < 13.5 || cpus < 6)) ? 1 : 2;
   } else if (ramGb >= 23.5 && cpus >= 10 && (freeGb === null || freeGb >= 8.0)) {
     lanes = 4;
   } else if (cpus >= 8 && (freeGb === null || freeGb >= 4.0)) {

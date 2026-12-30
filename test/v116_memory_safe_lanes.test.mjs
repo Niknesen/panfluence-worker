@@ -45,8 +45,8 @@ function makeTestVideo(outPath, { width = 320, height = 180, durationS = 2.0, fp
 describe('F629 v1.1.6: Unified-Memory RAM-Safe Lanes + 60s Capture Retry + Skip Proxy Re-Transcode + Fast Input-Seek Contact Sheet', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.6', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.6');
-    assert.equal(WORKER_VERSION, '1.1.6');
+    assert.equal(pkg.version, '1.1.7');
+    assert.equal(WORKER_VERSION, '1.1.7');
   });
 
   it('computeRenderLanes prevents unified-memory swap thrash on <=18 GiB laptops and scales cleanly on >=24 GiB machines', () => {
@@ -64,31 +64,35 @@ describe('F629 v1.1.6: Unified-Memory RAM-Safe Lanes + 60s Capture Retry + Skip 
       computeRenderLanes({ totalFrames: 1800, cpuCount: 10, totalMemBytes: 16 * GIB, freeMemBytes: 12 * GIB, hasVideoAssets: false }),
       2,
     );
-    // <=18 GiB drops to 1 clean non-swapping lane when totalFrames > 1800 (even without video)
+    // v1.1.7 sweet spot: 14-18.5 GiB laptops (e.g. 16GB M1 Pro, 18GB M3 Pro) with >=6 cores and >=2.5 GiB free
+    // run 2 lanes (NEVER 3 which swap-thrashes, NEVER 1 which halves throughput) on long/video reels;
+    // drops to 1 only on <=12 GiB, <2.5 GiB free, or <6 cores on long/video reels.
     assert.equal(
       computeRenderLanes({ totalFrames: 1801, cpuCount: 10, totalMemBytes: 16 * GIB, freeMemBytes: 12 * GIB, hasVideoAssets: false }),
-      1,
+      2,
     );
     assert.equal(
       computeRenderLanes({ totalFrames: 3349, cpuCount: 10, totalMemBytes: 18 * GIB, freeMemBytes: 12 * GIB, hasVideoAssets: false }),
-      1,
+      2,
     );
-
-    // <=18 GiB with video assets: <=900 frames (30s) -> 2 lanes; >900 frames (>30s, including Nick's 3349-frame M1 Pro run) -> 1 lane!
     assert.equal(
       computeRenderLanes({ totalFrames: 900, cpuCount: 10, totalMemBytes: 16 * GIB, freeMemBytes: 12 * GIB, hasVideoAssets: true }),
       2,
     );
     assert.equal(
       computeRenderLanes({ totalFrames: 901, cpuCount: 10, totalMemBytes: 16 * GIB, freeMemBytes: 12 * GIB, hasVideoAssets: true }),
-      1,
+      2,
     );
     assert.equal(
       computeRenderLanes({ totalFrames: 3349, cpuCount: 10, totalMemBytes: 16 * GIB, freeMemBytes: 10 * GIB, candidateVideoCount: 1 }),
-      1,
+      2,
     );
     assert.equal(
       computeRenderLanes({ totalFrames: 1200, cpuCount: 12, totalMemBytes: 18 * GIB, freeMemBytes: 12 * GIB, candidateVideoCount: 2 }),
+      2,
+    );
+    assert.equal(
+      computeRenderLanes({ totalFrames: 3349, cpuCount: 4, totalMemBytes: 16 * GIB, freeMemBytes: 10 * GIB, candidateVideoCount: 1 }),
       1,
     );
 
@@ -273,13 +277,21 @@ describe('F629 v1.1.6: Unified-Memory RAM-Safe Lanes + 60s Capture Retry + Skip 
     assert.equal(isExistingProxyFilename('assets/IMG_3345.mov'), false);
     assert.equal(isExistingProxyFilename('assets/proxy_notes.mp4'), false);
 
-    // Already-created 720p/1080p H.264 yuv420p MP4 proxy is SKIPPED even with long GOP / B-frames!
+    // v1.1.7: NEVER blindly skip *_proxy.mp4 by filename — legacy long-GOP/B-frame proxies MUST transcode,
+    // while already fast-seek (gop<=15, hasBFrames===0) *_proxy.mp4 files naturally return already_fast_seek!
     assert.deepEqual(
       shouldTranscodeForFastSeek(
         { hasVideo: true, width: 720, height: 1280, videoCodec: 'h264', pixFmt: 'yuv420p', hasBFrames: 2, gopFrames: 250, fps: 30 },
         { ext: '.mp4', relPath: 'assets/IMG_3345_proxy.mp4', targetCodec: 'h264', targetFps: 30 },
       ),
-      { needed: false, reason: 'already_proxy' },
+      { needed: true, reason: 'b_frames' },
+    );
+    assert.deepEqual(
+      shouldTranscodeForFastSeek(
+        { hasVideo: true, width: 720, height: 1280, videoCodec: 'h264', pixFmt: 'yuv420p', hasBFrames: 0, gopFrames: 15, fps: 30 },
+        { ext: '.mp4', relPath: 'assets/IMG_3345_proxy.mp4', targetCodec: 'h264', targetFps: 30 },
+      ),
+      { needed: false, reason: 'already_fast_seek' },
     );
 
     // Oversized 4K, HEVC, wrong container, 10-bit, or 60fps *_proxy files STILL transcode cleanly!
@@ -320,7 +332,8 @@ describe('F629 v1.1.6: Unified-Memory RAM-Safe Lanes + 60s Capture Retry + Skip 
       { needed: true, reason: 'b_frames' },
     );
 
-    // Real end-to-end prepareFastSeekVideoProxies check: IMG_3345_proxy.mp4 is skipped with 0 transcodes & candidateVideoCount=1
+    // Real end-to-end prepareFastSeekVideoProxies check: an already fast-seek IMG_3345_proxy.mp4 (gop<=15, bf=0)
+    // is skipped with 0 transcodes & reason=already_fast_seek, while candidateVideoCount=1
     const tmp = makeTmpDir('pf-v116-proxy-skip-');
     try {
       const workDir = path.join(tmp, 'work');
@@ -330,7 +343,7 @@ describe('F629 v1.1.6: Unified-Memory RAM-Safe Lanes + 60s Capture Retry + Skip 
       mkdirSync(outDir, { recursive: true });
 
       const proxyMp4 = path.join(assetsDir, 'IMG_3345_proxy.mp4');
-      makeTestVideo(proxyMp4, { width: 720, height: 1280, durationS: 1.0, fps: 30, gop: 120, bf: 2 });
+      makeTestVideo(proxyMp4, { width: 720, height: 1280, durationS: 1.0, fps: 30, gop: 15, bf: 0 });
       const htmlPath = path.join(workDir, 'index.html');
       writeFileSync(htmlPath, '<!doctype html><html><body><video src="assets/IMG_3345_proxy.mp4"></video></body></html>', 'utf8');
 
@@ -347,7 +360,7 @@ describe('F629 v1.1.6: Unified-Memory RAM-Safe Lanes + 60s Capture Retry + Skip 
       assert.equal(prep.skippedCount, 1);
       assert.equal(prep.candidateVideoCount, 1);
       assert.equal(prep.proxyDir, null);
-      assert.ok(logs.some((m) => m.includes('IMG_3345_proxy.mp4') && m.includes('already_proxy')));
+      assert.ok(logs.some((m) => m.includes('IMG_3345_proxy.mp4') && m.includes('already_fast_seek')));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

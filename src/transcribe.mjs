@@ -133,6 +133,8 @@ export async function probeMedia(filePath, {
           height: vStream ? Number(vStream.height) || 0 : 0,
           fps,
           pixFmt: vStream?.pix_fmt || null,
+          colorSpace: vStream?.color_space || null,
+          colorRange: vStream?.color_range || null,
           videoCodec: vStream?.codec_name || null,
           hasBFrames: vStream && vStream.has_b_frames !== undefined && vStream.has_b_frames !== null ? Number(vStream.has_b_frames) : null,
           alphaMode: vStream?.tags?.alpha_mode ?? vStream?.tags?.ALPHA_MODE ?? null,
@@ -166,6 +168,8 @@ export async function probeMedia(filePath, {
   let height = 0;
   let fps = null;
   let pixFmt = null;
+  let colorSpace = null;
+  let colorRange = null;
   if (vLine) {
     const dimMatch = vLine.match(/\b(\d{2,5})x(\d{2,5})\b/);
     if (dimMatch) {
@@ -174,8 +178,32 @@ export async function probeMedia(filePath, {
     }
     const fpsMatch = vLine.match(/(\d+(?:\.\d+)?)\s*fps\b/i);
     if (fpsMatch) fps = Number(fpsMatch[1]);
-    const pixMatch = vLine.match(/\b(yuva\w+|rgba\w*|bgra\w*|argb|abgr|gbrap\w*|ya\d+\w*|pal8|ayuv\w*|yuv420p10le|yuv420p10be|yuvj420p|yuvj422p|yuvj444p|yuv420p|yuv422p|yuv444p|rgb24|nv12)\b/i);
-    if (pixMatch) pixFmt = pixMatch[1].toLowerCase();
+    const pixMatch = vLine.match(/\b(yuva\w+|rgba\w*|bgra\w*|argb|abgr|gbrap\w*|ya\d+\w*|pal8|ayuv\w*|yuv420p10le|yuv420p10be|yuvj420p|yuvj422p|yuvj444p|yuv420p|yuv422p|yuv444p|rgb24|nv12)\b(?:\(([^)]+)\))?/i);
+    if (pixMatch) {
+      pixFmt = pixMatch[1].toLowerCase();
+      const colorDesc = pixMatch[2] || '';
+      const tokens = colorDesc.split(',').map((t) => t.trim().toLowerCase()).filter(Boolean);
+      for (const tok of tokens) {
+        if (tok === 'tv' || tok === 'pc') {
+          colorRange = tok;
+          continue;
+        }
+        // Skip scan-order and chroma-location tokens emitted by avcodec_string
+        if (
+          tok === 'progressive'
+          || /^(top|bottom)\b/.test(tok)
+          || ['left', 'center', 'topleft', 'top', 'bottomleft', 'bottom', 'unspecified'].includes(tok)
+        ) {
+          continue;
+        }
+        // Color descriptor is either "<space>" or "<space>/<primaries>/<trc>" — only read the matrix component
+        const spaceToken = tok.split('/')[0].trim();
+        if (spaceToken && spaceToken !== 'unknown' && spaceToken !== 'reserved') {
+          colorSpace = spaceToken;
+        }
+        break;
+      }
+    }
   }
   const alphaMode = /\balpha_mode\s*:\s*1\b/i.test(text) ? '1' : null;
   return {
@@ -184,6 +212,8 @@ export async function probeMedia(filePath, {
     height,
     fps,
     pixFmt,
+    colorSpace,
+    colorRange,
     videoCodec: vLine ? (vLine.match(/Video:\s*([a-z0-9_]+)/i)?.[1] || null) : null,
     hasBFrames: null,
     alphaMode,

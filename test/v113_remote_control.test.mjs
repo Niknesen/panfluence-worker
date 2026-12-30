@@ -66,7 +66,7 @@ async function waitFor(pred, timeoutMs = 4000, stepMs = 15) {
 }
 
 test('v1.1.3 strict allowlist, job_id validation, and linkAbortSignals cleanup', () => {
-  assert.equal(WORKER_VERSION, '1.1.6');
+  assert.equal(WORKER_VERSION, '1.1.7');
 
   // Strict 6-action allowlist (7 enum strings including pause/resume pair)
   for (const act of ['abort_job', 'force_update', 'restart', 'pause_claims', 'resume_claims', 'clear_job_checkpoint', 'fetch_diagnostics']) {
