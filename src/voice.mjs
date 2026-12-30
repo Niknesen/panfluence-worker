@@ -10,10 +10,14 @@ import { probeMedia } from './transcribe.mjs';
 export const KOKORO_MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
 export const KOKORO_DEFAULT_DTYPE = 'q8';
 
+export const DEFAULT_KOKORO_VOICE = 'am_michael';
+export const DEFAULT_KOKORO_FEMALE_VOICE = 'af_heart';
+
 export const KOKORO_VOICES = Object.freeze({
+  am_michael: { id: 'am_michael', label: 'Michael (US Male, Studio Clear)', accent: 'en-US', gender: 'male', grade: 'C+' },
+  am_puck: { id: 'am_puck', label: 'Puck (US Male, Bright Fast)', accent: 'en-US', gender: 'male', grade: 'C+' },
   af_heart: { id: 'af_heart', label: 'Heart (US Female, Studio Warm)', accent: 'en-US', gender: 'female', grade: 'A' },
   af_bella: { id: 'af_bella', label: 'Bella (US Female, Crisp)', accent: 'en-US', gender: 'female', grade: 'A-' },
-  am_michael: { id: 'am_michael', label: 'Michael (US Male, Studio Clear)', accent: 'en-US', gender: 'male', grade: 'C+' },
   am_fenrir: { id: 'am_fenrir', label: 'Fenrir (US Male, Deep Bold)', accent: 'en-US', gender: 'male', grade: 'C+' },
   bm_george: { id: 'bm_george', label: 'George (UK Male, Editorial)', accent: 'en-GB', gender: 'male', grade: 'C' },
   af_nicole: { id: 'af_nicole', label: 'Nicole (US Female, Intimate)', accent: 'en-US', gender: 'female', grade: 'B-' },
@@ -24,9 +28,10 @@ export const KOKORO_VOICES = Object.freeze({
 });
 
 const KOKORO_ALIASES = Object.freeze({
+  michael: 'am_michael',
+  puck: 'am_puck',
   heart: 'af_heart',
   bella: 'af_bella',
-  michael: 'am_michael',
   fenrir: 'am_fenrir',
   george: 'bm_george',
   nicole: 'af_nicole',
@@ -38,7 +43,7 @@ const KOKORO_ALIASES = Object.freeze({
 
 export const EDGE_TTS_VOICES = Object.freeze({
   en: 'en-US-AndrewNeural',
-  ru: 'ru-RU-SvetlanaNeural',
+  ru: 'ru-RU-DmitryNeural',
   uk: 'uk-UA-OstapNeural',
   es: 'es-ES-AlvaroNeural',
   fr: 'fr-FR-HenriNeural',
@@ -47,6 +52,22 @@ export const EDGE_TTS_VOICES = Object.freeze({
   it: 'it-IT-DiegoNeural',
   pl: 'pl-PL-MarekNeural',
   tr: 'tr-TR-AhmetNeural',
+});
+
+export const EDGE_TTS_VOICES_BY_GENDER = Object.freeze({
+  male: EDGE_TTS_VOICES,
+  female: Object.freeze({
+    en: 'en-US-EmmaMultilingualNeural',
+    ru: 'ru-RU-SvetlanaNeural',
+    uk: 'uk-UA-PolinaNeural',
+    es: 'es-ES-ElviraNeural',
+    fr: 'fr-FR-DeniseNeural',
+    de: 'de-DE-KatjaNeural',
+    pt: 'pt-BR-FranciscaNeural',
+    it: 'it-IT-ElsaNeural',
+    pl: 'pl-PL-ZofiaNeural',
+    tr: 'tr-TR-EmelNeural',
+  }),
 });
 
 const EDGE_VOICE_RE = /^[a-z]{2,3}-[A-Z]{2}-[A-Za-z0-9]+Neural$/;
@@ -131,19 +152,57 @@ export function isEnglishLanguage(language) {
   return normalizeLanguage(language) === 'en';
 }
 
-export function resolveKokoroVoice(requested) {
-  const raw = String(requested || '').trim().toLowerCase();
-  if (!raw) return 'af_heart';
-  if (KOKORO_VOICES[raw]) return raw;
-  if (KOKORO_ALIASES[raw]) return KOKORO_ALIASES[raw];
-  return 'af_heart';
+function _normalizeGender(gender) {
+  const g = String(gender || '').trim().toLowerCase();
+  if (g === 'female' || g === 'f') return 'female';
+  if (g === 'male' || g === 'm') return 'male';
+  return null;
 }
 
-export function resolveEdgeVoice(requested, language = 'en') {
+function _stripKokoroPrefix(requested) {
+  const raw = String(requested || '').trim().toLowerCase();
+  if (!raw) return '';
+  return raw.startsWith('kokoro:') ? raw.slice('kokoro:'.length).trim() : raw;
+}
+
+function _stripEdgePrefix(requested) {
   const raw = String(requested || '').trim();
-  if (EDGE_VOICE_RE.test(raw)) return raw;
+  if (!raw) return '';
+  return raw.toLowerCase().startsWith('edge:') ? raw.slice('edge:'.length).trim() : raw;
+}
+
+function _matchKokoroVoice(requested) {
+  const raw = _stripKokoroPrefix(requested);
+  if (!raw) return null;
+  if (KOKORO_VOICES[raw]) return raw;
+  if (KOKORO_ALIASES[raw]) return KOKORO_ALIASES[raw];
+  return null;
+}
+
+function _inferVoiceGender(requested, { gender = null, defaultVoice = null } = {}) {
+  const direct = _matchKokoroVoice(requested);
+  if (direct && KOKORO_VOICES[direct]?.gender) return KOKORO_VOICES[direct].gender;
+  const fallback = _matchKokoroVoice(defaultVoice);
+  if (fallback && KOKORO_VOICES[fallback]?.gender) return KOKORO_VOICES[fallback].gender;
+  return _normalizeGender(gender) || 'male';
+}
+
+export function resolveKokoroVoice(requested, { gender = null, defaultVoice = null } = {}) {
+  const direct = _matchKokoroVoice(requested);
+  if (direct) return direct;
+  const fallback = _matchKokoroVoice(defaultVoice);
+  if (fallback) return fallback;
+  if (_normalizeGender(gender) === 'female') return DEFAULT_KOKORO_FEMALE_VOICE;
+  return DEFAULT_KOKORO_VOICE;
+}
+
+export function resolveEdgeVoice(requested, language = 'en', { gender = null, defaultVoice = null } = {}) {
+  const stripped = _stripEdgePrefix(requested);
+  if (EDGE_VOICE_RE.test(stripped)) return stripped;
   const lang = normalizeLanguage(language);
-  return EDGE_TTS_VOICES[lang] || EDGE_TTS_VOICES.en;
+  const g = _inferVoiceGender(requested, { gender, defaultVoice });
+  const table = EDGE_TTS_VOICES_BY_GENDER[g] || EDGE_TTS_VOICES_BY_GENDER.male;
+  return table[lang] || table.en;
 }
 
 export function selectVoiceEngine({
@@ -152,9 +211,18 @@ export function selectVoiceEngine({
   narrationInput = null,
   language = 'en',
   voice = null,
+  templateVoice = null,
+  defaultVoice = null,
+  gender = null,
 } = {}) {
   const normLang = normalizeLanguage(language);
-  const reqVoice = String(voice || '').trim();
+  const rawVoice = String(voice || '').trim();
+  const rawTplVoice = String(templateVoice || '').trim();
+  const rawDefVoice = String(defaultVoice || '').trim();
+  // Local CPU worker cannot run cloud clone:<id> specs directly; fall back cleanly to template/default/gender (Male default).
+  const usable = (v) => (v && !v.toLowerCase().startsWith('clone:') ? v : '');
+  const reqVoice = usable(rawVoice) || usable(rawTplVoice) || usable(rawDefVoice);
+  const edgeCandidate = _stripEdgePrefix(reqVoice);
   const forceEdit = mode === 'edit' || (mode === 'auto' && hasRecordedAudio && narrationInput !== 'script_tts');
   if (forceEdit) {
     return {
@@ -163,17 +231,18 @@ export function selectVoiceEngine({
       language: normLang,
     };
   }
-  if (mode === 'edge_tts' || EDGE_VOICE_RE.test(reqVoice) || !isEnglishLanguage(normLang)) {
+  if (mode === 'edge_tts' || EDGE_VOICE_RE.test(edgeCandidate) || !isEnglishLanguage(normLang)) {
     return {
       engine: 'edge_tts',
-      voiceId: resolveEdgeVoice(reqVoice, normLang),
+      voiceId: resolveEdgeVoice(reqVoice, normLang, { gender, defaultVoice: rawDefVoice }),
       language: normLang,
     };
   }
+  const kokoroId = resolveKokoroVoice(reqVoice, { gender, defaultVoice: rawDefVoice });
   return {
     engine: 'kokoro',
-    voiceId: resolveKokoroVoice(reqVoice),
-    fallbackVoiceId: resolveEdgeVoice(null, normLang),
+    voiceId: kokoroId,
+    fallbackVoiceId: resolveEdgeVoice(kokoroId, normLang, { gender, defaultVoice: rawDefVoice }),
     language: 'en',
   };
 }
@@ -673,7 +742,7 @@ export function clearKokoroCache() {
 export async function synthesizeWithKokoro({
   text,
   outPath,
-  voice = 'af_heart',
+  voice = DEFAULT_KOKORO_VOICE,
   home = panfluenceHome(),
   rtDir = runtimeDir(home),
   cacheDir = modelsDir(home),
@@ -796,6 +865,7 @@ const _EDGE_FALLBACK_VOICES = Object.freeze({
 // Explicit per-voice fallback when Microsoft transiently resets a specific voice endpoint.
 const _EDGE_VOICE_FALLBACKS = Object.freeze({
   'ru-RU-DmitryNeural': 'ru-RU-SvetlanaNeural',
+  'ru-RU-SvetlanaNeural': 'ru-RU-DmitryNeural',
 });
 
 const _TRANSIENT_EDGE_ERR_RE = /(?:ECONNRESET|ETIMEDOUT|EPIPE|ECONNABORTED|socket hang up|closed unexpectedly)/i;
@@ -1104,6 +1174,9 @@ export async function extractEditModeAudio({
  */
 export async function prepareVoiceTrack({
   brief = {},
+  template = null,
+  defaultVoice = null,
+  gender = null,
   sourceAudioPath = null,
   workDir,
   runtime = {},
@@ -1121,6 +1194,9 @@ export async function prepareVoiceTrack({
     narrationInput: brief.narration_input || null,
     language: brief.language || 'en',
     voice: brief.voice || null,
+    templateVoice: template?.voice || brief.template_voice || null,
+    defaultVoice: defaultVoice || brief.default_voice || null,
+    gender: gender || brief.default_gender || brief.inferred_gender || null,
   });
 
   const outWav = path.join(workDir, 'voice.wav');

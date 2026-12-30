@@ -812,6 +812,9 @@ export async function executeJob({
         const sourceAsset = downloadedAssets.find((a) => a.kind === 'source' && a.localPath && existsSync(a.localPath));
         voiceResult = await voiceFn({
           brief: bundle.brief || {},
+          template: bundle.template || null,
+          defaultVoice: bundle.default_voice || bundle.brief?.default_voice || null,
+          gender: bundle.default_gender || bundle.inferred_gender || bundle.brief?.default_gender || bundle.brief?.inferred_gender || null,
           sourceAudioPath: sourceAsset ? sourceAsset.localPath : null,
           workDir,
           runtime,

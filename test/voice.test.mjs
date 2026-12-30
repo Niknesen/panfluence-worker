@@ -26,13 +26,15 @@ test('Curated Kokoro & Edge-TTS voices and automatic engine routing work cross-l
     assert.ok(KOKORO_VOICES[v], `Missing curated Kokoro voice: ${v}`);
   }
   assert.equal(resolveKokoroVoice('michael'), 'am_michael');
-  assert.equal(resolveKokoroVoice('unknown_voice'), 'af_heart');
+  assert.equal(resolveKokoroVoice('unknown_voice'), 'am_michael');
+  assert.equal(resolveKokoroVoice(''), 'am_michael');
+  assert.equal(resolveKokoroVoice('kokoro:am_puck'), 'am_puck');
 
   assert.equal(EDGE_TTS_VOICES.en, 'en-US-AndrewNeural');
-  assert.equal(EDGE_TTS_VOICES.ru, 'ru-RU-SvetlanaNeural');
+  assert.equal(EDGE_TTS_VOICES.ru, 'ru-RU-DmitryNeural');
   assert.equal(EDGE_TTS_VOICES.uk, 'uk-UA-OstapNeural');
   assert.equal(EDGE_TTS_VOICES.es, 'es-ES-AlvaroNeural');
-  assert.equal(resolveEdgeVoice(null, 'ru-RU'), 'ru-RU-SvetlanaNeural');
+  assert.equal(resolveEdgeVoice(null, 'ru-RU'), 'ru-RU-DmitryNeural');
   assert.equal(resolveEdgeVoice(null, 'ua'), 'uk-UA-OstapNeural');
   assert.equal(resolveEdgeVoice('es-MX-JorgeNeural', 'es'), 'es-MX-JorgeNeural');
 
@@ -45,7 +47,7 @@ test('Curated Kokoro & Edge-TTS voices and automatic engine routing work cross-l
   // Non-English script -> Edge-TTS directly
   const ruChoice = selectVoiceEngine({ language: 'ru' });
   assert.equal(ruChoice.engine, 'edge_tts');
-  assert.equal(ruChoice.voiceId, 'ru-RU-SvetlanaNeural');
+  assert.equal(ruChoice.voiceId, 'ru-RU-DmitryNeural');
 
   // Edit Mode with recorded audio -> edit_mode (zero TTS)
   const editChoice = selectVoiceEngine({ hasRecordedAudio: true, language: 'en' });
@@ -124,7 +126,7 @@ test('prepareVoiceTrack falls back cleanly from Kokoro to Edge-TTS when Kokoro i
   let edgeCalled = null;
   try {
     const res = await prepareVoiceTrack({
-      brief: { script_text: 'Create 30 reels a week with Panfluence.', language: 'en', voice: 'af_bella' },
+      brief: { script_text: 'Create 30 reels a week with Panfluence.', language: 'en', voice: 'am_michael' },
       workDir: tmp,
       runtime: { home: tmp, modelsDir: modelsDir(tmp) },
       kokoroFn: async () => { throw new Error('kokoro-js not installed'); },
@@ -196,11 +198,11 @@ test('Edge-TTS builds valid Sec-MS-GEC, escapes XML SSML safely, and assembles b
       nowMs: 1_700_000_000_000,
     });
     assert.equal(res.engine, 'edge_tts');
-    assert.equal(res.voiceId, 'ru-RU-SvetlanaNeural');
+    assert.equal(res.voiceId, 'ru-RU-DmitryNeural');
     assert.equal(res.audioPath, outMp3);
     assert.ok(openedUrl.includes(`Sec-MS-GEC=${gec}`));
     assert.equal(sentMessages.length, 2);
-    assert.ok(sentMessages[1].includes('(ru-RU, SvetlanaNeural)'));
+    assert.ok(sentMessages[1].includes('(ru-RU, DmitryNeural)'));
     assert.ok(sentMessages[1].includes('&lt;Panfluence&gt; &amp;'));
     assert.deepEqual(readFileSync(outMp3), Buffer.from([0x49, 0x44, 0x33, 0x03, 0x00, 0x11, 0x22, 0x33]));
   } finally {
@@ -444,7 +446,7 @@ test('R2 regression: Edge-TTS retries transient ECONNRESET once, falls back from
       WebSocketCtor: ResetOnceWs,
     });
     assert.equal(attempts, 2);
-    assert.equal(res1.voiceId, 'ru-RU-SvetlanaNeural');
+    assert.equal(res1.voiceId, 'ru-RU-DmitryNeural');
     assert.equal(existsSync(out1), true);
 
     // 2. Explicit ru-RU-DmitryNeural that resets 100% falls back cleanly to ru-RU-SvetlanaNeural
@@ -493,6 +495,72 @@ test('R2 regression: Edge-TTS retries transient ECONNRESET once, falls back from
       const ex = buildPromoPreservingExcerpt({ script_text: `${longPrefix} попробуй ${variant} сегодня!` }, { maxChars: 200 });
       assert.ok(ex.includes(variant), `Expected excerpt to preserve ${variant}`);
     }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('F604: Male default fallback, provider prefix stripping, bundle.default_voice, template voice & gender hints', async () => {
+  // 1. Unspecified / unknown -> ALWAYS Male default (am_michael / en-US-AndrewNeural / ru-RU-DmitryNeural)
+  const defEn = selectVoiceEngine({ language: 'en' });
+  assert.equal(defEn.engine, 'kokoro');
+  assert.equal(defEn.voiceId, 'am_michael');
+  assert.equal(defEn.fallbackVoiceId, 'en-US-AndrewNeural');
+
+  // 2. Provider prefixes (kokoro: / edge:) stripped cleanly
+  const prefFemale = selectVoiceEngine({ language: 'en', voice: 'kokoro:af_heart' });
+  assert.equal(prefFemale.engine, 'kokoro');
+  assert.equal(prefFemale.voiceId, 'af_heart');
+  assert.equal(prefFemale.fallbackVoiceId, 'en-US-EmmaMultilingualNeural');
+
+  const prefEdge = selectVoiceEngine({ language: 'en', voice: 'edge:en-US-AndrewNeural' });
+  assert.equal(prefEdge.engine, 'edge_tts');
+  assert.equal(prefEdge.voiceId, 'en-US-AndrewNeural');
+
+  // 3. Precedence: brief.voice > template.voice > bundle.default_voice > gender hint > Male default
+  const fromTpl = selectVoiceEngine({ language: 'en', templateVoice: 'kokoro:bm_george', defaultVoice: 'kokoro:af_heart' });
+  assert.equal(fromTpl.voiceId, 'bm_george');
+
+  const fromDefault = selectVoiceEngine({ language: 'en', defaultVoice: 'kokoro:af_heart' });
+  assert.equal(fromDefault.voiceId, 'af_heart');
+
+  const fromGenderF = selectVoiceEngine({ language: 'en', gender: 'female' });
+  assert.equal(fromGenderF.voiceId, 'af_heart');
+
+  const fromGenderUnknown = selectVoiceEngine({ language: 'en', gender: 'unknown' });
+  assert.equal(fromGenderUnknown.voiceId, 'am_michael');
+
+  // 4. Non-English gender-matched Edge-TTS
+  assert.equal(selectVoiceEngine({ language: 'ru', defaultVoice: 'kokoro:af_heart' }).voiceId, 'ru-RU-SvetlanaNeural');
+  assert.equal(selectVoiceEngine({ language: 'ru', defaultVoice: 'kokoro:am_michael' }).voiceId, 'ru-RU-DmitryNeural');
+  assert.equal(selectVoiceEngine({ language: 'uk', gender: 'female' }).voiceId, 'uk-UA-PolinaNeural');
+  assert.equal(selectVoiceEngine({ language: 'uk', gender: 'unknown' }).voiceId, 'uk-UA-OstapNeural');
+  assert.equal(selectVoiceEngine({ language: 'es', gender: 'female' }).voiceId, 'es-ES-ElviraNeural');
+  assert.equal(selectVoiceEngine({ language: 'es' }).voiceId, 'es-ES-AlvaroNeural');
+
+  // 5. Cloud clone:<id> spec on local worker falls back cleanly to defaultVoice -> Male default
+  const cloneFb = selectVoiceEngine({ language: 'en', voice: 'clone:v1234567890abcde', defaultVoice: 'kokoro:af_heart' });
+  assert.equal(cloneFb.voiceId, 'af_heart');
+  const cloneMale = selectVoiceEngine({ language: 'en', voice: 'clone:v1234567890abcde' });
+  assert.equal(cloneMale.voiceId, 'am_michael');
+
+  // 6. prepareVoiceTrack dryRun respects template.voice and defaultVoice
+  const tmp = mkdtempSync(path.join(os.tmpdir(), 'pf-f604-'));
+  try {
+    const r1 = await prepareVoiceTrack({
+      brief: { script_text: 'Hello world', language: 'en' },
+      defaultVoice: 'kokoro:af_heart',
+      workDir: tmp,
+      dryRun: true,
+    });
+    assert.equal(r1.voiceId, 'af_heart');
+
+    const r2 = await prepareVoiceTrack({
+      brief: { script_text: 'Hello world', language: 'en' },
+      workDir: tmp,
+      dryRun: true,
+    });
+    assert.equal(r2.voiceId, 'am_michael');
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }
