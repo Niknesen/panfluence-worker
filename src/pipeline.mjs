@@ -601,6 +601,13 @@ function collectBundleAssets(bundle) {
       }
     }
   }
+  if (typeof bundle?.voice_audio_url === 'string' && bundle.voice_audio_url.trim()) {
+    out.push({
+      name: 'voice/server_voice.wav',
+      kind: 'server_voice',
+      url: bundle.voice_audio_url.trim(),
+    });
+  }
   return out;
 }
 
@@ -777,6 +784,10 @@ export async function executeJob({
           bundle_version: bundle.bundle_version || 2,
           job_id: bundle.job_id || jobId,
           render_profile: bundle.render_profile || { width: 1080, height: 1920, fps: 30 },
+          ...(bundle.default_voice ? { default_voice: bundle.default_voice } : {}),
+          ...(bundle.inferred_gender ? { inferred_gender: bundle.inferred_gender } : {}),
+          ...(bundle.default_gender ? { default_gender: bundle.default_gender } : {}),
+          ...(bundle.words_manifest ? { words_manifest: bundle.words_manifest } : {}),
           brief: bundle.brief || {},
           template: bundle.template || null,
           assets: stripUrls(bundle.assets),
@@ -810,11 +821,13 @@ export async function executeJob({
       } else {
         if (pauseAttempt === 0) await reportBestEffort('voice', 20, 'Voice in the booth');
         const sourceAsset = downloadedAssets.find((a) => a.kind === 'source' && a.localPath && existsSync(a.localPath));
+        const serverVoiceAsset = downloadedAssets.find((a) => a.kind === 'server_voice' && a.localPath && existsSync(a.localPath));
         voiceResult = await voiceFn({
           brief: bundle.brief || {},
           template: bundle.template || null,
           defaultVoice: bundle.default_voice || bundle.brief?.default_voice || null,
           gender: bundle.default_gender || bundle.inferred_gender || bundle.brief?.default_gender || bundle.brief?.inferred_gender || null,
+          serverVoicePath: serverVoiceAsset ? serverVoiceAsset.localPath : null,
           voiceAudioUrl: bundle.voice_audio_url || null,
           wordsManifest: bundle.words_manifest || null,
           downloadVoiceFn: bundle.voice_audio_url && client && typeof client.downloadFile === 'function'

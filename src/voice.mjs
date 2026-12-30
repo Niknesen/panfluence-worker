@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync, writeFileSync , statSync} from 'node:fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync , statSync, copyFileSync} from 'node:fs';
 import https from 'node:https';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -1201,6 +1201,7 @@ export async function prepareVoiceTrack({
   template = null,
   defaultVoice = null,
   gender = null,
+  serverVoicePath = null,
   voiceAudioUrl = null,
   wordsManifest = null,
   downloadVoiceFn = null,
@@ -1227,14 +1228,32 @@ export async function prepareVoiceTrack({
   });
 
   const outWav = path.join(workDir, 'voice.wav');
+  const localServerVoice = typeof serverVoicePath === 'string' && serverVoicePath.trim() ? serverVoicePath.trim() : null;
   const serverUrl = typeof voiceAudioUrl === 'string' && voiceAudioUrl.trim() ? voiceAudioUrl.trim() : null;
   const serverWordTimings = _normalizeServerWordTimings(wordsManifest);
 
   // F604 operator ElevenLabs hook: when the server provides a pre-synthesized voice_audio_url
-  // (e.g. Nick's ElevenLabs voice over pure HTTP API, $0 GCP GPU), download it and skip local Kokoro/Edge-TTS.
-  if (serverUrl && choice.engine !== 'edit_mode' && choice.engine !== 'none') {
+  // (downloaded & checksum-verified in Stage 1 or via downloadVoiceFn), use it and skip local Kokoro/Edge-TTS.
+  if ((localServerVoice || serverUrl) && choice.engine !== 'edit_mode' && choice.engine !== 'none') {
     const serverVoiceId = String(brief.voice || wordsManifest?.voice || 'server_voice').trim() || 'server_voice';
     const serverLang = normalizeLanguage(brief.language || wordsManifest?.language || choice.language);
+    mkdirSync(path.dirname(outWav), { recursive: true });
+    if (localServerVoice) {
+      if (!existsSync(localServerVoice) || statSync(localServerVoice).size === 0) {
+        throw new Error('Verified server voice audio file is missing or empty');
+      }
+      log(`Voice: Using server-synthesized voice (${serverVoiceId})...`);
+      copyFileSync(localServerVoice, outWav);
+      return {
+        engine: 'server_voice',
+        voiceId: serverVoiceId,
+        language: serverLang,
+        audioPath: outWav,
+        wordTimings: serverWordTimings,
+        wordsManifest: wordsManifest || null,
+        ...(dryRun ? { dryRun: true } : {}),
+      };
+    }
     if (dryRun) {
       if (typeof downloadVoiceFn === 'function') {
         await downloadVoiceFn(serverUrl, outWav);
@@ -1255,7 +1274,6 @@ export async function prepareVoiceTrack({
       throw new Error('Server voice_audio_url provided without downloadVoiceFn');
     }
     log(`Voice: Downloading server-synthesized voice (${serverVoiceId})...`);
-    mkdirSync(path.dirname(outWav), { recursive: true });
     await downloadVoiceFn(serverUrl, outWav);
     if (!existsSync(outWav) || statSync(outWav).size === 0) {
       throw new Error('Downloaded server voice audio file is missing or empty');

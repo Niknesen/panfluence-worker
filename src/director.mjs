@@ -389,6 +389,7 @@ export function stageDirectorWorkspace({
 
   for (const a of (downloadedAssets || [])) {
     if (!a?.localPath || !existsSync(a.localPath)) continue;
+    if (a.kind === 'server_voice') continue;
     const relName = String(a.name || path.basename(a.localPath)).replace(/\\/g, '/');
     const dest = safeJobPath(assetsDir, relName);
     linkOrCopyAsset(a.localPath, dest);

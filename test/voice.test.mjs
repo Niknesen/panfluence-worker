@@ -734,3 +734,117 @@ test('F604 v1.0.6: executeJob downloads bundle.voice_audio_url with leaseToken a
     rmSync(workRoot, { recursive: true, force: true });
   }
 });
+
+
+test('F604 v1.0.6 R2: Stage 2 retry/resume after Stage 1 checkpoint keeps server_voice & words_manifest without fallback', async () => {
+  const { executeJob } = await import('../src/pipeline.mjs');
+  const workRoot = mkdtempSync(path.join(os.tmpdir(), 'pf-f604-resume-'));
+  try {
+    let getBundleCalls = 0;
+    let downloadCalls = 0;
+    let transcribeCalls = 0;
+    let lastVoiceEngine = null;
+    let lastWordTimings = null;
+    const bundle = {
+      bundle_version: 2,
+      job_id: 'pipe_srv_resume_01',
+      lease_token: 'lease_tok_resume',
+      render_profile: { width: 1080, height: 1920, fps: 30 },
+      default_voice: 'kokoro:am_michael',
+      default_gender: 'male',
+      voice_audio_url: '/v1/local-worker/jobs/pipe_srv_resume_01/assets/voice:narration?exp=9999999999&sig=abc',
+      words_manifest: {
+        source: 'elevenlabs',
+        voice: 'elevenlabs:nickVoiceResume',
+        words: [
+          { word: 'Never', start: 0.0, end: 0.3 },
+          { word: 'Fallback', start: 0.35, end: 0.8 },
+        ],
+      },
+      brief: {
+        title: 'Resume Server Voice Test',
+        script_text: 'Never Fallback',
+        voice: 'elevenlabs:nickVoiceResume',
+        language: 'en',
+      },
+      assets: [],
+      template_assets: [],
+      audio_assets: [],
+    };
+    const fakeClient = {
+      async getBundle() { getBundleCalls++; return bundle; },
+      async downloadFile(url, dest) {
+        downloadCalls++;
+        const { writeFileSync } = await import('node:fs');
+        writeFileSync(dest, Buffer.concat([Buffer.from('RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00\x01\x00\x01\x00\xc0\x5d\x00\x00\x80\xbb\x00\x00\x02\x00\x10\x00data\x00\x00\x00\x00', 'binary'), Buffer.alloc(64)]));
+        return 108;
+      },
+      async reportProgress() {},
+      async getUploadUrls() {
+        return {
+          uploads: {
+            'reel.mp4': { object: 'jobs/pipe_srv_resume_01/final.mp4', url: 'https://example.invalid/up/final', content_type: 'video/mp4' },
+            'poster.jpg': { object: 'jobs/pipe_srv_resume_01/thumb.jpg', url: 'https://example.invalid/up/thumb', content_type: 'image/jpeg' },
+            'packaging.json': { object: 'jobs/pipe_srv_resume_01/packaging.json', url: 'https://example.invalid/up/pkg', content_type: 'application/json' },
+          },
+        };
+      },
+      async uploadFile() {},
+      async completeJob() { return { ok: true }; },
+      async failJob() {},
+    };
+    const runOnce = () => executeJob({
+      client: fakeClient,
+      claim: { job_id: 'pipe_srv_resume_01', lease_token: 'lease_tok_resume' },
+      runtime: { jobsDir: workRoot, modelsDir: workRoot },
+      hostInfo: { cpu_count: 4 },
+      dryRun: false,
+      transientDelaysMs: [1],
+      maxTransientRetries: 0,
+      transcribeFn: async (args) => {
+        transcribeCalls++;
+        if (transcribeCalls === 1) {
+          const e = new Error('ECONNRESET transient stage 2 glitch');
+          e.code = 'ECONNRESET';
+          throw e;
+        }
+        lastWordTimings = args.nativeWordTimings;
+        return {
+          manifest: { duration_s: 1.0, total_frames: 30, words: args.nativeWordTimings || [] },
+          wordsPath: null,
+        };
+      },
+      authorFn: async ({ workDir, voiceResult }) => {
+        const { writeFileSync } = await import('node:fs');
+        lastVoiceEngine = voiceResult.engine;
+        const htmlPath = path.join(workDir, 'scene.html');
+        const pkgPath = path.join(workDir, 'packaging.json');
+        writeFileSync(htmlPath, '<html><body>ok</body></html>');
+        writeFileSync(pkgPath, JSON.stringify({ title: 'Resume' }));
+        return { authoredBy: 'stub', htmlPath, pkgPath };
+      },
+      renderFn: async ({ outDir }) => {
+        const { writeFileSync } = await import('node:fs');
+        const mp4 = path.join(outDir, 'final.mp4');
+        const thumb = path.join(outDir, 'thumb.jpg');
+        writeFileSync(mp4, Buffer.from('ftypisom'));
+        writeFileSync(thumb, Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
+        return { reelPath: mp4, posterPath: thumb, durationS: 1.0, width: 1080, height: 1920, fps: 30, sizeBytes: 8 };
+      },
+    });
+    // Run 1 completes Stage 1 (bundle checkpoint + server_voice.wav) then fails in Stage 2.
+    await assert.rejects(() => runOnce(), /ECONNRESET/);
+    // Run 2 resumes from Stage 1 checkpoint (verified.bundleValid === true) and MUST keep server_voice + words_manifest!
+    const res = await runOnce();
+    assert.ok(res);
+    assert.equal(getBundleCalls, 1, 'Stage 1 bundle checkpoint reused on Stage 2 retry');
+    assert.equal(downloadCalls, 1, 'Server voice WAV downloaded once in Stage 1 and reused from verified checkpoint');
+    assert.equal(transcribeCalls, 2, 'Stage 2 retried once');
+    assert.equal(lastVoiceEngine, 'server_voice', 'Must NEVER fall back to local Kokoro/Edge-TTS on Stage 2 resume');
+    assert.equal(lastWordTimings?.length, 2);
+    assert.equal(lastWordTimings[0].word, 'Never');
+    assert.equal(lastWordTimings[1].word, 'Fallback');
+  } finally {
+    rmSync(workRoot, { recursive: true, force: true });
+  }
+});
