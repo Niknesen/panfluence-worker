@@ -8,6 +8,7 @@ import {
   AI_CLI_NEED_PLAN_NOTE,
   defaultInteractivePrompt,
   ensureInteractiveAiAuth,
+  sanitizeInteractiveChildEnv,
 } from '../src/platform.mjs';
 
 describe('F616 v1.0.10: 1-Command Interactive AI CLI Auto-Install + Login', () => {
@@ -224,5 +225,79 @@ describe('F616 v1.0.10: 1-Command Interactive AI CLI Auto-Install + Login', () =
     assert.equal(prompted, false);
     assert.equal(res.status, 'ok');
     assert.equal(res.provider, 'claude');
+  });
+
+  it('R2: resolves Windows npm prefix -g / %APPDATA%\\npm and npm.cmd fallback, strips worker tokens case-insensitively, and marks cancelled login with unknown probe as ai_login', async () => {
+    // 1. Case-insensitive stripping of worker tokens for interactive child env
+    const sanitized = sanitizeInteractiveChildEnv({
+      PATH: '/usr/bin',
+      PANFLUENCE_WORKER_TOKEN: 'secret1',
+      panfluence_worker_token: 'secret2',
+      Panfluence_Token: 'secret3',
+      OTHER_VAR: 'keep',
+    });
+    assert.equal(sanitized.OTHER_VAR, 'keep');
+    assert.equal('PANFLUENCE_WORKER_TOKEN' in sanitized, false);
+    assert.equal('panfluence_worker_token' in sanitized, false);
+    assert.equal('Panfluence_Token' in sanitized, false);
+
+    // 2. Windows: detectCommand returns null -> uses npm.cmd fallback & resolves %APPDATA%\npm\claude.cmd via npm prefix -g
+    const winHost = { has_claude: false, has_codex: false };
+    const winRan = [];
+    const winRes = await ensureInteractiveAiAuth({
+      hostInfo: winHost,
+      platform: 'win32',
+      isInteractive: true,
+      env: { APPDATA: 'C:\\Users\\Partner\\AppData\\Roaming' },
+      promptFn: async () => '1',
+      detectCommandFn: async () => null,
+      existsSyncFn: (p) => p === 'C:\\Users\\Partner\\AppData\\Roaming\\npm\\claude.cmd',
+      runInteractiveFn: async (cmd, args) => {
+        winRan.push([cmd, ...args]);
+        return 0;
+      },
+      execFileFn: async (_cmd, args) => {
+        const joined = args.join(' ');
+        if (joined.includes('prefix')) return { stdout: 'C:\\Users\\Partner\\AppData\\Roaming\\npm\r\n', stderr: '' };
+        if (joined.includes('--version')) return { stdout: '2.1.42\n', stderr: '' };
+        if (joined.includes('status')) return { stdout: JSON.stringify({ loggedIn: true }), stderr: '' };
+        return { stdout: '', stderr: '' };
+      },
+    });
+    assert.deepEqual(winRan, [
+      ['npm.cmd', 'install', '-g', '@anthropic-ai/claude-code'],
+      ['C:\\Users\\Partner\\AppData\\Roaming\\npm\\claude.cmd', 'auth', 'login'],
+    ]);
+    assert.equal(winRes.installed, true);
+    assert.equal(winRes.loggedIn, true);
+    assert.equal(winHost.has_claude, true);
+    assert.equal(winHost.claude_path, 'C:\\Users\\Partner\\AppData\\Roaming\\npm\\claude.cmd');
+
+    // 3. Custom POSIX npm prefix -g (~/.npm-global/bin/codex) + cancelled login (exit 1) with 'unknown' auth probe -> ai_login (never falsely ready!)
+    const posixHost = { has_claude: false, has_codex: false };
+    const posixLogs = [];
+    const posixRes = await ensureInteractiveAiAuth({
+      hostInfo: posixHost,
+      platform: 'darwin',
+      isInteractive: true,
+      promptFn: async () => '2',
+      detectCommandFn: async (cmd) => (cmd === 'npm' ? '/opt/homebrew/bin/npm' : null),
+      existsSyncFn: (p) => p === '/Users/alice/.npm-global/bin/codex',
+      runInteractiveFn: async (cmd, args) => (cmd.endsWith('npm') ? 0 : 1), // login cancelled by user!
+      execFileFn: async (_cmd, args) => {
+        if (args.includes('prefix')) return { stdout: '/Users/alice/.npm-global\n', stderr: '' };
+        if (args.includes('--version')) return { stdout: 'codex-cli 0.34.0\n', stderr: '' };
+        throw new Error('timeout'); // causes probeCodexAuthStatus to return status: 'unknown'
+      },
+      log: (m) => posixLogs.push(m),
+    });
+    assert.equal(posixRes.installed, true);
+    assert.equal(posixRes.loggedIn, false);
+    assert.equal(posixRes.status, 'ai_login');
+    assert.equal(posixHost.has_codex, true);
+    assert.equal(posixHost.codex_path, '/Users/alice/.npm-global/bin/codex');
+    assert.equal(posixHost.codex_auth_status, 'ai_login');
+    assert.equal(posixHost.codex_auth_issue, true);
+    assert.ok(posixLogs.some((l) => l.includes('codex login')));
   });
 });
