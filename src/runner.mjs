@@ -17,6 +17,7 @@ import {
 } from './resources.mjs';
 
 export const DEFAULT_BOOTSTRAP_HEARTBEAT_MS = 30_000;
+export const DEFAULT_DETERMINISTIC_MAX_BACKOFF_MS = 300_000;
 
 /**
  * Keeps the worker showing Online in Panfluence during long first-time runtime bootstrap
@@ -121,6 +122,7 @@ export class WorkerRunner {
     hostInfo,
     pollMs = 5000,
     maxBackoffMs = 60_000,
+    deterministicMaxBackoffMs = DEFAULT_DETERMINISTIC_MAX_BACKOFF_MS,
     leaseTtlS = 180,
     once = false,
     dryRun = false,
@@ -139,6 +141,7 @@ export class WorkerRunner {
     this.hostInfo = hostInfo;
     this.pollMs = pollMs;
     this.maxBackoffMs = maxBackoffMs;
+    this.deterministicMaxBackoffMs = deterministicMaxBackoffMs;
     this.leaseTtlS = leaseTtlS;
     this.once = once;
     this.dryRun = dryRun;
@@ -367,11 +370,22 @@ export class WorkerRunner {
             if (!this._fatalErr) this._fatalErr = jobErr;
           } else {
             // R2 fix #5: Bounded backoff on repeated resumable errors prevents 0ms /claim spin-loop.
-            const nextDelay = this._resumableBackoffMs
-              ? Math.min(this.maxBackoffMs, this._resumableBackoffMs * 2)
-              : Math.min(this.pollMs, 2_000);
-            this._resumableBackoffMs = Math.max(50, nextDelay);
-            this._resumableDelayUntil = Date.now() + this._resumableBackoffMs;
+            // Deterministic QualityGateError escalates up to 5 min (deterministicMaxBackoffMs) so it never burns 100% CPU.
+            if (jobErr?.isDeterministicQualityGate) {
+              const capMs = Math.max(this.maxBackoffMs, this.deterministicMaxBackoffMs);
+              const floorMs = Math.max(50, Math.min(capMs, Number(jobErr.retryBackoffMs) || 60_000));
+              const nextDelay = this._resumableBackoffMs
+                ? Math.min(capMs, Math.max(floorMs, this._resumableBackoffMs * 2))
+                : floorMs;
+              this._resumableBackoffMs = nextDelay;
+              this._resumableDelayUntil = Date.now() + this._resumableBackoffMs;
+            } else {
+              const nextDelay = this._resumableBackoffMs
+                ? Math.min(this.maxBackoffMs, this._resumableBackoffMs * 2)
+                : Math.min(this.pollMs, 2_000);
+              this._resumableBackoffMs = Math.max(50, nextDelay);
+              this._resumableDelayUntil = Date.now() + this._resumableBackoffMs;
+            }
           }
         } else {
           // R2 fix #1: In daemon mode, never overwrite or null a sibling job's fatal auth error.

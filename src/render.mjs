@@ -40,6 +40,44 @@ export class QualityGateError extends Error {
   }
 }
 
+export const ACCEPTED_OUTPUT_PIX_FMTS = Object.freeze(new Set(['yuv420p', 'yuvj420p']));
+
+/**
+ * Build FFmpeg args for Stage 4 MJPEG-to-H.264 video encoding.
+ * Explicitly converts full-range MJPEG (yuvj420p / pc / BT.601) to standard
+ * TV-range BT.709 yuv420p for accurate IG/TikTok/YT/iOS playback across
+ * macOS Homebrew, Windows, and Linux FFmpeg 6/7/8 builds.
+ */
+export function buildMjpegEncodeArgs({
+  input = 'pipe:0',
+  targetWidth,
+  targetHeight,
+  targetFps,
+  threads,
+  videoOnlyPath,
+}) {
+  return [
+    '-y',
+    '-f', 'image2pipe',
+    '-vcodec', 'mjpeg',
+    '-framerate', String(targetFps),
+    '-i', input,
+    '-threads', String(threads),
+    '-vf', `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease:in_range=full:out_range=tv:out_color_matrix=bt709:flags=lanczos,pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2,format=yuv420p`,
+    '-c:v', 'libx264',
+    '-preset', 'fast',
+    '-crf', '19',
+    '-g', String(targetFps * 2),
+    '-color_range', 'tv',
+    '-colorspace', 'bt709',
+    '-color_primaries', 'bt709',
+    '-color_trc', 'bt709',
+    '-pix_fmt', 'yuv420p',
+    '-an',
+    videoOnlyPath,
+  ];
+}
+
 function cleanLine(val) {
   return String(val || '').replace(/[\r\n\x00]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
@@ -469,7 +507,7 @@ function rgbMeanAbsDiff(a, b) {
 /**
  * HARD ANIMATED-VIDEO QUALITY GATE (fails loudly if violated — NEVER ships static 1-frame or black reels!).
  * Verifies:
- *  1. Exact dimensions, ~30fps, yuv420p, audio stream present, duration matches expected voice/timeline duration.
+ *  1. Exact dimensions, ~30fps, 8-bit 4:2:0 (yuv420p/yuvj420p), audio stream present, duration matches expected voice/timeline duration.
  *  2. Poster exists, valid JPEG, non-black.
  *  3. 5-frame pixel-diff motion check proves real animation across time (rejects static 1-frame slideshows!).
  */
@@ -505,9 +543,9 @@ export async function verifyRenderedReel({
       { probe },
     );
   }
-  if (probe.pixFmt && probe.pixFmt !== 'yuv420p') {
+  if (probe.pixFmt && !ACCEPTED_OUTPUT_PIX_FMTS.has(probe.pixFmt)) {
     throw new QualityGateError(
-      `Quality gate failed: pixel format is ${probe.pixFmt} (expected yuv420p)`,
+      `Quality gate failed: pixel format is ${probe.pixFmt} (expected yuv420p or yuvj420p)`,
       { probe },
     );
   }
@@ -780,25 +818,16 @@ export async function renderV2Timeline({
       cdp = null;
     }
 
-    // Stream MJPEG frames directly into ffmpeg libx264 (flat RAM, zero disk frame pileup!)
+    // Stream MJPEG frames directly into ffmpeg libx264 as TV-range BT.709 yuv420p (flat RAM, zero disk frame pileup!)
     ffmpegChild = spawnTool(
       runtime.ffmpegPath,
-      [
-        '-y',
-        '-f', 'image2pipe',
-        '-vcodec', 'mjpeg',
-        '-framerate', String(targetFps),
-        '-i', 'pipe:0',
-        '-threads', String(threads),
-        '-vf', `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease,pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2,format=yuv420p`,
-        '-c:v', 'libx264',
-        '-preset', 'fast',
-        '-crf', '19',
-        '-g', String(targetFps * 2),
-        '-pix_fmt', 'yuv420p',
-        '-an',
+      buildMjpegEncodeArgs({
+        targetWidth,
+        targetHeight,
+        targetFps,
+        threads,
         videoOnlyPath,
-      ],
+      }),
       { cwd: outDir, platform, polite: true, stdio: ['pipe', 'ignore', 'pipe'] },
     );
 

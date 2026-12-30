@@ -52,6 +52,8 @@ export { WorkerInterruptedError };
 
 export const DEFAULT_PAUSE_DELAYS_MS = Object.freeze([60_000, 120_000, 300_000]);
 export const DEFAULT_TRANSIENT_DELAYS_MS = Object.freeze([5_000, 15_000, 30_000, 60_000, 120_000]);
+export const DEFAULT_QUALITY_GATE_BACKOFF_MS = Object.freeze([60_000, 180_000, 300_000]);
+export const MAX_DETERMINISTIC_QUALITY_GATE_RETRIES = 2;
 
 export { PAUSED_MESSAGES, WorkerPauseError, classifyProviderFailure };
 
@@ -660,8 +662,10 @@ export async function executeJob({
   sleepFn = defaultAbortableSleep,
   pauseDelaysMs = DEFAULT_PAUSE_DELAYS_MS,
   transientDelaysMs = DEFAULT_TRANSIENT_DELAYS_MS,
+  qualityGateBackoffMs = DEFAULT_QUALITY_GATE_BACKOFF_MS,
   maxPauseCycles = Infinity,
   maxTransientRetries = 3,
+  maxDeterministicQualityGateRetries = MAX_DETERMINISTIC_QUALITY_GATE_RETRIES,
   log = () => {},
 }) {
   const { job_id: jobId, lease_token: leaseToken } = claim;
@@ -677,6 +681,14 @@ export async function executeJob({
   let lastReportedPct = 10;
   let pauseAttempt = 0;
   let transientAttempt = 0;
+  let lastQualityGateSig = null;
+  let consecutiveSameQualityGate = 0;
+  const resetAttemptCounters = () => {
+    pauseAttempt = 0;
+    transientAttempt = 0;
+    lastQualityGateSig = null;
+    consecutiveSameQualityGate = 0;
+  };
 
   const reportBestEffort = async (stage, percent, message, checkpointStage = null, pausedReason = null) => {
     const safePct = Number.isFinite(Number(percent)) ? Math.max(0, Math.min(100, Math.round(Number(percent)))) : lastReportedPct;
@@ -781,8 +793,7 @@ export async function executeJob({
         };
         pruneDownstreamStages(checkpoint, 'bundle');
         writeCheckpoint(jobRoot, checkpoint);
-        pauseAttempt = 0;
-        transientAttempt = 0;
+        resetAttemptCounters();
         await reportBestEffort('preparing', 15, 'Studio ready', 'bundle');
       }
 
@@ -872,8 +883,7 @@ export async function executeJob({
         };
         pruneDownstreamStages(checkpoint, 'voice');
         writeCheckpoint(jobRoot, checkpoint);
-        pauseAttempt = 0;
-        transientAttempt = 0;
+        resetAttemptCounters();
         await reportBestEffort('voice', 28, 'Voiceover locked', 'voice');
       }
 
@@ -942,8 +952,7 @@ export async function executeJob({
         };
         pruneDownstreamStages(checkpoint, 'author');
         writeCheckpoint(jobRoot, checkpoint);
-        pauseAttempt = 0;
-        transientAttempt = 0;
+        resetAttemptCounters();
         await reportBestEffort('authoring', 60, 'Edit locked', 'author');
       }
 
@@ -1001,8 +1010,7 @@ export async function executeJob({
         };
         pruneDownstreamStages(checkpoint, 'render');
         writeCheckpoint(jobRoot, checkpoint);
-        pauseAttempt = 0;
-        transientAttempt = 0;
+        resetAttemptCounters();
         await reportBestEffort('rendering', 85, 'Mastering the soundtrack', 'render');
       }
 
@@ -1167,6 +1175,37 @@ export async function executeJob({
         log(`Preserving local checkpoint for job ${jobId} after recoverable network interruption (${diag})`);
         throw err;
       }
+      const isQualityGate = Boolean(err && (err.isQualityGateError || err.name === 'QualityGateError'));
+      if (isQualityGate) {
+        const sig = String(err.message || 'QualityGateError').trim();
+        if (sig === lastQualityGateSig) {
+          consecutiveSameQualityGate += 1;
+        } else {
+          lastQualityGateSig = sig;
+          consecutiveSameQualityGate = 1;
+        }
+      } else {
+        lastQualityGateSig = null;
+        consecutiveSameQualityGate = 0;
+      }
+
+      const deterministicThreshold = Math.max(2, Number(maxDeterministicQualityGateRetries) || MAX_DETERMINISTIC_QUALITY_GATE_RETRIES);
+      if (isQualityGate && consecutiveSameQualityGate >= deterministicThreshold) {
+        const qgDelays = Array.isArray(qualityGateBackoffMs) && qualityGateBackoffMs.length > 0
+          ? qualityGateBackoffMs
+          : DEFAULT_QUALITY_GATE_BACKOFF_MS;
+        const retryBackoffMs = qgDelays[Math.min(consecutiveSameQualityGate - deterministicThreshold, qgDelays.length - 1)];
+        log(
+          `Job ${jobId} hit deterministic QualityGateError ${consecutiveSameQualityGate}x at stage '${currentStage}'; preserving checkpoint (zero-fail) and backing off ${Math.round(retryBackoffMs / 1000)}s to avoid tight CPU loop. Diagnostic: ${diag}`,
+        );
+        if (err && typeof err === 'object') {
+          err.isRecoverable = true;
+          err.isDeterministicQualityGate = true;
+          err.retryBackoffMs = retryBackoffMs;
+        }
+        throw err;
+      }
+
       if (transientAttempt >= maxTransientRetries) {
         log(`Job ${jobId} preserving local checkpoint after ${transientAttempt} in-lease retry attempts at stage '${currentStage}' (WorkerRunner will resume automatically). Diagnostic: ${diag}`);
         if (err && typeof err === 'object') err.isRecoverable = true;
