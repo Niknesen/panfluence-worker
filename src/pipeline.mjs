@@ -198,6 +198,7 @@ export function runProcess(
     signal = null,
     platform = process.platform,
     polite = false,
+    env = null,
     onOutput = null,
   } = {},
 ) {
@@ -206,8 +207,11 @@ export function runProcess(
       reject(new WorkerInterruptedError(`${path.basename(cmdPath)} aborted before start`));
       return;
     }
+    const safeEnv = { ...(env || process.env) };
+    delete safeEnv.PANFLUENCE_WORKER_TOKEN;
     const child = spawnTool(cmdPath, args, {
       cwd,
+      env: safeEnv,
       platform,
       polite,
       stdio: [input !== null ? 'pipe' : 'ignore', 'pipe', 'pipe'],

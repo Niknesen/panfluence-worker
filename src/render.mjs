@@ -7,6 +7,7 @@ import { applyPolitePriority, computeFfmpegThreads } from './resources.mjs';
 import { probeMedia } from './transcribe.mjs';
 import {
   assertNoStyleRefLeak,
+  isReservedVendorThreePath,
   isStyleRefBlockedRequest,
   resolveVendorThreeRequest,
   STYLE_REF_DIR_NAME,
@@ -151,6 +152,11 @@ export async function startLocalAssetServer(workDir, {
       }
 
       const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+      if (isReservedVendorThreePath(rel)) {
+        res.writeHead(404);
+        res.end('Not Found');
+        return;
+      }
       if (rel.includes('\0') || rel.split(/[\\/]/).some((s) => s === '..')) {
         res.writeHead(403);
         res.end('Forbidden');

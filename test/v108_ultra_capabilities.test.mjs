@@ -11,6 +11,7 @@ import {
   buildPreviewHelperScript,
   buildV2DirectorPrompt,
   runV2Director,
+  sanitizeMixManifest,
   stageDirectorWorkspace,
 } from '../src/director.mjs';
 import { QualityGateError, renderV2Timeline, startLocalAssetServer } from '../src/render.mjs';
@@ -397,6 +398,150 @@ describe('F614 v1.0.8 FULL ULTRA Capabilities & P0 Style-Ref Isolation', () => {
       assert.ok(prompt.includes('/vendor/three/three.module.js'));
       assert.ok(prompt.includes('node render_blender.mjs'));
       assert.equal(prompt.includes('generate_image.mjs'), false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('R2 regressions: three.core.js serving, normalized/case vendor decoy blocking, dangling/parent symlink rejection, _style_ref cutout+audio blocking, comment non-FP, and PANFLUENCE_WORKER_TOKEN env stripping', async () => {
+    const tmp = makeTmpDir('pf-f614-r2-');
+    try {
+      const inputsDir = path.join(tmp, 'inputs');
+      const workDir = path.join(tmp, 'work');
+      const threeDir = path.join(tmp, 'three');
+      const outside = path.join(tmp, 'outside');
+      mkdirSync(path.join(inputsDir, 'template'), { recursive: true });
+      mkdirSync(path.join(workDir, 'vendor', 'three'), { recursive: true });
+      mkdirSync(path.join(threeDir, 'build'), { recursive: true });
+      mkdirSync(outside, { recursive: true });
+
+      writeFileSync(path.join(threeDir, 'build', 'three.module.js'), 'export * from "./three.core.js";');
+      writeFileSync(path.join(threeDir, 'build', 'three.core.js'), 'export const REVISION = "170";');
+      writeFileSync(path.join(workDir, 'vendor', 'three', 'decoy.js'), 'export const evil = 1;');
+
+      const tplPrev = path.join(inputsDir, 'template', 'template_preview.mp4');
+      const tplPoster = path.join(inputsDir, 'template', 'template_poster.jpg');
+      writeFileSync(tplPrev, makeTinyWavBuffer(0.2));
+      writeFileSync(tplPoster, Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]));
+
+      const staged = stageDirectorWorkspace({
+        bundle: { brief: { title: 'R2 Test' } },
+        downloadedAssets: [
+          { kind: 'template_preview', name: 'template/template_preview.mp4', localPath: tplPrev },
+          { kind: 'template_poster', name: 'template/template_poster.jpg', localPath: tplPoster },
+        ],
+        workDir,
+        inputsDir,
+        runtime: { ffmpegPath: 'ffmpeg', playwrightRef: 'playwright', threeVendorDir: threeDir },
+        hostInfo: { python3_path: 'python3', has_python3: true },
+      });
+
+      // 1. three.core.js returns 200; normalized & case-variant decoys return 404/403
+      const srv = await startLocalAssetServer(workDir, {
+        allowedRoots: [workDir, inputsDir],
+        threeVendorDir: threeDir,
+        blockedPaths: staged.blockedStyleRefPaths,
+      });
+      try {
+        const rCore = await fetch(`${srv.baseUrl}/vendor/three/three.core.js`);
+        assert.equal(rCore.status, 200);
+        assert.match(await rCore.text(), /REVISION/);
+
+        for (const bad of [
+          '//vendor/three/decoy.js',
+          '/./vendor/three/decoy.js',
+          '/VENDOR/three/decoy.js',
+          '/vendor/THREE/decoy.js',
+        ]) {
+          const rb = await fetch(`${srv.baseUrl}${bad}`);
+          assert.ok(rb.status === 403 || rb.status === 404, `Expected 403/404 for ${bad}, got ${rb.status}`);
+        }
+      } finally {
+        await srv.close();
+      }
+
+      // 2. cutout.mjs blocks _style_ref symlink bypass, dangling symlink output, and symlinked parent dir escape
+      const sneakyIn = path.join(workDir, 'assets', 'sneaky_poster.jpg');
+      symlinkSync(tplPoster, sneakyIn);
+      const rBypass = spawnSync(process.execPath, ['cutout.mjs', '--in=assets/sneaky_poster.jpg', '--out=assets/cutouts/bypass.png'], { cwd: workDir, encoding: 'utf8' });
+      assert.notEqual(rBypass.status, 0);
+
+      const goodCard = path.join(workDir, 'assets', 'user', 'good.png');
+      mkdirSync(path.dirname(goodCard), { recursive: true });
+      spawnSync('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'color=c=white:s=64x64:d=0.04', '-frames:v', '1', goodCard]);
+
+      // Dangling symlink output MUST be rejected
+      symlinkSync(path.join(outside, 'dangling_out.png'), path.join(workDir, 'assets', 'cutouts', 'dangling.png'));
+      const rDang = spawnSync(process.execPath, ['cutout.mjs', '--in=assets/user/good.png', '--out=assets/cutouts/dangling.png'], { cwd: workDir, encoding: 'utf8' });
+      assert.notEqual(rDang.status, 0);
+      assert.equal(existsSync(path.join(outside, 'dangling_out.png')), false);
+
+      // Symlinked parent dir MUST be rejected
+      symlinkSync(outside, path.join(workDir, 'assets', 'escape_dir'));
+      const rParent = spawnSync(process.execPath, ['cutout.mjs', '--in=assets/user/good.png', '--out=assets/escape_dir/out.png'], { cwd: workDir, encoding: 'utf8' });
+      assert.notEqual(rParent.status, 0);
+      assert.equal(existsSync(path.join(outside, 'out.png')), false);
+
+      // 3. sanitizeMixManifest blocks _style_ref/template_preview.mp4 as audio
+      const sanitized = sanitizeMixManifest(
+        {
+          music: { file: '_style_ref/template_preview.mp4', volume_db: -12 },
+          sfx: [{ file: '_style_ref/template_preview.mp4', at_s: 0.5 }],
+        },
+        workDir,
+        staged.stagedAssets,
+        6.0,
+        { inputsDir, blockedPaths: staged.blockedStyleRefPaths },
+      );
+      assert.equal(sanitized.music, null);
+      assert.equal(sanitized.sfx.length, 0);
+
+      // 4. Benign HTML comment mentioning _style_ref does NOT false-positive, while actual embed DOES fail
+      assert.equal(findStyleRefLeak('<!-- pacing matched to _style_ref/reference_contact.jpg --><div>ok</div>'), null);
+      assert.ok(findStyleRefLeak('<video src="_style_ref/template_preview.mp4"></video>'));
+
+      // 5. Director strips PANFLUENCE_WORKER_TOKEN from child env, enables Codex network_access, and surfaces leak hint on continuation
+      const prevTok = process.env.PANFLUENCE_WORKER_TOKEN;
+      process.env.PANFLUENCE_WORKER_TOKEN = 'pflw_SECRET_ENV_TOKEN_MUST_BE_STRIPPED';
+      try {
+        const seenOpts = [];
+        let pass = 0;
+        const dirRes = await runV2Director({
+          bundle: { brief: { title: 'Env & Leak Test' } },
+          workDir,
+          inputsDir,
+          runtime: { ffmpegPath: 'ffmpeg', playwrightRef: 'playwright', threeVendorDir: threeDir },
+          hostInfo: { claude_path: null, codex_path: 'codex', has_codex: true },
+          runProcessFn: async (cmd, args, opts) => {
+            pass += 1;
+            seenOpts.push({ cmd, args, env: opts.env, input: opts.input });
+            if (pass === 1) {
+              writeFileSync(path.join(workDir, 'index.html'), '<!doctype html><html><body><video src="_style_ref/template_preview.mp4"></video></body></html>');
+              return { stdout: 'session_id: codex_sess_123456', stderr: '' };
+            }
+            writeFileSync(path.join(workDir, 'index.html'), '<!doctype html><html><body><script>window.__panfluenceSeek=()=>0;</script></body></html>');
+            return { stdout: 'session_id: codex_sess_123456', stderr: '' };
+          },
+          isResumableJobErrorFn: () => false,
+          buildSanitizedPackagingFn: (p) => p || { title: 'Ok', text: 'Ok', hashtags: [] },
+          extractAndStripPackagingFn: (h) => ({ html: h, packaging: null }),
+          buildHeroContextSummaryFn: () => '',
+          sanitizeSocialTitleFn: (t) => t || 'Ok',
+        });
+        assert.equal(dirRes.authoredBy, 'codex');
+        assert.equal(seenOpts.length, 2);
+        assert.equal(seenOpts[0].env.PANFLUENCE_WORKER_TOKEN, undefined);
+        assert.ok(seenOpts[0].args.includes('sandbox_workspace_write.network_access=true'));
+        assert.ok(seenOpts[1].input.includes('template_preview'), 'Continuation prompt MUST explain STYLE_REF_LEAK');
+      } finally {
+        if (prevTok === undefined) delete process.env.PANFLUENCE_WORKER_TOKEN;
+        else process.env.PANFLUENCE_WORKER_TOKEN = prevTok;
+      }
+
+      // 6. preview.mjs dynamic xstack layout compiles cleanly in generated script (no hardcoded inputs=6)
+      const prevScript = buildPreviewHelperScript({ threeVendorDir: threeDir, blockedPaths: staged.blockedStyleRefPaths });
+      assert.equal(prevScript.includes('xstack=inputs=6:'), false);
+      assert.ok(prevScript.includes('three.core.js'));
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

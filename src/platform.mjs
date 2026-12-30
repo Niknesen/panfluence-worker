@@ -527,7 +527,11 @@ export async function collectHostInfo({
     detectCommand('python3', { platform, execFileFn }),
     platform === 'win32' ? detectCommand('python', { platform, execFileFn }) : Promise.resolve(null),
   ]);
-  const python3Path = python3Cand || pythonCand || null;
+  // On Windows 10/11, %LOCALAPPDATA%\Microsoft\WindowsApps\python3.exe is a non-functional MS Store alias stub.
+  const isWinStorePyStub = (p) => platform === 'win32' && /[\\/]microsoft[\\/]windowsapps[\\/]python3?(?:\.exe)?$/i.test(String(p || ''));
+  const cleanPy3 = python3Cand && !isWinStorePyStub(python3Cand) ? python3Cand : null;
+  const cleanPy = pythonCand && !isWinStorePyStub(pythonCand) ? pythonCand : null;
+  const python3Path = platform === 'win32' ? (cleanPy || cleanPy3 || null) : (cleanPy3 || cleanPy || null);
   const [claudeVersion, codexVersion, blenderVersion, pyPkgs, claudeAuth, codexAuth] = await Promise.all([
     probeCommandVersion(claudePath, { platform, execFileFn }),
     probeCommandVersion(codexPath, { platform, execFileFn }),

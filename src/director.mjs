@@ -10,6 +10,7 @@ import {
   buildGenerateImageHelperScript,
   buildRenderBlenderHelperScript,
   findStyleRefLeak,
+  isStyleRefBlockedRequest,
   startDirectorMediaBridge,
   STYLE_REF_DIR_NAME,
 } from './tools.mjs';
@@ -169,20 +170,29 @@ function isStyleRefBlocked(relPath, realPath) {
 const server = http.createServer((req, res) => {
   try {
     const reqPath = decodeURIComponent((req.url || '/').split('?')[0]);
-    // Reserved offline Three.js r170 namespace (/vendor/three/...)
-    if (reqPath === '/vendor/three' || reqPath.startsWith('/vendor/three/')) {
-      if (!THREE_VENDOR_REAL || reqPath === '/vendor/three' || reqPath === '/vendor/three/' || reqPath.endsWith('/')) {
+    // Reserved offline Three.js r170 namespace (/vendor/three/...) — includes three.core.js & blocks normalized/case decoys
+    const normReq = path.posix.normalize('/' + reqPath.replace(/\\\\/g, '/').replace(/^\\/+/, ''));
+    const rawSegs = reqPath.replace(/\\\\/g, '/').replace(/^\\/+/, '').split('/');
+    const isVendorNs = (rawSegs.length >= 2 && rawSegs[0].toLowerCase() === 'vendor' && rawSegs[1].toLowerCase() === 'three')
+      || normReq.toLowerCase() === '/vendor/three'
+      || normReq.toLowerCase().startsWith('/vendor/three/');
+    if (isVendorNs) {
+      if (reqPath.includes('\\0') || reqPath.includes('\\\\') || rawSegs.some((s) => s === '..')) {
+        res.writeHead(403); res.end('Forbidden'); return;
+      }
+      if (!THREE_VENDOR_REAL || reqPath.endsWith('/') || !reqPath.startsWith('/vendor/three/') || reqPath.startsWith('//') || reqPath.includes('/./')) {
         res.writeHead(404); res.end('Not found'); return;
       }
       const vrel = reqPath.slice('/vendor/three/'.length);
       const vparts = vrel.split('/');
-      if (!vrel || vrel.includes('\\0') || vrel.includes('\\\\') || vparts.some((s) => !s || s === '.' || s === '..')) {
+      if (!vrel || vparts.some((s) => !s || s === '.' || s === '..')) {
         res.writeHead(403); res.end('Forbidden'); return;
       }
       const vext = path.extname(vparts[vparts.length - 1]).toLowerCase();
       if (vext !== '.js' && vext !== '.mjs') { res.writeHead(404); res.end('Not found'); return; }
-      const cands = vrel === 'three.module.js'
-        ? [path.join(THREE_VENDOR_REAL, 'build', 'three.module.js'), path.join(THREE_VENDOR_REAL, 'three.module.js')]
+      const coreFiles = new Set(['three.module.js', 'three.core.js', 'three.module.min.js', 'three.core.min.js', 'three.webgpu.js', 'three.tsl.js']);
+      const cands = (vparts.length === 1 && coreFiles.has(vrel))
+        ? [path.join(THREE_VENDOR_REAL, 'build', vrel), path.join(THREE_VENDOR_REAL, vrel)]
         : (vparts[0] === 'addons' && vparts.length >= 2
           ? [path.join(THREE_VENDOR_REAL, 'examples', 'jsm', ...vparts.slice(1)), path.join(THREE_VENDOR_REAL, 'addons', ...vparts.slice(1))]
           : []);
@@ -408,14 +418,28 @@ try {
 
   const sheetPath = path.join(WORK_REAL, 'preview_sheet.jpg');
   const inputs = framePaths.flatMap((p) => ['-i', p]);
-  const ff = runFfmpegSync(FFMPEG_PATH, [
-    '-y',
-    ...inputs,
-    '-filter_complex', 'xstack=inputs=6:layout=0_0|w0_0|w0+w1_0|0_h0|w0_h0|w0+w1_h0,scale=1080:-2',
-    '-frames:v', '1',
-    '-q:v', '4',
-    sheetPath,
-  ]);
+  let ffArgs;
+  if (framePaths.length === 1) {
+    ffArgs = ['-y', '-i', framePaths[0], '-vf', 'scale=1080:-2', '-frames:v', '1', '-q:v', '4', sheetPath];
+  } else {
+    const cols = Math.min(3, framePaths.length);
+    const tileW = Math.max(180, Math.floor(1080 / cols / 2) * 2);
+    const scaleChain = framePaths.map((_, idx) => \`[\${idx}:v]scale=\${tileW}:-2[v\${idx}]\`).join(';');
+    const stackInputs = framePaths.map((_, idx) => \`[v\${idx}]\`).join('');
+    const layoutParts = framePaths.map((_, idx) => {
+      const c = idx % cols;
+      const r = Math.floor(idx / cols);
+      const xExpr = c === 0 ? '0' : Array.from({ length: c }, (__, k) => \`w\${k}\`).join('+');
+      const yExpr = r === 0 ? '0' : Array.from({ length: r }, (__, k) => \`h\${k * cols}\`).join('+');
+      return \`\${xExpr}_\${yExpr}\`;
+    }).join('|');
+    ffArgs = [
+      '-y', ...inputs,
+      '-filter_complex', \`\${scaleChain};\${stackInputs}xstack=inputs=\${framePaths.length}:layout=\${layoutParts}:fill=black[out]\`,
+      '-map', '[out]', '-frames:v', '1', '-q:v', '4', sheetPath,
+    ];
+  }
+  const ff = runFfmpegSync(FFMPEG_PATH, ffArgs);
 
   console.log(JSON.stringify({
     ok: ff.status === 0 && existsSync(sheetPath),
@@ -601,6 +625,7 @@ export function stageDirectorWorkspace({
       ffmpegPath: runtime?.ffmpegPath || 'ffmpeg',
       python3Path: hostInfo?.python3_path || '',
       inputsDir: resolvedInputsDir,
+      blockedPaths: blockedStyleRefPaths,
     }),
   );
 
@@ -641,6 +666,7 @@ export function stageDirectorWorkspace({
       generate_image: hasGenerateImage,
       blender: hasBlender,
       python3: Boolean(hostInfo?.python3_path),
+      pythonCmd: hostInfo?.python3_path ? (/python3/i.test(path.basename(hostInfo.python3_path)) ? 'python3' : 'python') : '',
       pillow: Boolean(hostInfo?.has_pillow),
     },
   };
@@ -720,7 +746,7 @@ export function buildV2DirectorPrompt({
     '- Media & SFX fetcher: `node fetch_media.mjs --type=video|image|sfx --query="..." --out=assets/fetched/<name>` (or `--search --type=... --query="..."` to browse stock video/image/Panfluence SFX library; `--trim=6` for video clips).',
     '- Subject cutout (transparent RGBA PNG): `node cutout.mjs --in=assets/... --out=assets/cutouts/<name>.png [--mode=auto|rembg|edge|white|dark|chroma]`.',
     ...(staged?.tools?.three ? ['- Offline Three.js r170: `/vendor/three/three.module.js` & `/vendor/three/addons/...` (importmap `{"imports":{"three":"/vendor/three/three.module.js","three/addons/":"/vendor/three/addons/"}}`).'] : []),
-    '- Custom graphics & video processing: WebGL/GLSL shaders, HTML5 Canvas, SVG, `ffmpeg` / `ffprobe`, and local generator scripts in `art/` (`node art/<script>.mjs`' + (staged?.tools?.python3 ? ', `python3 art/<script>.py`' : '') + ').',
+    '- Custom graphics & video processing: WebGL/GLSL shaders, HTML5 Canvas, SVG, `ffmpeg` / `ffprobe`, and local generator scripts in `art/` (`node art/<script>.mjs`' + (staged?.tools?.python3 ? `, \`${staged.tools.pythonCmd || 'python3'} art/<script>.py\`` : '') + ').',
     ...(staged?.tools?.generate_image ? ['- Bespoke image plate generator: `node generate_image.mjs --prompt="..." --out=assets/generated/<name>.png [--aspect=9:16] [--size=lean|fast|hd] [--steps=8] [--matte]`.'] : []),
     ...(staged?.tools?.blender ? ['- Local Blender 3D renderer: `node render_blender.mjs --scene=art/<scene>.py --out=assets/3d/<name>.png [--mode=still|clip] [--frames=30] [--transparent]`.'] : []),
     '',
@@ -1048,21 +1074,30 @@ function clampNum(val, min, max, fallback) {
   return Math.max(min, Math.min(max, n));
 }
 
-function resolveConfinedAudioFile(workDir, relFile, allowedRoots) {
+function resolveConfinedAudioFile(workDir, relFile, allowedRoots, blockedReals = []) {
+  if (isStyleRefBlockedRequest(relFile, null, blockedReals)) return null;
   const logical = safeJobPath(workDir, relFile);
   if (!existsSync(logical)) return null;
   const real = realpathSync(logical);
   if (!allowedRoots.some((rootDir) => isPathInsideRoot(real, rootDir))) {
     return null;
   }
+  if (isStyleRefBlockedRequest(relFile, real, blockedReals)) return null;
   const st = statSync(real);
   if (!st.isFile()) return null;
   return real;
 }
 
-export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, durationS, { inputsDir = null } = {}) {
+export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, durationS, { inputsDir = null, blockedPaths = null } = {}) {
   const fallback = buildDefaultMixManifest(stagedAssets, durationS);
   const doc = rawManifest && typeof rawManifest === 'object' ? rawManifest : {};
+  const blockedReals = [];
+  const srDir = path.join(workDir, STYLE_REF_DIR_NAME);
+  if (existsSync(srDir)) { try { blockedReals.push(realpathSync(srDir)); } catch {} }
+  for (const bp of (Array.isArray(blockedPaths) ? blockedPaths : [])) {
+    if (!bp) continue;
+    try { if (existsSync(bp)) { const cr = realpathSync(bp); if (!blockedReals.includes(cr)) blockedReals.push(cr); } } catch {}
+  }
   const allowedRoots = [];
   try {
     allowedRoots.push(realpathSync(workDir));
@@ -1080,7 +1115,7 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
   let music = null;
   if (doc.music && typeof doc.music === 'object' && typeof doc.music.file === 'string' && doc.music.file.trim()) {
     try {
-      const realPath = resolveConfinedAudioFile(workDir, doc.music.file.trim(), allowedRoots);
+      const realPath = resolveConfinedAudioFile(workDir, doc.music.file.trim(), allowedRoots, blockedReals);
       if (realPath) {
         music = {
           file: doc.music.file.trim(),
@@ -1097,7 +1132,7 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
     }
   } else if (doc.music !== null && fallback.music) {
     try {
-      const realPath = resolveConfinedAudioFile(workDir, fallback.music.file, allowedRoots);
+      const realPath = resolveConfinedAudioFile(workDir, fallback.music.file, allowedRoots, blockedReals);
       if (realPath) {
         music = { ...fallback.music, resolvedPath: realPath };
       }
@@ -1111,7 +1146,7 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
   for (const item of rawSfx.slice(0, 24)) {
     if (!item || typeof item !== 'object' || typeof item.file !== 'string' || !item.file.trim()) continue;
     try {
-      const realPath = resolveConfinedAudioFile(workDir, item.file.trim(), allowedRoots);
+      const realPath = resolveConfinedAudioFile(workDir, item.file.trim(), allowedRoots, blockedReals);
       if (!realPath) continue;
       const atS = clampNum(item.at_s, 0, Math.max(0, durationS - 0.05), 0);
       sfx.push({
@@ -1356,7 +1391,17 @@ export async function runV2Director({
       try { await b.close(); } catch {}
     }
   };
+  let pollTimer = null;
+  const htmlPath = path.join(workDir, 'index.html');
+  const pkgPath = path.join(workDir, 'packaging.json');
+  const mixPath = path.join(workDir, 'mix_manifest.json');
+  const brief = bundle?.brief || {};
   let staged;
+  let authoredBy = null;
+  let activeSessionId = resumeSessionId || null;
+  const failures = [];
+  let providers = [];
+
   try {
     staged = stageDirectorWorkspace({
       bundle,
@@ -1370,189 +1415,191 @@ export async function runV2Director({
       hostInfo,
       bridge: mediaBridge,
     });
-  } catch (err) {
-    await closeMediaBridge();
-    throw err;
-  }
 
-  const htmlPath = path.join(workDir, 'index.html');
-  const pkgPath = path.join(workDir, 'packaging.json');
-  const mixPath = path.join(workDir, 'mix_manifest.json');
-  const brief = bundle?.brief || {};
+    if (dryRun) {
+      const html = buildAnimatedDryRunHtml({ bundle, wordsManifest, staged });
+      const packaging = buildSanitizedPackagingFn(null, brief);
+      const mixManifest = sanitizeMixManifest(null, workDir, staged.stagedAssets, staged.durationS, {
+        inputsDir,
+        blockedPaths: staged.blockedStyleRefPaths,
+      });
+      atomicWriteFile(htmlPath, html);
+      atomicWriteFile(pkgPath, JSON.stringify(packaging, null, 2) + '\n');
+      atomicWriteFile(mixPath, JSON.stringify(mixManifest, null, 2) + '\n');
+      return {
+        htmlPath,
+        pkgPath,
+        mixPath,
+        mixManifest,
+        staged,
+        authoredBy: 'dry-run',
+        sessionId: null,
+      };
+    }
 
-  if (dryRun) {
-    const html = buildAnimatedDryRunHtml({ bundle, wordsManifest, staged });
-    const packaging = buildSanitizedPackagingFn(null, brief);
-    const mixManifest = sanitizeMixManifest(null, workDir, staged.stagedAssets, staged.durationS);
-    atomicWriteFile(htmlPath, html);
-    atomicWriteFile(pkgPath, JSON.stringify(packaging, null, 2) + '\n');
-    atomicWriteFile(mixPath, JSON.stringify(mixManifest, null, 2) + '\n');
-    return {
-      htmlPath,
-      pkgPath,
-      mixPath,
-      mixManifest,
+    const baseProviders = [];
+    if (resumeProvider === 'codex') {
+      if (hostInfo?.codex_path) baseProviders.push('codex');
+      if (hostInfo?.claude_path) baseProviders.push('claude');
+    } else {
+      if (hostInfo?.claude_path) baseProviders.push('claude');
+      if (hostInfo?.codex_path) baseProviders.push('codex');
+    }
+
+    if (baseProviders.length === 0) {
+      throw new WorkerPauseError('ai_login', PAUSED_MESSAGES.ai_login, {
+        diagnostic: 'Neither Claude Code nor Codex CLI is installed or detected in PATH.',
+      });
+    }
+
+    // Prefer healthy providers first; push degraded providers (auth/limit within 10 min) behind healthy ones.
+    const nowStart = nowFn();
+    const healthyProviders = [];
+    const degradedProviders = [];
+    for (const p of baseProviders) {
+      if (getDegradedProvider(p, nowStart)) degradedProviders.push(p);
+      else healthyProviders.push(p);
+    }
+    providers = [...healthyProviders, ...degradedProviders];
+    if (healthyProviders.length > 0 && degradedProviders.length > 0) {
+      log(`Starting directly on healthy provider ${healthyProviders[0]} (skipping recently degraded ${degradedProviders.join(', ')} unless needed).`);
+    }
+
+    const prompt = buildV2DirectorPrompt({
+      bundle,
       staged,
-      authoredBy: 'dry-run',
-      sessionId: null,
-    };
-  }
-
-  const baseProviders = [];
-  if (resumeProvider === 'codex') {
-    if (hostInfo?.codex_path) baseProviders.push('codex');
-    if (hostInfo?.claude_path) baseProviders.push('claude');
-  } else {
-    if (hostInfo?.claude_path) baseProviders.push('claude');
-    if (hostInfo?.codex_path) baseProviders.push('codex');
-  }
-
-  if (baseProviders.length === 0) {
-    await closeMediaBridge();
-    throw new WorkerPauseError('ai_login', PAUSED_MESSAGES.ai_login, {
-      diagnostic: 'Neither Claude Code nor Codex CLI is installed or detected in PATH.',
+      wordsManifest,
+      buildHeroContextSummaryFn,
+      sanitizeSocialTitleFn,
     });
-  }
 
-  // Prefer healthy providers first; push degraded providers (auth/limit within 10 min) behind healthy ones.
-  const nowStart = nowFn();
-  const healthyProviders = [];
-  const degradedProviders = [];
-  for (const p of baseProviders) {
-    if (getDegradedProvider(p, nowStart)) degradedProviders.push(p);
-    else healthyProviders.push(p);
-  }
-  const providers = [...healthyProviders, ...degradedProviders];
-  if (healthyProviders.length > 0 && degradedProviders.length > 0) {
-    log(`Starting directly on healthy provider ${healthyProviders[0]} (skipping recently degraded ${degradedProviders.join(', ')} unless needed).`);
-  }
+    const resumePrompt = [
+      'Continue from where the interrupted V2 Director session stopped.',
+      'Ensure `index.html` (animated 30fps timeline with `window.__panfluenceSeek(timeSec)`), `mix_manifest.json`, and `packaging.json` are complete in the current working directory.',
+      'Run `node preview.mjs` and inspect `preview_sheet.jpg` to verify visual craft and motion before finishing.',
+    ].join('\n');
 
-  const prompt = buildV2DirectorPrompt({
-    bundle,
-    staged,
-    wordsManifest,
-    buildHeroContextSummaryFn,
-    sanitizeSocialTitleFn,
-  });
+    const buildContinuePrompt = () => {
+      let leakHint = '';
+      if (existsSync(htmlPath)) {
+        try {
+          const hit = findStyleRefLeak(readFileSync(htmlPath, 'utf8'));
+          if (hit) {
+            leakHint = `\nIMPORTANT: Your previous index.html was rejected because it referenced blocked template style-reference '${hit}'. Remove all _style_ref / template_preview / reference_contact / template_poster references and use real assets (assets/user/, assets/fetched/, assets/cutouts/, Three.js, Canvas, SVG).`;
+          }
+        } catch {}
+      }
+      return [
+        'Continue in this exact session from where you left off without redoing finished work.',
+        'Finish writing a complete, valid `index.html` (30fps animated timeline with `window.__panfluenceSeek(timeSec)`), `mix_manifest.json`, and `packaging.json` in the current working directory.',
+        'Verify `index.html` closes with `</html>` and `packaging.json` is valid JSON before finishing.',
+      ].join('\n') + leakHint;
+    };
 
-  const resumePrompt = [
-    'Continue from where the interrupted V2 Director session stopped.',
-    'Ensure `index.html` (animated 30fps timeline with `window.__panfluenceSeek(timeSec)`), `mix_manifest.json`, and `packaging.json` are complete in the current working directory.',
-    'Run `node preview.mjs` and inspect `preview_sheet.jpg` to verify visual craft and motion before finishing.',
-  ].join('\n');
+    const allowedToolItems = [
+      'Read', 'Write', 'Edit', 'Glob', 'Grep',
+      'Bash(node preview.mjs)', 'Bash(node preview.mjs *)',
+      'Bash(node ./preview.mjs)', 'Bash(node ./preview.mjs *)',
+      'Bash(node fetch_media.mjs *)', 'Bash(node ./fetch_media.mjs *)',
+      'Bash(node cutout.mjs *)', 'Bash(node ./cutout.mjs *)',
+      ...(staged?.tools?.generate_image ? ['Bash(node generate_image.mjs *)', 'Bash(node ./generate_image.mjs *)'] : []),
+      ...(staged?.tools?.blender ? ['Bash(node render_blender.mjs *)', 'Bash(node ./render_blender.mjs *)'] : []),
+      'Bash(node art/*)', 'Bash(node ./art/*)',
+      ...(hostInfo?.has_python3 || hostInfo?.python3_path
+        ? ['Bash(python3 art/*)', 'Bash(python3 ./art/*)', ...(platform === 'win32' ? ['Bash(python art/*)', 'Bash(python ./art/*)'] : [])]
+        : []),
+      'Bash(ffmpeg *)', 'Bash(ffprobe *)',
+      'Bash(mkdir -p assets/*)', 'Bash(mkdir -p art*)',
+      'Bash(ls *)', 'Bash(cat *)',
+    ];
+    const claudeAllowedTools = allowedToolItems.join(',');
+    const claudeBaseFlags = [
+      '--print',
+      '--tools', 'Bash,Read,Write,Edit,Glob,Grep',
+      '--permission-mode', 'acceptEdits',
+      '--allowedTools', claudeAllowedTools,
+      '--disable-slash-commands',
+    ];
 
-  const continuePrompt = [
-    'Continue in this exact session from where you left off without redoing finished work.',
-    'Finish writing a complete, valid `index.html` (30fps animated timeline with `window.__panfluenceSeek(timeSec)`), `mix_manifest.json`, and `packaging.json` in the current working directory.',
-    'Verify `index.html` closes with `</html>` and `packaging.json` is valid JSON before finishing.',
-  ].join('\n');
+    const clearDraftOutputs = () => {
+      for (const f of [htmlPath, mixPath, pkgPath]) {
+        try { unlinkSync(f); } catch {}
+      }
+    };
 
-  const allowedToolItems = [
-    'Read', 'Write', 'Edit', 'Glob', 'Grep',
-    'Bash(node preview.mjs)', 'Bash(node preview.mjs *)',
-    'Bash(node ./preview.mjs)', 'Bash(node ./preview.mjs *)',
-    'Bash(node fetch_media.mjs *)', 'Bash(node ./fetch_media.mjs *)',
-    'Bash(node cutout.mjs *)', 'Bash(node ./cutout.mjs *)',
-    ...(staged?.tools?.generate_image ? ['Bash(node generate_image.mjs *)', 'Bash(node ./generate_image.mjs *)'] : []),
-    ...(staged?.tools?.blender ? ['Bash(node render_blender.mjs *)', 'Bash(node ./render_blender.mjs *)'] : []),
-    'Bash(node art/*)', 'Bash(node ./art/*)',
-    ...(hostInfo?.has_python3 || hostInfo?.python3_path
-      ? ['Bash(python3 art/*)', 'Bash(python3 ./art/*)', ...(platform === 'win32' ? ['Bash(python art/*)', 'Bash(python ./art/*)'] : [])]
-      : []),
-    'Bash(ffmpeg *)', 'Bash(ffprobe *)',
-    'Bash(mkdir -p assets/*)', 'Bash(mkdir -p art*)',
-    'Bash(ls *)', 'Bash(cat *)',
-  ];
-  const claudeAllowedTools = allowedToolItems.join(',');
-  const claudeBaseFlags = [
-    '--print',
-    '--tools', 'Bash,Read,Write,Edit,Glob,Grep',
-    '--permission-mode', 'acceptEdits',
-    '--allowedTools', claudeAllowedTools,
-    '--disable-slash-commands',
-  ];
+    const explicitTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+      ? Number(timeoutMs)
+      : null;
+    const effectiveMaxTimeoutMs = explicitTimeoutMs !== null
+      ? explicitTimeoutMs
+      : (Number.isFinite(Number(maxTimeoutMs)) && Number(maxTimeoutMs) > 0 ? Number(maxTimeoutMs) : DIRECTOR_MAX_TIMEOUT_MS);
+    const rawIdleMs = Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0
+      ? Number(idleTimeoutMs)
+      : DIRECTOR_IDLE_TIMEOUT_MS;
+    const effectiveIdleTimeoutMs = Math.min(rawIdleMs, effectiveMaxTimeoutMs);
+    const effectiveMaxContinuations = Math.max(0, Math.min(10, Number.isFinite(Number(maxContinuations)) ? Number(maxContinuations) : MAX_DIRECTOR_CONTINUATIONS));
 
-  const clearDraftOutputs = () => {
-    for (const f of [htmlPath, mixPath, pkgPath]) {
-      try { unlinkSync(f); } catch {}
-    }
-  };
+    const trySalvageOnExit = (provider, err, { sessionId = null, failureKind = 'transient' } = {}) => {
+      if (failureKind !== 'transient' || !isDirectorTimeoutError(err) || !isValidHtmlFile(htmlPath)) return false;
+      log(`${provider} Director timed out after writing a valid index.html; salvaging work on disk and proceeding.`);
+      if (sessionId) activeSessionId = sessionId;
+      return true;
+    };
 
-  let authoredBy = null;
-  let activeSessionId = resumeSessionId || null;
-  const failures = [];
+    const tryExtractHtml = (rawOut) => {
+      if (isValidHtmlFile(htmlPath)) return true;
+      const stdoutHtml = extractHtmlFromOutput(rawOut);
+      if (stdoutHtml) {
+        atomicWriteFile(htmlPath, stdoutHtml);
+        return isValidHtmlFile(htmlPath);
+      }
+      return false;
+    };
 
-  const explicitTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
-    ? Number(timeoutMs)
-    : null;
-  const effectiveMaxTimeoutMs = explicitTimeoutMs !== null
-    ? explicitTimeoutMs
-    : (Number.isFinite(Number(maxTimeoutMs)) && Number(maxTimeoutMs) > 0 ? Number(maxTimeoutMs) : DIRECTOR_MAX_TIMEOUT_MS);
-  const rawIdleMs = Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0
-    ? Number(idleTimeoutMs)
-    : DIRECTOR_IDLE_TIMEOUT_MS;
-  const effectiveIdleTimeoutMs = Math.min(rawIdleMs, effectiveMaxTimeoutMs);
-  const effectiveMaxContinuations = Math.max(0, Math.min(10, Number.isFinite(Number(maxContinuations)) ? Number(maxContinuations) : MAX_DIRECTOR_CONTINUATIONS));
+    let lastProgressPct = 30;
+    const pollAuthoringProgress = () => {
+      if (typeof onProgress !== 'function') return;
+      let next = null;
+      if (existsSync(pkgPath)) {
+        next = { pct: 58, msg: 'Dialing in the soundstage' };
+      } else if (hasPreviewOutputs(workDir)) {
+        next = { pct: 52, msg: 'Reviewing the edit' };
+      } else if (existsSync(htmlPath)) {
+        try {
+          if (statSync(htmlPath).size > 0) {
+            next = { pct: 42, msg: 'Forging your reel' };
+          }
+        } catch {}
+      }
+      if (next && next.pct > lastProgressPct) {
+        lastProgressPct = next.pct;
+        Promise.resolve(onProgress(next.pct, next.msg)).catch(() => {});
+      }
+    };
 
-  const trySalvageOnExit = (provider, err, { sessionId = null, failureKind = 'transient' } = {}) => {
-    if (failureKind !== 'transient' || !isDirectorTimeoutError(err) || !isValidHtmlFile(htmlPath)) return false;
-    log(`${provider} Director timed out after writing a valid index.html; salvaging work on disk and proceeding.`);
-    if (sessionId) activeSessionId = sessionId;
-    return true;
-  };
+    const pollIntervalMs = Number.isFinite(Number(progressPollMs)) && Number(progressPollMs) > 0
+      ? Number(progressPollMs)
+      : 15_000;
+    pollTimer = typeof onProgress === 'function'
+      ? setInterval(pollAuthoringProgress, pollIntervalMs)
+      : null;
+    pollTimer?.unref?.();
 
-  const tryExtractHtml = (rawOut) => {
-    if (isValidHtmlFile(htmlPath)) return true;
-    const stdoutHtml = extractHtmlFromOutput(rawOut);
-    if (stdoutHtml) {
-      atomicWriteFile(htmlPath, stdoutHtml);
-      return isValidHtmlFile(htmlPath);
-    }
-    return false;
-  };
+    const childEnv = { ...process.env };
+    delete childEnv.PANFLUENCE_WORKER_TOKEN;
 
-  let lastProgressPct = 30;
-  const pollAuthoringProgress = () => {
-    if (typeof onProgress !== 'function') return;
-    let next = null;
-    if (existsSync(pkgPath)) {
-      next = { pct: 58, msg: 'Dialing in the soundstage' };
-    } else if (hasPreviewOutputs(workDir)) {
-      next = { pct: 52, msg: 'Reviewing the edit' };
-    } else if (existsSync(htmlPath)) {
-      try {
-        if (statSync(htmlPath).size > 0) {
-          next = { pct: 42, msg: 'Forging your reel' };
-        }
-      } catch {}
-    }
-    if (next && next.pct > lastProgressPct) {
-      lastProgressPct = next.pct;
-      Promise.resolve(onProgress(next.pct, next.msg)).catch(() => {});
-    }
-  };
-
-  const pollIntervalMs = Number.isFinite(Number(progressPollMs)) && Number(progressPollMs) > 0
-    ? Number(progressPollMs)
-    : 15_000;
-  const pollTimer = typeof onProgress === 'function'
-    ? setInterval(pollAuthoringProgress, pollIntervalMs)
-    : null;
-  pollTimer?.unref?.();
-
-  const buildProcOpts = (input, extra = {}) => ({
-    cwd: workDir,
-    watchDir: workDir,
-    input,
-    timeoutMs: effectiveMaxTimeoutMs,
-    maxTimeoutMs: effectiveMaxTimeoutMs,
-    idleTimeoutMs: effectiveIdleTimeoutMs,
-    platform,
-    ...(signal ? { signal } : {}),
-    ...extra,
-  });
-
-  try {
+    const buildProcOpts = (input, extra = {}) => ({
+      cwd: workDir,
+      watchDir: workDir,
+      env: childEnv,
+      input,
+      timeoutMs: effectiveMaxTimeoutMs,
+      maxTimeoutMs: effectiveMaxTimeoutMs,
+      idleTimeoutMs: effectiveIdleTimeoutMs,
+      platform,
+      ...(signal ? { signal } : {}),
+      ...extra,
+    });
     for (let idx = 0; idx < providers.length; idx += 1) {
       const provider = providers[idx];
       activeSessionId = null;
@@ -1654,7 +1701,7 @@ export async function runV2Director({
             const res = await runProcessFn(
               hostInfo.claude_path,
               [...claudeBaseFlags, '--resume', activeSessionId],
-              buildProcOpts(continuePrompt),
+              buildProcOpts(buildContinuePrompt()),
             );
             rawOut = res.stdout || '';
           } catch (err) {
@@ -1682,7 +1729,7 @@ export async function runV2Director({
           try {
             const res = await runProcessFn(
               hostInfo.codex_path,
-              ['exec', 'resume', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '--skip-git-repo-check', resumeSessionId, '-'],
+              ['exec', 'resume', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '-c', 'sandbox_workspace_write.network_access=true', '--skip-git-repo-check', resumeSessionId, '-'],
               buildProcOpts(resumePrompt, { onOutput: captureCodexSession }),
             );
             captureCodexSession(`${res.stdout || ''}\n${res.stderr || ''}`);
@@ -1707,7 +1754,7 @@ export async function runV2Director({
             try {
               const res = await runProcessFn(
                 hostInfo.codex_path,
-                ['exec', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '--skip-git-repo-check', '--cd', workDir, '-'],
+                ['exec', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '-c', 'sandbox_workspace_write.network_access=true', '--skip-git-repo-check', '--cd', workDir, '-'],
                 buildProcOpts(prompt, { onOutput: captureCodexSession }),
               );
               captureCodexSession(`${res.stdout || ''}\n${res.stderr || ''}`);
@@ -1738,8 +1785,8 @@ export async function runV2Director({
           try {
             const res = await runProcessFn(
               hostInfo.codex_path,
-              ['exec', 'resume', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '--skip-git-repo-check', activeSessionId, '-'],
-              buildProcOpts(continuePrompt, { onOutput: captureCodexSession }),
+              ['exec', 'resume', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '-c', 'sandbox_workspace_write.network_access=true', '--skip-git-repo-check', activeSessionId, '-'],
+              buildProcOpts(buildContinuePrompt(), { onOutput: captureCodexSession }),
             );
             captureCodexSession(`${res.stdout || ''}\n${res.stderr || ''}`);
             rawOut = res.stdout || '';
@@ -1812,7 +1859,7 @@ export async function runV2Director({
   atomicWriteFile(pkgPath, JSON.stringify(packaging, null, 2) + '\n');
 
   const diskMix = readJsonSafe(mixPath);
-  const mixManifest = sanitizeMixManifest(diskMix, workDir, staged.stagedAssets, staged.durationS, { inputsDir });
+  const mixManifest = sanitizeMixManifest(diskMix, workDir, staged.stagedAssets, staged.durationS, { inputsDir, blockedPaths: staged.blockedStyleRefPaths });
   atomicWriteFile(mixPath, JSON.stringify(mixManifest, null, 2) + '\n');
 
   return {

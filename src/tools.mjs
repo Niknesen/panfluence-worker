@@ -8,21 +8,30 @@ export const STYLE_REF_DIR_NAME = '_style_ref';
 
 const STYLE_REF_LEAK_RE = /(?:^|[^a-z0-9_-])(?:_style_ref|template_preview|reference_contact|template_poster)(?:[^a-z0-9_-]|$)/i;
 
+const THREE_CORE_FILES = new Set([
+  'three.module.js',
+  'three.core.js',
+  'three.module.min.js',
+  'three.core.min.js',
+  'three.webgpu.js',
+  'three.tsl.js',
+]);
+
 /**
  * Deterministic pre-render static gate: reject any HTML that references template style-reference files
  * (_style_ref, template_preview, reference_contact, template_poster) so original template footage
- * can NEVER leak into a customer's rendered reel.
+ * can NEVER leak into a customer's rendered reel. Strips HTML comments so benign comments do not
+ * false-positive while catching all attributes, CSS url(), JS strings, and percent-encoded paths.
  */
 export function findStyleRefLeak(html) {
-  const raw = String(html || '');
+  const raw = String(html || '').replace(/<!--[\s\S]*?-->/g, ' ');
   let decoded = raw;
   try {
     decoded = decodeURIComponent(raw.replace(/%(?![0-9a-fA-F]{2})/g, '%25'));
   } catch {
     decoded = raw;
   }
-  const candidates = [raw, decoded];
-  for (const text of candidates) {
+  for (const text of [raw, decoded]) {
     const m = text.match(STYLE_REF_LEAK_RE);
     if (m) {
       return m[0].trim();
@@ -68,28 +77,55 @@ export function isStyleRefBlockedRequest(relPath, realPath = null, blockedRealPa
 }
 
 /**
+ * Returns true if a normalized relative path targets the reserved `vendor/three` namespace
+ * (case-insensitive, collapsing slashes and `.` segments) so workspace decoys can NEVER leak.
+ */
+export function isReservedVendorThreePath(urlOrRelPath) {
+  const clean = String(urlOrRelPath || '').replace(/\\/g, '/');
+  if (clean.includes('\0')) return false;
+  const norm = path.posix.normalize('/' + clean.replace(/^\/+/, '')).toLowerCase();
+  return norm === '/vendor/three' || norm.startsWith('/vendor/three/');
+}
+
+/**
  * Resolve offline Three.js r170 assets served under reserved namespace `/vendor/three/...`:
- *   /vendor/three/three.module.js       -> <threeVendorDir>/build/three.module.js (or <threeVendorDir>/three.module.js)
- *   /vendor/three/addons/<subpath>.js   -> <threeVendorDir>/examples/jsm/<subpath>.js (or <threeVendorDir>/addons/<subpath>.js)
- * Strictly blocks traversal, non-JS extensions, workspace decoy files, and symlinks escaping threeVendorDir.
+ *   /vendor/three/three.module.js (+ three.core.js, *.min.js) -> <threeVendorDir>/build/<file> (or <threeVendorDir>/<file>)
+ *   /vendor/three/addons/<subpath>.js|.mjs                    -> <threeVendorDir>/examples/jsm/<subpath> (or <threeVendorDir>/addons/<subpath>)
+ * Strictly blocks traversal, normalized/case-variant decoy fallthrough, non-JS extensions, and symlinks escaping threeVendorDir.
  */
 export function resolveVendorThreeRequest(urlPath, threeVendorDir, platform = process.platform) {
   const raw = String(urlPath || '');
-  if (raw !== '/vendor/three' && !raw.startsWith('/vendor/three/')) {
+  if (raw.includes('\0') || raw.includes('\\')) {
+    if (isReservedVendorThreePath(raw)) return { handled: true, status: 403 };
     return { handled: false };
+  }
+  // Check raw segments BEFORE normalize so `/vendor/three/../../etc/passwd` is intercepted as 403 rather than falling through
+  const rawParts = raw.replace(/^\/+/, '').split('/');
+  const hasVendorPrefixRaw = rawParts.length >= 2
+    && rawParts[0].toLowerCase() === 'vendor'
+    && rawParts[1].toLowerCase() === 'three';
+  const norm = path.posix.normalize('/' + raw.replace(/^\/+/, ''));
+  const normLow = norm.toLowerCase();
+  const isReserved = hasVendorPrefixRaw || normLow === '/vendor/three' || normLow.startsWith('/vendor/three/');
+  if (!isReserved) {
+    return { handled: false };
+  }
+  if (rawParts.some((s) => s === '..')) {
+    return { handled: true, status: 403 };
   }
   if (!threeVendorDir || !existsSync(threeVendorDir)) {
     return { handled: true, status: 404 };
   }
-  if (raw === '/vendor/three' || raw === '/vendor/three/' || raw.endsWith('/')) {
+  if (raw.endsWith('/') || normLow === '/vendor/three' || normLow === '/vendor/three/') {
+    return { handled: true, status: 404 };
+  }
+  // Reject non-exact casing or unnormalized prefix tricks (e.g. //vendor/three, /./vendor/three, /VENDOR/three)
+  if (!raw.startsWith('/vendor/three/') || raw.startsWith('//') || raw.includes('/./')) {
     return { handled: true, status: 404 };
   }
   const rel = raw.slice('/vendor/three/'.length);
-  if (!rel || rel.includes('\0') || rel.includes('\\')) {
-    return { handled: true, status: 403 };
-  }
   const parts = rel.split('/');
-  if (parts.some((s) => !s || s === '.' || s === '..')) {
+  if (!rel || parts.some((s) => !s || s === '.' || s === '..')) {
     return { handled: true, status: 403 };
   }
   const ext = path.extname(parts[parts.length - 1]).toLowerCase();
@@ -105,9 +141,9 @@ export function resolveVendorThreeRequest(urlPath, threeVendorDir, platform = pr
   }
 
   const candidates = [];
-  if (rel === 'three.module.js') {
-    candidates.push(path.join(vendorReal, 'build', 'three.module.js'));
-    candidates.push(path.join(vendorReal, 'three.module.js'));
+  if (parts.length === 1 && THREE_CORE_FILES.has(rel)) {
+    candidates.push(path.join(vendorReal, 'build', rel));
+    candidates.push(path.join(vendorReal, rel));
   } else if (parts[0] === 'addons' && parts.length >= 2) {
     const sub = parts.slice(1);
     candidates.push(path.join(vendorReal, 'examples', 'jsm', ...sub));
@@ -256,8 +292,98 @@ export async function startDirectorMediaBridge({ client = null, jobId = null, le
 }
 
 /**
+ * Shared JS snippet injected into generated CLI helpers for cross-platform Windows .cmd/.bat spawnSync
+ * and airtight workDir path confinement (parent symlink walk + dangling symlink rejection + PROTECTED_TOP).
+ */
+const SHARED_HELPER_SNIPPET = `
+const PROTECTED_TOP = new Set([
+  '_style_ref', 'preview.mjs', 'fetch_media.mjs', 'cutout.mjs',
+  'generate_image.mjs', 'render_blender.mjs', 'brief.json', 'template_spec.json', 'words.json',
+]);
+
+function isInsideRoot(targetPath, rootPath) {
+  const norm = (v) => (IS_WIN ? String(v).toLowerCase() : String(v));
+  const t = norm(path.resolve(targetPath));
+  const r = norm(path.resolve(rootPath));
+  const prefix = r.endsWith(path.sep) ? r : r + path.sep;
+  return t === r || t.startsWith(prefix);
+}
+
+function quoteWinArg(val) {
+  const s = String(val ?? '');
+  let out = '"';
+  let bs = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (ch === '\\\\') { bs += 1; continue; }
+    if (ch === '"') { out += '\\\\'.repeat(bs * 2) + '"\\\\^""'; bs = 0; continue; }
+    if (ch === '%') { out += '\\\\'.repeat(bs * 2) + '"^%"'; bs = 0; continue; }
+    if (bs > 0) { out += '\\\\'.repeat(bs); bs = 0; }
+    out += ch;
+  }
+  if (bs > 0) out += '\\\\'.repeat(bs * 2);
+  return out + '"';
+}
+
+function runBinSync(bin, args, opts = {}) {
+  const baseOpts = { encoding: 'utf8', windowsHide: true, ...opts };
+  if (IS_WIN && /\\.(cmd|bat)$/i.test(String(bin || ''))) {
+    const comspec = process.env.ComSpec || 'cmd.exe';
+    const cmdLine = [bin, ...args].map(quoteWinArg).join(' ');
+    return spawnSync(comspec, ['/d', '/s', '/c', \`"\${cmdLine}"\`], {
+      ...baseOpts,
+      windowsVerbatimArguments: true,
+    });
+  }
+  return spawnSync(bin, args, baseOpts);
+}
+
+function safeConfinedOutPath(relInput, { requireExt = null } = {}) {
+  const raw = String(relInput || '').trim();
+  if (!raw) throw new Error('Missing --out path');
+  if (/[\\x00-\\x1f]/.test(raw) || raw.includes(':') || raw.startsWith('/') || raw.startsWith('\\\\')) {
+    throw new Error(\`Unsafe output path refused: \${raw}\`);
+  }
+  const parts = raw.replace(/\\\\/g, '/').split('/');
+  if (parts.some((s) => !s || s === '.' || s === '..')) {
+    throw new Error(\`Path traversal refused: \${raw}\`);
+  }
+  if (PROTECTED_TOP.has(parts[0].toLowerCase()) || parts.some((s) => s.toLowerCase() === '_style_ref')) {
+    throw new Error(\`Writing into protected path '\${parts[0]}' is refused\`);
+  }
+  if (requireExt && !raw.toLowerCase().endsWith(requireExt)) {
+    throw new Error(\`--out must end with \${requireExt}\`);
+  }
+  const full = path.resolve(WORK_REAL, ...parts);
+  if (!isInsideRoot(full, WORK_REAL)) {
+    throw new Error(\`Output path escapes job directory: \${raw}\`);
+  }
+  // Walk every existing parent segment to reject symlinked directories escaping WORK_REAL (including dangling)
+  let cur = WORK_REAL;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    cur = path.join(cur, parts[i]);
+    let st = null;
+    try { st = lstatSync(cur); } catch (e) { if (e?.code !== 'ENOENT') throw e; }
+    if (st) {
+      if (st.isSymbolicLink()) throw new Error(\`Symlinked parent directory refused: \${raw}\`);
+      const r = realpathSync(cur);
+      if (!isInsideRoot(r, WORK_REAL)) throw new Error(\`Symlink escape refused: \${raw}\`);
+    }
+  }
+  // Direct lstatSync catches BOTH live and dangling symlinks (existsSync misses dangling symlinks!)
+  try {
+    const lst = lstatSync(full);
+    if (lst.isSymbolicLink()) throw new Error(\`Refusing to overwrite symlink: \${raw}\`);
+  } catch (e) {
+    if (e?.code !== 'ENOENT') throw e;
+  }
+  return { full, rel: parts.join('/') };
+}
+`;
+
+/**
  * Generates `workDir/fetch_media.mjs`:
- * Sandbox-confined real stock/archival video, image & SFX search + download + normalization helper.
+ * Sandbox-confined real stock/archival video, image & SFX search + DNS-pinned HTTPS download + normalization helper.
  */
 export function buildFetchMediaHelperScript({
   bridgeUrl = '',
@@ -273,7 +399,8 @@ export function buildFetchMediaHelperScript({
   return `#!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
 import dns from 'node:dns/promises';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import https from 'node:https';
 import net from 'node:net';
 import path from 'node:path';
 
@@ -281,55 +408,10 @@ const WORK_REAL = realpathSync(process.cwd());
 const BRIDGE_URL = ${bridgeUrlJson};
 const BRIDGE_TOKEN = ${bridgeTokenJson};
 const FFMPEG_PATH = ${ffmpegJson};
-const FFPROBE_PATH = ${ffprobeJson} || (FFMPEG_PATH.endsWith('ffmpeg') ? FFMPEG_PATH.replace(/ffmpeg$/, 'ffprobe') : 'ffprobe');
+const FFPROBE_PATH = ${ffprobeJson} || (/ffmpeg(\\.exe)?$/i.test(FFMPEG_PATH) ? FFMPEG_PATH.replace(/ffmpeg(\\.exe)?$/i, 'ffprobe$1') : 'ffprobe');
 const IS_WIN = process.platform === 'win32';
 const UA = 'PanfluenceWorkerMedia/1.0 (+https://panfluence.com)';
-
-const PROTECTED_TOP = new Set([
-  '_style_ref', 'preview.mjs', 'fetch_media.mjs', 'cutout.mjs',
-  'generate_image.mjs', 'render_blender.mjs', 'brief.json', 'template_spec.json', 'words.json',
-]);
-
-function isInsideRoot(targetPath, rootPath) {
-  const norm = (v) => (IS_WIN ? String(v).toLowerCase() : String(v));
-  const t = norm(path.resolve(targetPath));
-  const r = norm(path.resolve(rootPath));
-  const prefix = r.endsWith(path.sep) ? r : r + path.sep;
-  return t === r || t.startsWith(prefix);
-}
-
-function safeWorkOutPath(relInput) {
-  const raw = String(relInput || '').trim();
-  if (!raw) throw new Error('Missing --out path');
-  if (/[\\x00-\\x1f]/.test(raw) || raw.includes(':') || raw.startsWith('/') || raw.startsWith('\\\\')) {
-    throw new Error(\`Unsafe output path refused: \${raw}\`);
-  }
-  const parts = raw.replace(/\\\\/g, '/').split('/');
-  if (parts.some((s) => !s || s === '.' || s === '..')) {
-    throw new Error(\`Path traversal refused: \${raw}\`);
-  }
-  if (PROTECTED_TOP.has(parts[0].toLowerCase())) {
-    throw new Error(\`Writing into protected path '\${parts[0]}' is refused\`);
-  }
-  const full = path.resolve(WORK_REAL, ...parts);
-  if (!isInsideRoot(full, WORK_REAL)) {
-    throw new Error(\`Output path escapes job directory: \${raw}\`);
-  }
-  // Ensure existing parent chain contains no symlink escaping WORK_REAL
-  let cur = WORK_REAL;
-  for (let i = 0; i < parts.length - 1; i += 1) {
-    cur = path.join(cur, parts[i]);
-    if (existsSync(cur)) {
-      const r = realpathSync(cur);
-      if (!isInsideRoot(r, WORK_REAL)) throw new Error(\`Symlink escape refused: \${raw}\`);
-    }
-  }
-  if (existsSync(full)) {
-    const lst = lstatSync(full);
-    if (lst.isSymbolicLink()) throw new Error(\`Refusing to overwrite symlink: \${raw}\`);
-  }
-  return { full, rel: parts.join('/') };
-}
+${SHARED_HELPER_SNIPPET}
 
 function isPrivateIp(ip) {
   const v = net.isIP(ip);
@@ -346,14 +428,15 @@ function isPrivateIp(ip) {
   if (v === 6) {
     const low = ip.toLowerCase();
     if (low === '::1' || low === '::') return true;
-    if (low.startsWith('fc') || low.startsWith('fd') || low.startsWith('fe8') || low.startsWith('fe9') || low.startsWith('fea') || low.startsWith('feb')) return true;
     if (low.startsWith('::ffff:')) return isPrivateIp(low.slice(7));
+    // ULA fc00::/7, link-local fe80::/10, multicast ff00::/8, NAT64 64:ff9b::/96 & 64:ff9b:1::/48, discard 100::/64, doc 2001:db8::/32
+    if (/^(?:fc|fd|fe[89ab]|ff|64:ff9b:|100::|2001:db8:)/i.test(low)) return true;
     return false;
   }
   return true;
 }
 
-async function assertPublicHttpsUrl(rawUrl) {
+async function resolvePinnedPublicHttps(rawUrl) {
   const parsed = new URL(String(rawUrl || ''));
   if (parsed.protocol !== 'https:') {
     throw new Error(\`Only https:// external URLs are permitted (got \${parsed.protocol})\`);
@@ -368,9 +451,11 @@ async function assertPublicHttpsUrl(rawUrl) {
   if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
     throw new Error(\`Local/internal host refused: \${host}\`);
   }
-  if (net.isIP(host)) {
-    if (isPrivateIp(host)) throw new Error(\`Private IP refused: \${host}\`);
-    return parsed;
+  const rawIp = host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host;
+  const ipVer = net.isIP(rawIp);
+  if (ipVer) {
+    if (isPrivateIp(rawIp)) throw new Error(\`Private IP refused: \${rawIp}\`);
+    return { parsed, host: rawIp, ip: rawIp, family: ipVer };
   }
   const addrs = await dns.lookup(host, { all: true });
   if (!addrs || addrs.length === 0) throw new Error(\`DNS resolution failed for \${host}\`);
@@ -379,46 +464,87 @@ async function assertPublicHttpsUrl(rawUrl) {
       throw new Error(\`Host \${host} resolves to non-public IP \${a.address}\`);
     }
   }
-  return parsed;
+  return { parsed, host, ip: addrs[0].address, family: addrs[0].family || (net.isIP(addrs[0].address) || 4) };
+}
+
+function pinnedHttpsGetOnce({ parsed, host, ip, family }, { maxBytes, timeoutMs, headers }) {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const done = (err, val) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(val);
+    };
+    const req = https.request({
+      protocol: 'https:',
+      hostname: host,
+      port: 443,
+      path: \`\${parsed.pathname || '/'}\${parsed.search || ''}\`,
+      method: 'GET',
+      servername: host,
+      lookup: (_h, _opts, cb) => cb(null, ip, family),
+      headers: {
+        Host: host,
+        'User-Agent': UA,
+        'Accept-Encoding': 'identity',
+        ...headers,
+      },
+      timeout: timeoutMs,
+    }, (res) => {
+      const status = Number(res.statusCode || 0);
+      const location = res.headers.location ? String(res.headers.location) : '';
+      const contentType = String(res.headers['content-type'] || '');
+      if (status >= 300 && status < 400) {
+        res.resume();
+        done(null, { status, location, contentType, buffer: Buffer.alloc(0) });
+        return;
+      }
+      const cl = Number(res.headers['content-length'] || 0);
+      if (cl > maxBytes) {
+        res.destroy();
+        done(new Error(\`Remote file too large (\${cl} > \${maxBytes} bytes)\`));
+        return;
+      }
+      const chunks = [];
+      let total = 0;
+      res.on('data', (chunk) => {
+        total += chunk.length;
+        if (total > maxBytes) {
+          res.destroy();
+          done(new Error(\`Downloaded bytes exceeded cap (\${maxBytes})\`));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('end', () => done(null, { status, location, contentType, buffer: Buffer.concat(chunks) }));
+      res.on('error', (err) => done(err));
+    });
+    req.on('timeout', () => {
+      req.destroy();
+      done(new Error(\`Request timed out after \${timeoutMs}ms\`));
+    });
+    req.on('error', (err) => done(err));
+    req.end();
+  });
 }
 
 async function fetchPublicBytes(rawUrl, { maxBytes = 25 * 1024 * 1024, timeoutMs = 45_000, headers = {} } = {}) {
   let cur = String(rawUrl || '');
   for (let hop = 0; hop <= 5; hop += 1) {
-    await assertPublicHttpsUrl(cur);
-    const res = await fetch(cur, {
-      method: 'GET',
-      redirect: 'manual',
-      headers: { 'User-Agent': UA, ...headers },
-      signal: AbortSignal.timeout(timeoutMs),
-    });
+    const pinned = await resolvePinnedPublicHttps(cur);
+    const res = await pinnedHttpsGetOnce(pinned, { maxBytes, timeoutMs, headers });
     if (res.status >= 300 && res.status < 400) {
-      const loc = res.headers.get('location');
-      if (!loc) throw new Error(\`Redirect \${res.status} without Location\`);
-      cur = new URL(loc, cur).href;
+      if (!res.location) throw new Error(\`Redirect \${res.status} without Location\`);
+      cur = new URL(res.location, cur).href;
       continue;
     }
-    if (!res.ok) {
+    if (res.status < 200 || res.status >= 300) {
       throw new Error(\`HTTP \${res.status} fetching \${cur}\`);
     }
-    const cl = Number(res.headers.get('content-length') || 0);
-    if (cl > maxBytes) throw new Error(\`Remote file too large (\${cl} > \${maxBytes} bytes)\`);
-    const chunks = [];
-    let total = 0;
-    if (res.body) {
-      for await (const chunk of res.body) {
-        total += chunk.length;
-        if (total > maxBytes) throw new Error(\`Downloaded bytes exceeded cap (\${maxBytes})\`);
-        chunks.push(chunk);
-      }
-    } else {
-      const ab = await res.arrayBuffer();
-      if (ab.byteLength > maxBytes) throw new Error(\`Downloaded bytes exceeded cap (\${maxBytes})\`);
-      chunks.push(Buffer.from(ab));
-    }
     return {
-      buffer: Buffer.concat(chunks),
-      contentType: String(res.headers.get('content-type') || ''),
+      buffer: res.buffer,
+      contentType: res.contentType,
       finalUrl: cur,
     };
   }
@@ -542,13 +668,13 @@ async function searchAll(kind, query, limit) {
 }
 
 function runFfmpeg(args) {
-  return spawnSync(FFMPEG_PATH, args, { encoding: 'utf8', windowsHide: true, timeout: 120_000 });
+  return runBinSync(FFMPEG_PATH, args, { timeout: 120_000 });
 }
 
 function probeMedia(filePath) {
-  const res = spawnSync(FFPROBE_PATH, [
+  const res = runBinSync(FFPROBE_PATH, [
     '-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', filePath,
-  ], { encoding: 'utf8', windowsHide: true, timeout: 20_000 });
+  ], { timeout: 20_000 });
   if (res.status !== 0) return null;
   try {
     return JSON.parse(res.stdout || '{}');
@@ -601,7 +727,7 @@ async function main() {
   }
 
   if (!args.out) throw new Error('--out=assets/fetched/... is required unless --search is passed');
-  const dest = safeWorkOutPath(args.out);
+  const dest = safeConfinedOutPath(args.out);
   mkdirSync(path.dirname(dest.full), { recursive: true });
 
   let chosenUrl = args.url.trim();
@@ -652,7 +778,7 @@ async function main() {
       ffArgs.push('-i', tmpRaw);
       if (args.trim > 0) ffArgs.push('-t', String(Math.min(30, args.trim)));
       ffArgs.push(
-        '-vf', 'scale=min(1080\\\\,iw):-2:flags=lanczos,format=yuv420p',
+        '-vf', 'scale=trunc(min(1080\\\\,iw)/2)*2:-2:flags=lanczos,format=yuv420p',
         '-c:v', 'libx264', '-preset', 'fast', '-crf', '20',
         '-g', '15', '-keyint_min', '15', '-pix_fmt', 'yuv420p',
         '-movflags', '+faststart', '-an', '-f', 'mp4', tmpOut,
@@ -717,14 +843,16 @@ export function buildCutoutHelperScript({
   ffmpegPath = 'ffmpeg',
   python3Path = '',
   inputsDir = '',
+  blockedPaths = [],
 } = {}) {
   const ffmpegJson = JSON.stringify(String(ffmpegPath || 'ffmpeg'));
   const pythonJson = JSON.stringify(String(python3Path || ''));
   const inputsJson = JSON.stringify(inputsDir ? path.resolve(inputsDir) : '');
+  const blockedJson = JSON.stringify((Array.isArray(blockedPaths) ? blockedPaths : []).filter(Boolean).map((p) => path.resolve(p)));
 
   return `#!/usr/bin/env node
 import { spawnSync } from 'node:child_process';
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 
 const WORK_REAL = realpathSync(process.cwd());
@@ -736,17 +864,18 @@ if (INPUTS_CAND && existsSync(INPUTS_CAND)) {
     if (!ALLOWED_IN_ROOTS.includes(r)) ALLOWED_IN_ROOTS.push(r);
   } catch {}
 }
+const BLOCKED_REALS = [];
+{
+  const sr = path.join(WORK_REAL, '_style_ref');
+  if (existsSync(sr)) { try { BLOCKED_REALS.push(realpathSync(sr)); } catch {} }
+  for (const bp of ${blockedJson}) {
+    try { if (existsSync(bp)) { const cr = realpathSync(bp); if (!BLOCKED_REALS.includes(cr)) BLOCKED_REALS.push(cr); } } catch {}
+  }
+}
 const FFMPEG_PATH = ${ffmpegJson};
 const PYTHON_PATH = ${pythonJson};
 const IS_WIN = process.platform === 'win32';
-
-function isInsideRoot(targetPath, rootPath) {
-  const norm = (v) => (IS_WIN ? String(v).toLowerCase() : String(v));
-  const t = norm(path.resolve(targetPath));
-  const r = norm(path.resolve(rootPath));
-  const prefix = r.endsWith(path.sep) ? r : r + path.sep;
-  return t === r || t.startsWith(prefix);
-}
+${SHARED_HELPER_SNIPPET}
 
 function safeInPath(relInput) {
   const raw = String(relInput || '').trim();
@@ -755,7 +884,7 @@ function safeInPath(relInput) {
   }
   const parts = raw.replace(/\\\\/g, '/').split('/');
   if (parts.some((s) => !s || s === '.' || s === '..')) throw new Error(\`Path traversal refused: \${raw}\`);
-  if (parts[0].toLowerCase() === '_style_ref' || /(?:template_preview|reference_contact|template_poster)/i.test(raw)) {
+  if (parts.some((s) => s.toLowerCase() === '_style_ref') || /(?:template_preview|reference_contact|template_poster)/i.test(raw)) {
     throw new Error('Cannot cut out template style-reference files');
   }
   const logical = path.resolve(WORK_REAL, ...parts);
@@ -766,22 +895,10 @@ function safeInPath(relInput) {
   if (!ALLOWED_IN_ROOTS.some((root) => isInsideRoot(real, root))) {
     throw new Error(\`Input symlink escapes job workspace: \${raw}\`);
   }
-  return real;
-}
-
-function safeOutPng(relOut) {
-  const raw = String(relOut || '').trim();
-  if (!raw || /[\\x00-\\x1f]/.test(raw) || raw.includes(':') || raw.startsWith('/') || raw.startsWith('\\\\')) {
-    throw new Error(\`Unsafe output path refused: \${raw}\`);
+  if (BLOCKED_REALS.some((b) => isInsideRoot(real, b))) {
+    throw new Error('Input symlink targets blocked template style-reference file');
   }
-  const parts = raw.replace(/\\\\/g, '/').split('/');
-  if (parts.some((s) => !s || s === '.' || s === '..')) throw new Error(\`Path traversal refused: \${raw}\`);
-  if (parts[0].toLowerCase() === '_style_ref') throw new Error('Cannot write into _style_ref');
-  if (!raw.toLowerCase().endsWith('.png')) throw new Error('--out must end with .png');
-  const full = path.resolve(WORK_REAL, ...parts);
-  if (!isInsideRoot(full, WORK_REAL)) throw new Error(\`Output escapes workDir: \${raw}\`);
-  if (existsSync(full) && lstatSync(full).isSymbolicLink()) throw new Error('Refusing to overwrite symlink');
-  return { full, rel: parts.join('/') };
+  return real;
 }
 
 function parsePngInfo(filePath) {
@@ -843,7 +960,6 @@ elif mode == 'chroma' and len(chroma_hex.lstrip('#')) == 6:
     dist = np.linalg.norm(rgb - ref, axis=2)
     bg = dist <= thresh
 else:
-    # Border-seeded flood-fill against perimeter background palette
     border = np.concatenate([rgb[0, :, :], rgb[-1, :, :], rgb[:, 0, :], rgb[:, -1, :]], axis=0)
     bg_ref = np.median(border, axis=0)
     dist = np.linalg.norm(rgb - bg_ref, axis=2)
@@ -890,23 +1006,33 @@ function parseArgs(argv) {
     if (k === '--in' || k === '-i') out.in = String(v);
     else if (k === '--out' || k === '-o') out.out = String(v);
     else if (k === '--mode') out.mode = String(v).toLowerCase();
-    else if (k === '--threshold') out.threshold = Number(v) || 34;
-    else if (k === '--feather') out.feather = Number(v) || 2;
-    else if (k === '--color') out.color = String(v);
+    else if (k === '--threshold') {
+      const n = Number(v);
+      if (v !== '' && Number.isFinite(n)) out.threshold = n;
+    } else if (k === '--feather') {
+      const n = Number(v);
+      if (v !== '' && Number.isFinite(n)) out.feather = Math.max(0, Math.min(12, Math.round(n)));
+    } else if (k === '--color') out.color = String(v);
   }
   return out;
 }
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
+  if (!['auto', 'rembg', 'edge', 'white', 'dark', 'chroma'].includes(args.mode)) {
+    throw new Error(\`Unsupported --mode: \${args.mode}\`);
+  }
+  if (args.mode === 'chroma' && !/^#?[0-9a-fA-F]{6}$/.test(args.color)) {
+    throw new Error(\`Invalid --color hex: \${args.color}\`);
+  }
   const inReal = safeInPath(args.in);
-  const dest = safeOutPng(args.out);
+  const dest = safeConfinedOutPath(args.out, { requireExt: '.png' });
   mkdirSync(path.dirname(dest.full), { recursive: true });
 
   if (PYTHON_PATH) {
-    const py = spawnSync(PYTHON_PATH, [
+    const py = runBinSync(PYTHON_PATH, [
       '-c', PY_CUTOUT_CODE, inReal, dest.full, args.mode, String(args.threshold), String(args.feather), args.color,
-    ], { encoding: 'utf8', windowsHide: true, timeout: 90_000 });
+    ], { timeout: 90_000 });
     if (py.status === 0 && existsSync(dest.full)) {
       const info = parsePngInfo(dest.full);
       let meta = {};
@@ -917,20 +1043,26 @@ function main() {
       }, null, 2));
       return;
     }
+    if (args.mode === 'rembg') {
+      throw new Error(\`Explicit --mode=rembg failed: \${String(py.stderr || py.stdout || 'rembg not installed').slice(-260)}\`);
+    }
+  } else if (args.mode === 'rembg') {
+    throw new Error('Explicit --mode=rembg requested, but Python/rembg is not available locally');
   }
 
   // Fallback: pure FFmpeg colorkey RGBA PNG (works with zero Python installed)
+  const cleanHex = /^#?[0-9a-fA-F]{6}$/.test(args.color) ? args.color.replace(/^#/, '') : 'FFFFFF';
   const keyColor = args.mode === 'dark' ? '0x000000'
-    : args.mode === 'chroma' ? ('0x' + args.color.replace(/^#/, '').slice(0, 6))
+    : args.mode === 'chroma' ? \`0x\${cleanHex}\`
       : '0xFFFFFF';
   const sim = Math.max(0.05, Math.min(0.6, args.threshold / 255));
-  const blend = Math.max(0.02, Math.min(0.25, args.feather * 0.04));
-  const ff = spawnSync(FFMPEG_PATH, [
+  const blend = Math.max(0.0, Math.min(0.25, args.feather * 0.04));
+  const ff = runBinSync(FFMPEG_PATH, [
     '-nostdin', '-y', '-protocol_whitelist', 'file',
     '-i', inReal,
     '-vf', \`format=rgba,colorkey=\${keyColor}:\${sim.toFixed(3)}:\${blend.toFixed(3)}\`,
     '-frames:v', '1', dest.full,
-  ], { encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+  ], { timeout: 60_000 });
   if (ff.status !== 0 || !existsSync(dest.full)) {
     throw new Error(\`Cutout failed: \${String(ff.stderr || '').slice(-300)}\`);
   }
@@ -957,6 +1089,7 @@ export function buildGenerateImageHelperScript({ bridgeUrl = '', bridgeToken = '
   const bridgeTokenJson = JSON.stringify(String(bridgeToken || ''));
 
   return `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 
@@ -964,29 +1097,7 @@ const WORK_REAL = realpathSync(process.cwd());
 const BRIDGE_URL = ${bridgeUrlJson};
 const BRIDGE_TOKEN = ${bridgeTokenJson};
 const IS_WIN = process.platform === 'win32';
-
-function isInsideRoot(targetPath, rootPath) {
-  const norm = (v) => (IS_WIN ? String(v).toLowerCase() : String(v));
-  const t = norm(path.resolve(targetPath));
-  const r = norm(path.resolve(rootPath));
-  const prefix = r.endsWith(path.sep) ? r : r + path.sep;
-  return t === r || t.startsWith(prefix);
-}
-
-function safeOutPng(relOut) {
-  const raw = String(relOut || '').trim();
-  if (!raw || /[\\x00-\\x1f]/.test(raw) || raw.includes(':') || raw.startsWith('/') || raw.startsWith('\\\\')) {
-    throw new Error(\`Unsafe output path refused: \${raw}\`);
-  }
-  const parts = raw.replace(/\\\\/g, '/').split('/');
-  if (parts.some((s) => !s || s === '.' || s === '..')) throw new Error(\`Path traversal refused: \${raw}\`);
-  if (parts[0].toLowerCase() === '_style_ref') throw new Error('Cannot write into _style_ref');
-  if (!raw.toLowerCase().endsWith('.png')) throw new Error('--out must end with .png');
-  const full = path.resolve(WORK_REAL, ...parts);
-  if (!isInsideRoot(full, WORK_REAL)) throw new Error(\`Output escapes workDir: \${raw}\`);
-  if (existsSync(full) && lstatSync(full).isSymbolicLink()) throw new Error('Refusing to overwrite symlink');
-  return { full, rel: parts.join('/') };
-}
+${SHARED_HELPER_SNIPPET}
 
 function parseArgs(argv) {
   const out = { prompt: '', out: '', aspect: '9:16', size: 'fast', steps: 8, seed: null, matte: false };
@@ -1010,7 +1121,7 @@ function parseArgs(argv) {
 async function main() {
   const args = parseArgs(process.argv.slice(2));
   if (!args.prompt.trim()) throw new Error('--prompt is required');
-  const dest = safeOutPng(args.out);
+  const dest = safeConfinedOutPath(args.out, { requireExt: '.png' });
   if (!BRIDGE_URL || !BRIDGE_TOKEN) throw new Error('Image generator bridge unavailable');
 
   const res = await fetch(\`\${BRIDGE_URL}/media/generate-image\`, {
@@ -1072,33 +1183,21 @@ const WORK_REAL = realpathSync(process.cwd());
 const BLENDER_PATH = ${blenderJson};
 const FFMPEG_PATH = ${ffmpegJson};
 const IS_WIN = process.platform === 'win32';
+${SHARED_HELPER_SNIPPET}
 
-function isInsideRoot(targetPath, rootPath) {
-  const norm = (v) => (IS_WIN ? String(v).toLowerCase() : String(v));
-  const t = norm(path.resolve(targetPath));
-  const r = norm(path.resolve(rootPath));
-  const prefix = r.endsWith(path.sep) ? r : r + path.sep;
-  return t === r || t.startsWith(prefix);
-}
-
-function safeWorkPath(relInput, mustExist = false) {
+function safeScenePath(relInput) {
   const raw = String(relInput || '').trim();
   if (!raw || /[\\x00-\\x1f]/.test(raw) || raw.includes(':') || raw.startsWith('/') || raw.startsWith('\\\\')) {
-    throw new Error(\`Unsafe path refused: \${raw}\`);
+    throw new Error(\`Unsafe scene path refused: \${raw}\`);
   }
   const parts = raw.replace(/\\\\/g, '/').split('/');
   if (parts.some((s) => !s || s === '.' || s === '..')) throw new Error(\`Path traversal refused: \${raw}\`);
-  if (parts[0].toLowerCase() === '_style_ref') throw new Error('Cannot access _style_ref');
+  if (parts.some((s) => s.toLowerCase() === '_style_ref')) throw new Error('Cannot access _style_ref');
   const full = path.resolve(WORK_REAL, ...parts);
-  if (!isInsideRoot(full, WORK_REAL)) throw new Error(\`Path escapes workDir: \${raw}\`);
-  if (mustExist) {
-    if (!existsSync(full)) throw new Error(\`Scene script not found: \${raw}\`);
-    const real = realpathSync(full);
-    if (!isInsideRoot(real, WORK_REAL)) throw new Error(\`Symlink escape refused: \${raw}\`);
-    return { full: real, rel: parts.join('/') };
-  }
-  if (existsSync(full) && lstatSync(full).isSymbolicLink()) throw new Error('Refusing to overwrite symlink');
-  return { full, rel: parts.join('/') };
+  if (!isInsideRoot(full, WORK_REAL) || !existsSync(full)) throw new Error(\`Scene script not found: \${raw}\`);
+  const real = realpathSync(full);
+  if (!isInsideRoot(real, WORK_REAL)) throw new Error(\`Symlink escape refused: \${raw}\`);
+  return { full: real, rel: parts.join('/') };
 }
 
 function parseArgs(argv) {
@@ -1124,8 +1223,11 @@ function parseArgs(argv) {
 
 function main() {
   const args = parseArgs(process.argv.slice(2));
-  const scene = safeWorkPath(args.scene, true);
-  const dest = safeWorkPath(args.out, false);
+  if (args.mode !== 'still' && args.mode !== 'clip') {
+    throw new Error(\`--mode must be 'still' or 'clip' (got '\${args.mode}')\`);
+  }
+  const scene = safeScenePath(args.scene);
+  const dest = safeConfinedOutPath(args.out, { requireExt: args.mode === 'still' ? '.png' : null });
   mkdirSync(path.dirname(dest.full), { recursive: true });
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'pf-blender-'));
   try {
@@ -1152,8 +1254,8 @@ function main() {
     ].join('\\n') + '\\n';
     writeFileSync(runnerPy, pySrc, 'utf8');
 
-    const res = spawnSync(BLENDER_PATH, ['--background', '--factory-startup', '--python', runnerPy], {
-      cwd: WORK_REAL, encoding: 'utf8', windowsHide: true, timeout: 240_000,
+    const res = runBinSync(BLENDER_PATH, ['--background', '--factory-startup', '--python', runnerPy], {
+      cwd: WORK_REAL, timeout: 240_000,
     });
     if (res.status !== 0) {
       throw new Error(\`Blender failed (exit \${res.status}): \${String(res.stderr || res.stdout || '').slice(-400)}\`);
@@ -1168,7 +1270,7 @@ function main() {
           : ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '15', '-movflags', '+faststart']),
         '-an', dest.full,
       ];
-      const enc = spawnSync(FFMPEG_PATH, ffArgs, { encoding: 'utf8', windowsHide: true, timeout: 120_000 });
+      const enc = runBinSync(FFMPEG_PATH, ffArgs, { timeout: 120_000 });
       if (enc.status !== 0 || !existsSync(dest.full)) {
         throw new Error(\`Blender clip encode failed: \${String(enc.stderr || '').slice(-300)}\`);
       }
