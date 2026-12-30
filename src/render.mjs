@@ -40,7 +40,7 @@ export class QualityGateError extends Error {
   }
 }
 
-export const ACCEPTED_OUTPUT_PIX_FMTS = Object.freeze(new Set(['yuv420p', 'yuvj420p']));
+export const ACCEPTED_OUTPUT_PIX_FMTS = Object.freeze(['yuv420p', 'yuvj420p']);
 
 /**
  * Build FFmpeg args for Stage 4 MJPEG-to-H.264 video encoding.
@@ -543,7 +543,7 @@ export async function verifyRenderedReel({
       { probe },
     );
   }
-  if (probe.pixFmt && !ACCEPTED_OUTPUT_PIX_FMTS.has(probe.pixFmt)) {
+  if (probe.pixFmt && !ACCEPTED_OUTPUT_PIX_FMTS.includes(probe.pixFmt)) {
     throw new QualityGateError(
       `Quality gate failed: pixel format is ${probe.pixFmt} (expected yuv420p or yuvj420p)`,
       { probe },

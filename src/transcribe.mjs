@@ -135,7 +135,7 @@ export async function probeMedia(filePath, {
     }
     const fpsMatch = vLine.match(/(\d+(?:\.\d+)?)\s*fps\b/i);
     if (fpsMatch) fps = Number(fpsMatch[1]);
-    const pixMatch = vLine.match(/\b(yuv420p10le|yuv420p10be|yuvj420p|yuv420p|yuv422p|yuv444p|rgb24|bgra|nv12)\b/);
+    const pixMatch = vLine.match(/\b(yuv420p10le|yuv420p10be|yuvj420p|yuvj422p|yuvj444p|yuv420p|yuv422p|yuv444p|rgb24|bgra|nv12)\b/);
     if (pixMatch) pixFmt = pixMatch[1];
   }
   return {

@@ -18,6 +18,7 @@ import {
 
 export const DEFAULT_BOOTSTRAP_HEARTBEAT_MS = 30_000;
 export const DEFAULT_DETERMINISTIC_MAX_BACKOFF_MS = 300_000;
+export const DEFAULT_BACKOFF_HEARTBEAT_CHUNK_MS = 30_000;
 
 /**
  * Keeps the worker showing Online in Panfluence during long first-time runtime bootstrap
@@ -123,6 +124,7 @@ export class WorkerRunner {
     pollMs = 5000,
     maxBackoffMs = 60_000,
     deterministicMaxBackoffMs = DEFAULT_DETERMINISTIC_MAX_BACKOFF_MS,
+    backoffHeartbeatChunkMs = DEFAULT_BACKOFF_HEARTBEAT_CHUNK_MS,
     leaseTtlS = 180,
     once = false,
     dryRun = false,
@@ -142,6 +144,7 @@ export class WorkerRunner {
     this.pollMs = pollMs;
     this.maxBackoffMs = maxBackoffMs;
     this.deterministicMaxBackoffMs = deterministicMaxBackoffMs;
+    this.backoffHeartbeatChunkMs = Math.max(50, Math.min(30_000, Number(backoffHeartbeatChunkMs) || DEFAULT_BACKOFF_HEARTBEAT_CHUNK_MS));
     this.leaseTtlS = leaseTtlS;
     this.once = once;
     this.dryRun = dryRun;
@@ -171,6 +174,7 @@ export class WorkerRunner {
     this._lastRamLogAt = 0;
     this._resumableBackoffMs = 0;
     this._resumableDelayUntil = 0;
+    this._deterministicBackoffByJob = new Map();
     this._abortController = new AbortController();
   }
 
@@ -319,13 +323,46 @@ export class WorkerRunner {
     }
   }
 
+  _isJobDeterministicBackedOff(jobId, now = Date.now()) {
+    const entry = this._deterministicBackoffByJob.get(jobId);
+    return Boolean(entry && entry.delayUntil > now);
+  }
+
+  _nextDeterministicBackoffUntil(now = Date.now()) {
+    let earliest = 0;
+    for (const entry of this._deterministicBackoffByJob.values()) {
+      if (entry.delayUntil > now && (earliest === 0 || entry.delayUntil < earliest)) {
+        earliest = entry.delayUntil;
+      }
+    }
+    return earliest;
+  }
+
+  async _sleepWithHeartbeats(untilMs, claim = null) {
+    let lastHeartbeatAt = Date.now();
+    while (!this.stopping && !this._fatalErr) {
+      const remaining = untilMs - Date.now();
+      if (remaining <= 0) break;
+      const chunk = Math.min(remaining, this.backoffHeartbeatChunkMs);
+      await this._sleep(chunk);
+      if (this.stopping || this._fatalErr) break;
+      const now = Date.now();
+      if (untilMs > now && now - lastHeartbeatAt >= this.backoffHeartbeatChunkMs && (claim || this._activeJobs.size === 0)) {
+        lastHeartbeatAt = now;
+        const mem = await this.readMemoryPressureFn().catch(() => null);
+        await this._sendHeartbeat(claim, { retry: false, memoryPressure: mem }).catch(() => {});
+      }
+    }
+  }
+
   _pickPreferredJobId() {
+    const now = Date.now();
     for (const id of this._pendingResumeJobIds) {
-      if (!this._activeJobs.has(id)) return id;
+      if (!this._activeJobs.has(id) && !this._isJobDeterministicBackedOff(id, now)) return id;
     }
     const resumable = listResumableJobIds(this.runtime?.jobsDir);
     for (const id of resumable) {
-      if (!this._activeJobs.has(id)) return id;
+      if (!this._activeJobs.has(id) && !this._isJobDeterministicBackedOff(id, now)) return id;
     }
     return null;
   }
@@ -350,11 +387,13 @@ export class WorkerRunner {
           log: this.log,
         });
         this._pendingResumeJobIds.delete(claim.job_id);
+        this._deterministicBackoffByJob.delete(claim.job_id);
         this._resumableBackoffMs = 0;
         this._resumableDelayUntil = 0;
       } catch (jobErr) {
         if (isJobCancelledError(jobErr)) {
           this._pendingResumeJobIds.delete(claim.job_id);
+          this._deterministicBackoffByJob.delete(claim.job_id);
           this._resumableBackoffMs = 0;
           this._resumableDelayUntil = 0;
           this.log(`Job ${claim.job_id} was cancelled; continuing worker loop.`);
@@ -368,24 +407,25 @@ export class WorkerRunner {
           this.log(`Job ${claim.job_id} interrupted (${jobErr.message}); checkpoint kept, will auto-reclaim.`);
           if (this.once) {
             if (!this._fatalErr) this._fatalErr = jobErr;
+          } else if (jobErr?.isDeterministicQualityGate) {
+            // Per-job escalating backoff up to 5 min (deterministicMaxBackoffMs): isolated from sibling jobs & normal resumable errors.
+            const prev = this._deterministicBackoffByJob.get(claim.job_id);
+            const capMs = Math.max(this.maxBackoffMs, this.deterministicMaxBackoffMs);
+            const floorMs = Math.max(50, Math.min(capMs, Number(jobErr.retryBackoffMs) || 60_000));
+            const nextDelay = prev
+              ? Math.min(capMs, Math.max(floorMs, prev.backoffMs * 2))
+              : floorMs;
+            this._deterministicBackoffByJob.set(claim.job_id, {
+              backoffMs: nextDelay,
+              delayUntil: Date.now() + nextDelay,
+            });
           } else {
             // R2 fix #5: Bounded backoff on repeated resumable errors prevents 0ms /claim spin-loop.
-            // Deterministic QualityGateError escalates up to 5 min (deterministicMaxBackoffMs) so it never burns 100% CPU.
-            if (jobErr?.isDeterministicQualityGate) {
-              const capMs = Math.max(this.maxBackoffMs, this.deterministicMaxBackoffMs);
-              const floorMs = Math.max(50, Math.min(capMs, Number(jobErr.retryBackoffMs) || 60_000));
-              const nextDelay = this._resumableBackoffMs
-                ? Math.min(capMs, Math.max(floorMs, this._resumableBackoffMs * 2))
-                : floorMs;
-              this._resumableBackoffMs = nextDelay;
-              this._resumableDelayUntil = Date.now() + this._resumableBackoffMs;
-            } else {
-              const nextDelay = this._resumableBackoffMs
-                ? Math.min(this.maxBackoffMs, this._resumableBackoffMs * 2)
-                : Math.min(this.pollMs, 2_000);
-              this._resumableBackoffMs = Math.max(50, nextDelay);
-              this._resumableDelayUntil = Date.now() + this._resumableBackoffMs;
-            }
+            const nextDelay = this._resumableBackoffMs
+              ? Math.min(this.maxBackoffMs, this._resumableBackoffMs * 2)
+              : Math.min(this.pollMs, 2_000);
+            this._resumableBackoffMs = Math.max(50, nextDelay);
+            this._resumableDelayUntil = Date.now() + this._resumableBackoffMs;
           }
         } else {
           // R2 fix #1: In daemon mode, never overwrite or null a sibling job's fatal auth error.
@@ -435,8 +475,15 @@ export class WorkerRunner {
         if (this._fatalErr) break;
         try {
           if (this._resumableDelayUntil > Date.now()) {
-            await this._sleep(this._resumableDelayUntil - Date.now());
+            await this._sleepWithHeartbeats(this._resumableDelayUntil);
             if (this.stopping || this._fatalErr) break;
+          }
+          if (this._activeJobs.size === 0 && !this._pickPreferredJobId()) {
+            const detUntil = this._nextDeterministicBackoffUntil();
+            if (detUntil > Date.now()) {
+              await this._sleepWithHeartbeats(detUntil);
+              if (this.stopping || this._fatalErr) break;
+            }
           }
 
           const mem = await this.readMemoryPressureFn().catch(() => null);
@@ -485,6 +532,11 @@ export class WorkerRunner {
             continue;
           }
 
+          const claimedDet = this._deterministicBackoffByJob.get(claim.job_id);
+          if (claimedDet && claimedDet.delayUntil > Date.now()) {
+            await this._sleepWithHeartbeats(claimedDet.delayUntil, claim);
+            if (this.stopping || this._fatalErr) break;
+          }
           backoffMs = this.pollMs;
           const jobPromise = this._launchClaim(claim);
           if (this.once) {

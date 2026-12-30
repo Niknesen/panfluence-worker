@@ -16,7 +16,11 @@ import {
   QualityGateError,
   verifyRenderedReel,
 } from '../src/render.mjs';
-import { DEFAULT_DETERMINISTIC_MAX_BACKOFF_MS, WorkerRunner } from '../src/runner.mjs';
+import {
+  DEFAULT_BACKOFF_HEARTBEAT_CHUNK_MS,
+  DEFAULT_DETERMINISTIC_MAX_BACKOFF_MS,
+  WorkerRunner,
+} from '../src/runner.mjs';
 import { probeMedia } from '../src/transcribe.mjs';
 
 function makeTmpDir(prefix = 'pf-v104-') {
@@ -95,16 +99,15 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
     assert.equal(pkg.version, '1.0.4');
     assert.equal(WORKER_VERSION, '1.0.4');
-    assert.equal(ACCEPTED_OUTPUT_PIX_FMTS.has('yuv420p'), true);
-    assert.equal(ACCEPTED_OUTPUT_PIX_FMTS.has('yuvj420p'), true);
-    assert.equal(ACCEPTED_OUTPUT_PIX_FMTS.has('yuv444p'), false);
-    assert.equal(ACCEPTED_OUTPUT_PIX_FMTS.has('yuv420p10le'), false);
-    assert.deepEqual([...DEFAULT_QUALITY_GATE_BACKOFF_MS], [60_000, 180_000, 300_000]);
+    assert.equal(Object.isFrozen(ACCEPTED_OUTPUT_PIX_FMTS), true);
+    assert.deepEqual([...ACCEPTED_OUTPUT_PIX_FMTS], ['yuv420p', 'yuvj420p']);
+    assert.equal(DEFAULT_QUALITY_GATE_BACKOFF_MS, 60_000);
     assert.equal(MAX_DETERMINISTIC_QUALITY_GATE_RETRIES, 2);
     assert.equal(DEFAULT_DETERMINISTIC_MAX_BACKOFF_MS, 300_000);
+    assert.equal(DEFAULT_BACKOFF_HEARTBEAT_CHUNK_MS, 30_000);
   });
 
-  it('verifyRenderedReel accepts both yuv420p and yuvj420p while rejecting yuv444p and yuv420p10le', async () => {
+  it('verifyRenderedReel accepts both yuv420p and yuvj420p while rejecting yuv444p, yuvj444p, and yuv420p10le', async () => {
     const tmp = makeTmpDir('pf-v104-pixfmt-');
     try {
       const posterPath = path.join(tmp, 'poster.jpg');
@@ -113,23 +116,30 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
       const yuv420pMp4 = path.join(tmp, 'ok_yuv420p.mp4');
       const yuvj420pMp4 = path.join(tmp, 'ok_yuvj420p.mp4');
       const yuv444pMp4 = path.join(tmp, 'bad_yuv444p.mp4');
+      const yuvj444pMp4 = path.join(tmp, 'bad_yuvj444p.mp4');
       const yuv10BitMp4 = path.join(tmp, 'bad_yuv420p10le.mp4');
 
       makeAnimatedMp4(yuv420pMp4, { pixFmt: 'yuv420p' });
       makeAnimatedMp4(yuvj420pMp4, { pixFmt: 'yuvj420p' });
       makeAnimatedMp4(yuv444pMp4, { pixFmt: 'yuv444p' });
+      makeAnimatedMp4(yuvj444pMp4, { pixFmt: 'yuvj444p' });
       makeAnimatedMp4(yuv10BitMp4, { pixFmt: 'yuv420p10le' });
 
       // Confirm ffprobe reports exact expected pixel formats before running gate
       assert.equal((await probeMedia(yuv420pMp4, { ffmpegPath: 'ffmpeg' })).pixFmt, 'yuv420p');
       assert.equal((await probeMedia(yuvj420pMp4, { ffmpegPath: 'ffmpeg' })).pixFmt, 'yuvj420p');
       assert.equal((await probeMedia(yuv444pMp4, { ffmpegPath: 'ffmpeg' })).pixFmt, 'yuv444p');
+      assert.equal((await probeMedia(yuvj444pMp4, { ffmpegPath: 'ffmpeg' })).pixFmt, 'yuvj444p');
       assert.equal((await probeMedia(yuv10BitMp4, { ffmpegPath: 'ffmpeg' })).pixFmt, 'yuv420p10le');
 
-      // Also verify ffmpeg -i fallback (when ffprobe is unavailable) detects yuvj420p & yuv420p10le
+      // Also verify ffmpeg -i fallback (when ffprobe is unavailable) detects yuvj420p, yuvj444p, and yuv420p10le
       assert.equal(
         (await probeMedia(yuvj420pMp4, { ffmpegPath: 'ffmpeg', ffprobePath: '/nonexistent-ffprobe' })).pixFmt,
         'yuvj420p',
+      );
+      assert.equal(
+        (await probeMedia(yuvj444pMp4, { ffmpegPath: 'ffmpeg', ffprobePath: '/nonexistent-ffprobe' })).pixFmt,
+        'yuvj444p',
       );
       assert.equal(
         (await probeMedia(yuv10BitMp4, { ffmpegPath: 'ffmpeg', ffprobePath: '/nonexistent-ffprobe' })).pixFmt,
@@ -159,7 +169,7 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
       });
       assert.equal(ok2.passed, true);
 
-      // Rejected: yuv444p and 10-bit yuv420p10le (break mobile playback)
+      // Rejected: yuv444p, yuvj444p, and 10-bit yuv420p10le (break mobile playback)
       await assert.rejects(
         () => verifyRenderedReel({
           reelPath: yuv444pMp4,
@@ -171,6 +181,19 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
           ffmpegPath: 'ffmpeg',
         }),
         (err) => err instanceof QualityGateError && /pixel format is yuv444p/i.test(err.message),
+      );
+
+      await assert.rejects(
+        () => verifyRenderedReel({
+          reelPath: yuvj444pMp4,
+          posterPath,
+          expectedWidth: 180,
+          expectedHeight: 320,
+          expectedFps: 30,
+          expectedDurationS: 1.5,
+          ffmpegPath: 'ffmpeg',
+        }),
+        (err) => err instanceof QualityGateError && /pixel format is yuvj444p/i.test(err.message),
       );
 
       await assert.rejects(
@@ -212,10 +235,8 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
         { stdio: 'pipe' },
       );
 
-      // Extract a real poster JPEG from the same source
       makeValidPoster(posterPath);
 
-      // Encode using the exact production Stage 4 arg builder
       const encodeArgs = buildMjpegEncodeArgs({
         input: mjpegStreamPath,
         targetWidth: 180,
@@ -237,7 +258,6 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
 
       execFileSync('ffmpeg', encodeArgs, { stdio: 'pipe' });
 
-      // Mux with audio exactly like renderV2Timeline (-c:v copy -c:a aac +faststart)
       execFileSync(
         'ffmpeg',
         [
@@ -258,7 +278,6 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
         { stdio: 'pipe' },
       );
 
-      // Verify exact ffprobe stream metadata: yuv420p, TV range, BT.709 primaries/transfer/space
       const probeJson = JSON.parse(
         execFileSync('ffprobe', ['-v', 'error', '-print_format', 'json', '-show_streams', reelPath], { encoding: 'utf8' }),
       );
@@ -270,7 +289,6 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
       assert.equal(vStream.color_primaries, 'bt709');
       assert.equal(vStream.color_transfer, 'bt709');
 
-      // Verify worker probeMedia & full verifyRenderedReel pass E2E
       const probed = await probeMedia(reelPath, { ffmpegPath: 'ffmpeg' });
       assert.equal(probed.pixFmt, 'yuv420p');
 
@@ -290,7 +308,7 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
     }
   });
 
-  it('repeated deterministic QualityGateError breaks tight retry loop, preserves zero-fail checkpoint, and escalates WorkerRunner backoff up to 5 min', async () => {
+  it('deterministic QualityGateError normalizes metric jitter, preserves zero-fail checkpoint, keeps heartbeats alive during backoff, and isolates per-job backoff from sibling jobs', async () => {
     const tmp = makeTmpDir('pf-v104-loop-');
     try {
       const jobsDir = path.join(tmp, 'jobs');
@@ -302,6 +320,7 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
       const bundle = mkBundle('job_f599_det_qg');
       const client = mkMockClient(bundle, { onFail: (id, p) => failCalls.push({ id, p }) });
 
+      // 1. Numeric metric jitter (mean luma 1.23 vs 1.25) MUST still match as deterministic QualityGateError
       await assert.rejects(
         () => executeJob({
           client,
@@ -328,7 +347,8 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
           },
           renderFn: async () => {
             renderAttempts += 1;
-            throw new QualityGateError('Quality gate failed: pixel format is yuv444p (expected yuv420p or yuvj420p)');
+            const luma = renderAttempts === 1 ? '1.23' : '1.25';
+            throw new QualityGateError(`Quality gate failed: poster.jpg is solid black (mean luma ${luma})`);
           },
           sleepFn: async (ms) => { sleeps.push(ms); },
           transientDelaysMs: [5_000, 15_000, 30_000],
@@ -344,20 +364,26 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
         },
       );
 
-      // Must stop after 2 identical QualityGateErrors (1 retry), NOT burn all 5 transient retries!
       assert.equal(renderAttempts, 2);
       assert.deepEqual(sleeps, [5_000]);
-      // Zero-fail law: NEVER call /fail and NEVER delete local checkpoint
       assert.equal(failCalls.length, 0);
       assert.equal(existsSync(path.join(jobsDir, bundle.job_id, 'checkpoint.json')), true);
       assert.ok(logs.some((l) => /deterministic QualityGateError 2x/i.test(l)));
 
-      // Verify WorkerRunner escalates backoff 60s -> 120s -> 240s -> 300s (5 min cap) on repeated deterministic QG errors
+      // 2. WorkerRunner: escalates per-job deterministic backoff 60s -> 120s -> 240s -> 300s (5 min cap),
+      //    keeps sending <=30s chunked heartbeats (never flaps offline!), resists early _wake(),
+      //    and isolates from healthy sibling completion + normal resumable errors.
       const recordedBackoffs = [];
+      const sleepChunks = [];
+      let heartbeatCountDuringSleep = 0;
       let claimCount = 0;
+
       const runner = new WorkerRunner({
         client: {
-          heartbeat: async () => ({ ok: true }),
+          heartbeat: async () => {
+            if (sleepChunks.length > 0) heartbeatCountDuringSleep += 1;
+            return { ok: true };
+          },
           claim: async () => {
             claimCount += 1;
             if (claimCount > 4) {
@@ -378,8 +404,9 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
           worker_version: WORKER_VERSION,
         },
         pollMs: 2_000,
-        maxBackoffMs: 30_000,
+        maxBackoffMs: 60_000,
         deterministicMaxBackoffMs: 300_000,
+        backoffHeartbeatChunkMs: 30_000,
         readMemoryPressureFn: async () => ({ usedRatio: 0.4 }),
         executeJobFn: async () => {
           const err = new QualityGateError('Quality gate failed: solid black output');
@@ -390,17 +417,84 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
         },
         log: () => {},
       });
-      // Capture deterministic resumable backoff durations without actually waiting minutes
-      runner._sleep = async () => {
-        if (runner._resumableDelayUntil > 0) {
-          recordedBackoffs.push(runner._resumableBackoffMs);
-          runner._resumableDelayUntil = 0;
-        }
-        await new Promise((r) => setTimeout(r, 5));
-      };
 
-      await runner.run();
+      // Verify _sleepWithHeartbeats chunks at <=30s, keeps sending heartbeats, and resists early _wake()
+      const origNow = Date.now;
+      let fakeNow = 1_700_000_000_000;
+      Date.now = () => fakeNow;
+      try {
+        runner._sleep = async (ms) => {
+          sleepChunks.push(ms);
+          // Simulate an early _wake() on the very first chunk of a 120s backoff: advance only 10s
+          if (ms === 30_000 && sleepChunks.length === 3) {
+            fakeNow += 10_000;
+          } else {
+            fakeNow += ms;
+          }
+          await new Promise((r) => setTimeout(r, 1));
+        };
+
+        const origLaunch = runner._launchClaim.bind(runner);
+        runner._launchClaim = (claim) => {
+          const p = origLaunch(claim);
+          p.finally(() => {
+            const entry = runner._deterministicBackoffByJob.get(claim.job_id);
+            if (entry) recordedBackoffs.push(entry.backoffMs);
+          });
+          return p;
+        };
+
+        await runner.run();
+      } finally {
+        Date.now = origNow;
+      }
+
       assert.deepEqual(recordedBackoffs, [60_000, 120_000, 240_000, 300_000]);
+      // Every backoff sleep chunk MUST be <= 30_000ms (well below ONLINE_WINDOW_S = 90s)
+      assert.ok(sleepChunks.length >= 20, `Expected chunked <=30s sleeps across 60+120+240+300s, got ${sleepChunks.length}`);
+      assert.ok(sleepChunks.every((c) => c <= 30_000), `No sleep chunk may exceed 30s; saw max ${Math.max(...sleepChunks)}`);
+      assert.ok(heartbeatCountDuringSleep >= 10, `Expected periodic idle heartbeats during backoff, got ${heartbeatCountDuringSleep}`);
+
+      // 3. Per-job isolation: healthy sibling completion & normal resumable error MUST NOT clear or clamp job_A's 240s backoff,
+      //    and _pickPreferredJobId() MUST skip backed-off job_A in favor of ready job_B.
+      const isoRunner = new WorkerRunner({
+        client: { heartbeat: async () => ({ ok: true }), claim: async () => ({ job: null }) },
+        runtime: { jobsDir, home: tmp },
+        hostInfo: {
+          machine_id: 'm1',
+          hostname: 'h1',
+          os_platform: 'darwin',
+          arch: 'arm64',
+          cpu_count: 8,
+          ram_gb: 32,
+          worker_version: WORKER_VERSION,
+        },
+        maxConcurrentRenders: 2,
+        readMemoryPressureFn: async () => ({ usedRatio: 0.3 }),
+        executeJobFn: async ({ claim }) => {
+          if (claim.job_id === 'job_ok') return { status: 'needs_review' };
+          const err = new Error('transient lease hiccup');
+          err.isRecoverable = true;
+          throw err;
+        },
+        log: () => {},
+      });
+      const futureUntil = Date.now() + 240_000;
+      isoRunner._pendingResumeJobIds.add('job_det_a');
+      isoRunner._pendingResumeJobIds.add('job_ready_b');
+      isoRunner._deterministicBackoffByJob.set('job_det_a', { backoffMs: 240_000, delayUntil: futureUntil });
+
+      // _pickPreferredJobId MUST skip backed-off job_det_a and pick ready job_ready_b
+      assert.equal(isoRunner._pickPreferredJobId(), 'job_ready_b');
+
+      // Completing a healthy sibling job_ok MUST NOT clear job_det_a's 240s backoff
+      await isoRunner._launchClaim({ job_id: 'job_ok', lease_token: 'lt_ok' });
+      assert.deepEqual(isoRunner._deterministicBackoffByJob.get('job_det_a'), { backoffMs: 240_000, delayUntil: futureUntil });
+
+      // A normal resumable error on job_other MUST NOT clamp job_det_a's 240s backoff down to 60s
+      await isoRunner._launchClaim({ job_id: 'job_other', lease_token: 'lt_other' });
+      assert.deepEqual(isoRunner._deterministicBackoffByJob.get('job_det_a'), { backoffMs: 240_000, delayUntil: futureUntil });
+      assert.ok(isoRunner._resumableBackoffMs <= isoRunner.maxBackoffMs);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

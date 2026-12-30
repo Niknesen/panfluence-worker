@@ -52,7 +52,7 @@ export { WorkerInterruptedError };
 
 export const DEFAULT_PAUSE_DELAYS_MS = Object.freeze([60_000, 120_000, 300_000]);
 export const DEFAULT_TRANSIENT_DELAYS_MS = Object.freeze([5_000, 15_000, 30_000, 60_000, 120_000]);
-export const DEFAULT_QUALITY_GATE_BACKOFF_MS = Object.freeze([60_000, 180_000, 300_000]);
+export const DEFAULT_QUALITY_GATE_BACKOFF_MS = 60_000;
 export const MAX_DETERMINISTIC_QUALITY_GATE_RETRIES = 2;
 
 export { PAUSED_MESSAGES, WorkerPauseError, classifyProviderFailure };
@@ -1177,7 +1177,8 @@ export async function executeJob({
       }
       const isQualityGate = Boolean(err && (err.isQualityGateError || err.name === 'QualityGateError'));
       if (isQualityGate) {
-        const sig = String(err.message || 'QualityGateError').trim();
+        // Normalize numeric metrics (e.g. mean luma 1.23 vs 1.25, MAD=0.001 vs 0.002) so metric jitter doesn't defeat deterministic detection
+        const sig = String(err.message || 'QualityGateError').trim().replace(/\d+(?:\.\d+)?/g, '#');
         if (sig === lastQualityGateSig) {
           consecutiveSameQualityGate += 1;
         } else {
@@ -1191,10 +1192,7 @@ export async function executeJob({
 
       const deterministicThreshold = Math.max(2, Number(maxDeterministicQualityGateRetries) || MAX_DETERMINISTIC_QUALITY_GATE_RETRIES);
       if (isQualityGate && consecutiveSameQualityGate >= deterministicThreshold) {
-        const qgDelays = Array.isArray(qualityGateBackoffMs) && qualityGateBackoffMs.length > 0
-          ? qualityGateBackoffMs
-          : DEFAULT_QUALITY_GATE_BACKOFF_MS;
-        const retryBackoffMs = qgDelays[Math.min(consecutiveSameQualityGate - deterministicThreshold, qgDelays.length - 1)];
+        const retryBackoffMs = Math.max(50, Number(qualityGateBackoffMs) || DEFAULT_QUALITY_GATE_BACKOFF_MS);
         log(
           `Job ${jobId} hit deterministic QualityGateError ${consecutiveSameQualityGate}x at stage '${currentStage}'; preserving checkpoint (zero-fail) and backing off ${Math.round(retryBackoffMs / 1000)}s to avoid tight CPU loop. Diagnostic: ${diag}`,
         );
