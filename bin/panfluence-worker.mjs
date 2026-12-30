@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import os from 'node:os';
 import {
+  defaultEntryPath,
   getAutoStartStatus,
   installAutoStart,
   readWorkerConfig,
@@ -23,6 +24,7 @@ import {
   formatConcurrencySummary,
 } from '../src/resources.mjs';
 import { runWithBootstrapHeartbeat, WorkerRunner } from '../src/runner.mjs';
+import { AUTO_UPDATE_EXIT_CODE } from '../src/updater.mjs';
 
 function log(msg) {
   const ts = new Date().toISOString();
@@ -105,6 +107,7 @@ async function runBackgroundSetup(opts, explicitCfgPath) {
     maxRenders: opts.maxRenders,
     maxRamPct: opts.maxRamPct,
     bootstrap: opts.bootstrap,
+    autoUpdate: opts.autoUpdate,
     home,
     configPath: explicitCfgPath || null,
   });
@@ -271,6 +274,8 @@ async function main() {
     firstRenderRamUsageRatio,
     ffmpegThreads,
     backgroundService,
+    autoUpdate: opts.autoUpdate,
+    entryPath: defaultEntryPath(),
     home,
     log,
   });
@@ -281,6 +286,9 @@ async function main() {
 
   try {
     await runner.run();
+    if (runner.updateRestartRequested) {
+      process.exitCode = AUTO_UPDATE_EXIT_CODE;
+    }
   } catch (err) {
     process.stderr.write(`[panfluence-worker] Fatal: ${err.message}\n`);
     process.exitCode = 1;

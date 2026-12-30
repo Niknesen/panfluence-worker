@@ -87,11 +87,14 @@ export async function withRetry(fn, {
   throw lastErr;
 }
 
+export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+
 export class LocalWorkerClient {
-  constructor({ apiUrl, token, fetchFn = globalThis.fetch, retry = {} }) {
+  constructor({ apiUrl, token, fetchFn = globalThis.fetch, requestTimeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, retry = {} }) {
     this.apiUrl = String(apiUrl).replace(/\/+$/, '');
     this.token = String(token);
     this.fetchFn = fetchFn;
+    this.requestTimeoutMs = Math.max(100, Number(requestTimeoutMs) || DEFAULT_REQUEST_TIMEOUT_MS);
     this.retry = {
       maxAttempts: 4,
       baseDelayMs: 400,
@@ -101,20 +104,39 @@ export class LocalWorkerClient {
     };
   }
 
-  async _json(method, routePath, body = undefined, extraHeaders = {}) {
+  async _json(method, routePath, body = undefined, extraHeaders = {}, { timeoutMs = this.requestTimeoutMs } = {}) {
     const headers = {
       Authorization: `Bearer ${this.token}`,
       'User-Agent': `panfluence-worker/${WORKER_VERSION}`,
       Accept: 'application/json',
       ...extraHeaders,
     };
-    const init = { method, headers };
+    const controller = new AbortController();
+    const safeTimeoutMs = Math.max(100, Number(timeoutMs) || DEFAULT_REQUEST_TIMEOUT_MS);
+    const timer = setTimeout(() => {
+      controller.abort(new Error(`${method} ${routePath} timed out after ${safeTimeoutMs}ms`));
+    }, safeTimeoutMs);
+
+    const init = { method, headers, signal: controller.signal };
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);
     }
-    const res = await this.fetchFn(`${this.apiUrl}${routePath}`, init);
-    const text = await res.text();
+    let res;
+    let text;
+    try {
+      res = await this.fetchFn(`${this.apiUrl}${routePath}`, init);
+      text = await res.text();
+    } catch (err) {
+      if (controller.signal.aborted) {
+        const timeoutErr = new Error(`${method} ${routePath} timed out after ${safeTimeoutMs}ms`);
+        timeoutErr.code = 'ETIMEDOUT';
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      clearTimeout(timer);
+    }
     let parsed = null;
     try {
       parsed = text ? JSON.parse(text) : null;

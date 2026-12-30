@@ -18,6 +18,14 @@ import { atomicWriteFile, listResumableJobIds } from './checkpoint.mjs';
 import { DEFAULT_API_URL, DEFAULT_LEASE_TTL_S, DEFAULT_POLL_MS, redactToken } from './cli.mjs';
 import { heartbeatFilePath, jobsDir, panfluenceHome, pidFilePath, workerLogPath } from './platform.mjs';
 import {
+  AUTO_UPDATE_EXIT_CODE,
+  ensureRollbackScript,
+  lastBootMarkerPath,
+  UPDATE_CRASH_ROLLBACK_WINDOW_MS,
+  updateRollbackScriptPath,
+  updateStatePath,
+} from './updater.mjs';
+import {
   computeMaxConcurrentJobs,
   computeMaxConcurrentRenders,
   formatConcurrencySummary,
@@ -164,6 +172,7 @@ export function readWorkerConfig({ home = panfluenceHome(), filePath = null } = 
       maxRenders,
       maxRamPct,
       bootstrap: raw.bootstrap !== false,
+      autoUpdate: raw.autoUpdate !== false,
       updatedAt: raw.updatedAt || null,
     };
   } catch {
@@ -182,6 +191,7 @@ export function saveWorkerConfig(
     maxRenders = null,
     maxRamPct = null,
     bootstrap = true,
+    autoUpdate = true,
   },
   { home = panfluenceHome(), filePath = null, platform = process.platform } = {},
 ) {
@@ -229,6 +239,7 @@ export function saveWorkerConfig(
     ...(cleanMaxRenders !== null ? { maxRenders: cleanMaxRenders } : {}),
     ...(cleanMaxRamPct !== null ? { maxRamPct: cleanMaxRamPct } : {}),
     bootstrap: Boolean(bootstrap),
+    ...(autoUpdate === false ? { autoUpdate: false } : {}),
     updatedAt: new Date().toISOString(),
   };
   atomicWriteFile(target, JSON.stringify(payload, null, 2) + '\n', { mode: 0o600, platform });
@@ -293,21 +304,79 @@ export function renderRunWorkerSh({
   nodePath = process.execPath,
   entryPath = defaultEntryPath(),
   cfgPath,
+  home = path.dirname(cfgPath),
+  rollbackScript = updateRollbackScriptPath(home),
   homedir = os.homedir(),
   extraArgs = [],
 }) {
   assertNoControlChars(nodePath, 'nodePath');
   assertNoControlChars(entryPath, 'entryPath');
   assertNoControlChars(cfgPath, 'cfgPath');
+  assertNoControlChars(home, 'home');
+  assertNoControlChars(rollbackScript, 'rollbackScript');
   const fullPath = buildMacPath({ nodePath, homedir });
   const args = [entryPath, '--foreground', '--config', cfgPath, ...extraArgs];
   for (const a of args) assertNoControlChars(a, 'runner argument');
+  const crashWindowS = Math.max(1, Math.floor(UPDATE_CRASH_ROLLBACK_WINDOW_MS / 1000));
   return [
     '#!/bin/sh',
     '# Panfluence local worker background runner (auto-generated; token is read from config.json)',
     `export PATH=${quotePosixSh(fullPath)}`,
     'export PANFLUENCE_BACKGROUND_SERVICE=1',
-    `exec ${quotePosixSh(nodePath)} ${args.map(quotePosixSh).join(' ')}`,
+    `NODE_BIN=${quotePosixSh(nodePath)}`,
+    `HOME_DIR=${quotePosixSh(home)}`,
+    `ROLLBACK_SCRIPT=${quotePosixSh(rollbackScript)}`,
+    'export PANFLUENCE_SUPERVISOR_PID="$$"',
+    'PID_FILE="$HOME_DIR/worker.pid"',
+    'cleanup_pid() {',
+    '  if [ -f "$PID_FILE" ] && [ "$(cat "$PID_FILE" 2>/dev/null)" = "$$" ]; then',
+    '    rm -f "$PID_FILE" 2>/dev/null || true',
+    '  fi',
+    '}',
+    'CHILD_PID=""',
+    'STOP_REQUESTED=0',
+    'handle_stop() {',
+    '  STOP_REQUESTED=1',
+    '  if [ -n "$CHILD_PID" ]; then',
+    '    kill -TERM "$CHILD_PID" 2>/dev/null || true',
+    '  fi',
+    '}',
+    'trap handle_stop TERM INT',
+    'trap cleanup_pid EXIT',
+    'while [ "$STOP_REQUESTED" -eq 0 ]; do',
+    '  START_TS="$(date +%s 2>/dev/null || echo 0)"',
+    `  "$NODE_BIN" ${args.map(quotePosixSh).join(' ')} &`,
+    '  CHILD_PID=$!',
+    '  if [ "$STOP_REQUESTED" -eq 1 ]; then',
+    '    kill -TERM "$CHILD_PID" 2>/dev/null || true',
+    '  fi',
+    '  wait "$CHILD_PID"',
+    '  RC=$?',
+    '  if [ "$STOP_REQUESTED" -eq 1 ]; then',
+    '    wait "$CHILD_PID" 2>/dev/null || true',
+    '    exit 0',
+    '  fi',
+    '  CHILD_PID=""',
+    '  if [ "$RC" -eq 0 ]; then',
+    '    exit 0',
+    '  fi',
+    `  if [ "$RC" -eq ${AUTO_UPDATE_EXIT_CODE} ]; then`,
+    '    sleep 1',
+    '    [ "$STOP_REQUESTED" -eq 1 ] && exit 0',
+    '    continue',
+    '  fi',
+    '  END_TS="$(date +%s 2>/dev/null || echo 0)"',
+    '  ELAPSED_S=$((END_TS - START_TS))',
+    `  if [ "$ELAPSED_S" -ge 0 ] && [ "$ELAPSED_S" -lt ${crashWindowS} ] && [ -f "$ROLLBACK_SCRIPT" ] && [ -f "$HOME_DIR/update-state.json" ]; then`,
+    '    if "$NODE_BIN" "$ROLLBACK_SCRIPT" --check-crash --home "$HOME_DIR" --exit-code "$RC" --elapsed-ms "$((ELAPSED_S * 1000))"; then',
+    '      sleep 1',
+    '      [ "$STOP_REQUESTED" -eq 1 ] && exit 0',
+    '      continue',
+    '    fi',
+    '  fi',
+    '  exit "$RC"',
+    'done',
+    'exit 0',
     '',
   ].join('\n');
 }
@@ -321,7 +390,9 @@ export function renderWindowsLauncherCmd({
   entryPath = defaultEntryPath(),
   cfgPath,
   logFile,
-  stopFile = stopSentinelPath(path.dirname(cfgPath)),
+  home = path.dirname(cfgPath),
+  stopFile = stopSentinelPath(home),
+  rollbackScript = updateRollbackScriptPath(home),
   extraArgs = [],
 }) {
   const args = [entryPath, '--foreground', '--config', cfgPath, ...extraArgs]
@@ -330,16 +401,32 @@ export function renderWindowsLauncherCmd({
   const nodeEsc = escapeCmdBatch(nodePath);
   const logEsc = escapeCmdBatch(logFile);
   const stopEsc = escapeCmdBatch(stopFile);
+  const homeEsc = escapeCmdBatch(home);
+  const rollbackEsc = escapeCmdBatch(rollbackScript);
+  const updateStateEsc = escapeCmdBatch(updateStatePath(home));
   return [
     '@echo off',
     'setlocal',
     'set PANFLUENCE_BACKGROUND_SERVICE=1',
     ':loop',
     `if exist "${stopEsc}" goto :eof`,
+    `if exist "${updateStateEsc}" if exist "${rollbackEsc}" "${nodeEsc}" "${rollbackEsc}" --mark-start --home "${homeEsc}" >> "${logEsc}" 2>&1`,
     `"${nodeEsc}" ${args} >> "${logEsc}" 2>&1`,
-    'if %ERRORLEVEL% EQU 0 goto :eof',
+    'set PF_RC=%ERRORLEVEL%',
+    'if "%PF_RC%"=="0" goto :eof',
     `if exist "${stopEsc}" goto :eof`,
+    `if "%PF_RC%"=="${AUTO_UPDATE_EXIT_CODE}" goto :quick_restart`,
+    `if exist "${updateStateEsc}" if exist "${rollbackEsc}" goto :check_rollback`,
+    'goto :wait_restart',
+    ':check_rollback',
+    `"${nodeEsc}" "${rollbackEsc}" --check-crash --home "${homeEsc}" --exit-code %PF_RC% >> "${logEsc}" 2>&1`,
+    'if not errorlevel 1 goto :quick_restart',
+    ':wait_restart',
     'timeout /t 10 /nobreak >nul',
+    `if exist "${stopEsc}" goto :eof`,
+    'goto :loop',
+    ':quick_restart',
+    'timeout /t 1 /nobreak >nul',
     `if exist "${stopEsc}" goto :eof`,
     'goto :loop',
     '',
@@ -581,14 +668,16 @@ function stopPidDaemon(home) {
   return Boolean(pid);
 }
 
-function spawnDetachedLinuxDaemon({ nodePath, entryPath, cfgPath, extraArgs, home, logFile, spawnFn = spawn }) {
+function spawnDetachedLinuxDaemon({ nodePath, entryPath, runWorkerSh = null, cfgPath, extraArgs, home, logFile, spawnFn = spawn }) {
   stopPidDaemon(home);
   mkdirSync(path.dirname(logFile), { recursive: true });
   const fd = openSync(logFile, 'a');
   try {
+    const spawnCmd = runWorkerSh ? '/bin/sh' : nodePath;
+    const spawnArgs = runWorkerSh ? [runWorkerSh] : [entryPath, '--foreground', '--config', cfgPath, ...extraArgs];
     const child = spawnFn(
-      nodePath,
-      [entryPath, '--foreground', '--config', cfgPath, ...extraArgs],
+      spawnCmd,
+      spawnArgs,
       {
         detached: true,
         stdio: ['ignore', fd, fd],
@@ -659,6 +748,7 @@ export async function installAutoStart({
   maxRenders = null,
   maxRamPct = null,
   bootstrap = true,
+  autoUpdate = true,
   home = panfluenceHome(),
   configPath = null,
   homedir = os.homedir(),
@@ -674,7 +764,7 @@ export async function installAutoStart({
   uid = getUidString(),
 } = {}) {
   const saved = saveWorkerConfig(
-    { token, apiUrl, machineName, pollMs, leaseTtlS, maxJobs, maxRenders, maxRamPct, bootstrap },
+    { token, apiUrl, machineName, pollMs, leaseTtlS, maxJobs, maxRenders, maxRamPct, bootstrap, autoUpdate },
     { home, filePath: configPath, platform },
   );
   const logFile = workerLogPath(home);
@@ -690,6 +780,8 @@ export async function installAutoStart({
 
   const extraArgs = [];
   if (bootstrap === false) extraArgs.push('--no-bootstrap');
+  if (autoUpdate === false) extraArgs.push('--no-auto-update');
+  const rollbackScript = ensureRollbackScript({ home, platform });
   if (saved.config.maxJobs !== undefined) extraArgs.push(`--max-jobs=${saved.config.maxJobs}`);
   if (saved.config.maxRenders !== undefined) extraArgs.push(`--max-renders=${saved.config.maxRenders}`);
   if (saved.config.maxRamPct !== undefined) extraArgs.push(`--max-ram-pct=${saved.config.maxRamPct}`);
@@ -700,6 +792,8 @@ export async function installAutoStart({
       nodePath,
       entryPath: resolvedEntry,
       cfgPath: saved.path,
+      home,
+      rollbackScript,
       homedir,
       extraArgs,
     });
@@ -794,7 +888,7 @@ export async function installAutoStart({
     const stopFile = stopSentinelPath(home);
     atomicWriteFile(
       cmdPath,
-      renderWindowsLauncherCmd({ nodePath, entryPath: resolvedEntry, cfgPath: saved.path, logFile, stopFile, extraArgs }),
+      renderWindowsLauncherCmd({ nodePath, entryPath: resolvedEntry, cfgPath: saved.path, logFile, home, stopFile, rollbackScript, extraArgs }),
       { platform },
     );
     atomicWriteFile(vbsPath, renderWindowsLauncherVbs({ cmdPath }), { platform });
@@ -897,6 +991,8 @@ export async function installAutoStart({
     nodePath,
     entryPath: resolvedEntry,
     cfgPath: saved.path,
+    home,
+    rollbackScript,
     homedir,
     extraArgs,
   });
@@ -933,6 +1029,7 @@ export async function installAutoStart({
       pid = spawnDetachedLinuxDaemon({
         nodePath,
         entryPath: resolvedEntry,
+        runWorkerSh: shPath,
         cfgPath: saved.path,
         extraArgs,
         home,
@@ -1062,6 +1159,7 @@ export async function restartAutoStart({
     maxRenders: cfg.maxRenders,
     maxRamPct: cfg.maxRamPct,
     bootstrap: cfg.bootstrap,
+    autoUpdate: cfg.autoUpdate,
     home,
     configPath,
     homedir,
@@ -1146,7 +1244,7 @@ export async function uninstallAutoStart({
     } catch {}
   }
 
-  for (const extra of [heartbeatFilePath(home), pidFilePath(home)]) {
+  for (const extra of [heartbeatFilePath(home), pidFilePath(home), updateRollbackScriptPath(home), updateStatePath(home), lastBootMarkerPath(home)]) {
     if (existsSync(extra)) {
       rmSync(extra, { force: true });
     }

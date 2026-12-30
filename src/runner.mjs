@@ -9,6 +9,14 @@ import { getAiAuthHealthSnapshot } from './director.mjs';
 import { executeJob, isResumableJobError, WorkerInterruptedError } from './pipeline.mjs';
 import { heartbeatFilePath, panfluenceHome, pidFilePath } from './platform.mjs';
 import {
+  DEFAULT_UPDATE_CHECK_INTERVAL_MS,
+  DEFAULT_UPDATE_RETRY_COOLDOWN_MS,
+  defaultUpdateUrlForVersion,
+  markUpdateVerified,
+  performSelfUpdate,
+  shouldAttemptAutoUpdate,
+} from './updater.mjs';
+import {
   canClaimJobSlot,
   computeFfmpegThreads,
   computeMaxConcurrentJobs,
@@ -24,6 +32,8 @@ import {
 export const DEFAULT_BOOTSTRAP_HEARTBEAT_MS = 30_000;
 export const DEFAULT_DETERMINISTIC_MAX_BACKOFF_MS = 300_000;
 export const DEFAULT_BACKOFF_HEARTBEAT_CHUNK_MS = 30_000;
+export const DEFAULT_WAKE_WATCH_INTERVAL_MS = 15_000;
+export const DEFAULT_WAKE_JUMP_THRESHOLD_MS = 20_000;
 
 /**
  * Keeps the worker showing Online in Panfluence during long first-time runtime bootstrap
@@ -157,6 +167,16 @@ export class WorkerRunner {
     backgroundService = process.env.PANFLUENCE_BACKGROUND_SERVICE === '1',
     home = null,
     ffmpegThreads = null,
+    autoUpdate = true,
+    entryPath = null,
+    updateCheckIntervalMs = DEFAULT_UPDATE_CHECK_INTERVAL_MS,
+    updateRetryCooldownMs = DEFAULT_UPDATE_RETRY_COOLDOWN_MS,
+    wakeWatchIntervalMs = DEFAULT_WAKE_WATCH_INTERVAL_MS,
+    wakeJumpThresholdMs = DEFAULT_WAKE_JUMP_THRESHOLD_MS,
+    nowFn = () => Date.now(),
+    performSelfUpdateFn = performSelfUpdate,
+    markUpdateVerifiedFn = markUpdateVerified,
+    env = process.env,
     readMemoryPressureFn = readMemoryPressure,
     executeJobFn = executeJob,
     log = () => {},
@@ -192,11 +212,32 @@ export class WorkerRunner {
     this.backgroundService = Boolean(backgroundService);
     this.home = home || runtime?.home || panfluenceHome();
     this.ffmpegThreads = ffmpegThreads || computeFfmpegThreads(hostInfo?.cpu_count || undefined);
+    this.autoUpdate = Boolean(autoUpdate);
+    this.entryPath = entryPath;
+    this.updateCheckIntervalMs = Math.max(50, Number(updateCheckIntervalMs) || DEFAULT_UPDATE_CHECK_INTERVAL_MS);
+    this.updateRetryCooldownMs = Math.max(0, Number(updateRetryCooldownMs) || 0);
+    this.wakeWatchIntervalMs = Math.max(25, Number(wakeWatchIntervalMs) || DEFAULT_WAKE_WATCH_INTERVAL_MS);
+    this.wakeJumpThresholdMs = Math.max(25, Number(wakeJumpThresholdMs) || DEFAULT_WAKE_JUMP_THRESHOLD_MS);
+    this.nowFn = nowFn;
+    this.performSelfUpdateFn = performSelfUpdateFn;
+    this.markUpdateVerifiedFn = markUpdateVerifiedFn;
+    this.env = env;
     this.readMemoryPressureFn = readMemoryPressureFn;
     this.executeJobFn = executeJobFn;
     this.log = log;
 
     this.stopping = false;
+    this.updateRestartRequested = false;
+    this._updateVerified = false;
+    this._pendingUpdate = null;
+    this._updating = false;
+    this._updateCooldownUntil = 0;
+    this._loggedPendingUpdateVersion = null;
+    this._loggedRollbackSkipVersion = null;
+    this._wakeTimer = null;
+    this._lastWakeTickAt = 0;
+    this._wakeReconnectNeeded = false;
+    this._lastUpdateCheckAt = 0;
     this._sleepResolve = null;
     this._sleepTimer = null;
     this._heartbeatTimer = null;
@@ -263,7 +304,15 @@ export class WorkerRunner {
     if (this.once || !this.home) return;
     try {
       mkdirSync(this.home, { recursive: true });
-      writeFileSync(pidFilePath(this.home), `${process.pid}\n`, 'utf8');
+      const supPidRaw = String(this.env?.PANFLUENCE_SUPERVISOR_PID ?? '').trim();
+      const supPid = /^\d+$/.test(supPidRaw) ? supPidRaw : null;
+      const p = pidFilePath(this.home);
+      if (supPid) {
+        // Supervised by run-worker.sh: preserve the supervisor PID across child respawns.
+        writeFileSync(p, `${supPid}\n`, 'utf8');
+        return;
+      }
+      writeFileSync(p, `${process.pid}\n`, 'utf8');
     } catch {
       // non-fatal
     }
@@ -272,6 +321,11 @@ export class WorkerRunner {
   _cleanupPidFile() {
     if (this.once || !this.home) return;
     try {
+      const supPidRaw = String(this.env?.PANFLUENCE_SUPERVISOR_PID ?? '').trim();
+      if (/^\d+$/.test(supPidRaw)) {
+        // Owned by run-worker.sh supervisor; never delete across exit(75)/rollback respawns.
+        return;
+      }
       const p = pidFilePath(this.home);
       if (existsSync(p) && readFileSync(p, 'utf8').trim() === String(process.pid)) {
         rmSync(p, { force: true });
@@ -337,9 +391,97 @@ export class WorkerRunner {
     }
   }
 
+  _observeHeartbeatUpdate(res) {
+    if (!res || typeof res !== 'object' || !res.latest_worker_version) return;
+    if (this._updating || this.stopping) return;
+    const currentVersion = this.hostInfo?.worker_version;
+    const check = shouldAttemptAutoUpdate({
+      enabled: this.autoUpdate,
+      once: this.once,
+      dryRun: this.dryRun,
+      home: this.home,
+      entryPath: this.entryPath,
+      currentVersion,
+      latestVersion: res.latest_worker_version,
+      activeJobCount: 0,
+      env: this.env,
+    });
+    if (!check.allowed) {
+      if (check.reason === 'previously_rolled_back' && this._loggedRollbackSkipVersion !== res.latest_worker_version) {
+        this._loggedRollbackSkipVersion = res.latest_worker_version;
+        this.log(`Skipping auto-update to v${res.latest_worker_version} (previously rolled back after startup crash).`);
+      }
+      return;
+    }
+    if (this.nowFn() < this._updateCooldownUntil) return;
+    const targetVersion = check.targetVersion;
+    const updateUrl = typeof res.worker_update_url === 'string' && res.worker_update_url.trim()
+      ? res.worker_update_url.trim()
+      : defaultUpdateUrlForVersion(targetVersion);
+    const rawSha = res.worker_update_sha256;
+    const expectedSha256 = (rawSha === undefined || rawSha === null || rawSha === '')
+      ? null
+      : (typeof rawSha === 'string' ? rawSha.trim() : rawSha);
+    this._pendingUpdate = { version: targetVersion, url: updateUrl, sha256: expectedSha256 };
+    if (this._loggedPendingUpdateVersion !== targetVersion) {
+      this._loggedPendingUpdateVersion = targetVersion;
+      if (this._activeJobs.size > 0) {
+        this.log(`Update v${targetVersion} available — waiting for ${this._activeJobs.size} active job(s) to finish before updating.`);
+      } else {
+        this.log(`Update v${targetVersion} available — preparing idle self-update.`);
+      }
+    }
+    if (this._activeJobs.size === 0) {
+      this._wake();
+    }
+  }
+
+  async _applyPendingUpdate() {
+    if (!this._pendingUpdate || this._updating || this.stopping) return false;
+    // STRICT IDLE-ONLY GUARD: never swap while any job or lease is active.
+    if (this._activeJobs.size > 0) return false;
+    const pending = this._pendingUpdate;
+    this._updating = true;
+    try {
+      await this.performSelfUpdateFn({
+        home: this.home,
+        currentVersion: this.hostInfo?.worker_version,
+        targetVersion: pending.version,
+        updateUrl: pending.url,
+        expectedSha256: pending.sha256,
+        activeJobCount: this._activeJobs.size,
+        log: this.log,
+      });
+      this._pendingUpdate = null;
+      return true;
+    } catch (err) {
+      this.log(`Auto-update to v${pending.version} failed (will retry later): ${err?.message || String(err)}`);
+      this._pendingUpdate = null;
+      this._loggedPendingUpdateVersion = null;
+      this._updateCooldownUntil = this.nowFn() + this.updateRetryCooldownMs;
+      return false;
+    } finally {
+      this._updating = false;
+    }
+  }
+
   async _sendHeartbeat(active = null, { retry = true, memoryPressure = null } = {}) {
     const res = await this.client.heartbeat(this._heartbeatPayload(active, memoryPressure), { retry });
     this._recordHeartbeatFile(memoryPressure);
+    this._lastUpdateCheckAt = this.nowFn();
+    if (!this._updateVerified) {
+      this._updateVerified = true;
+      try {
+        this.markUpdateVerifiedFn({
+          home: this.home,
+          currentVersion: this.hostInfo?.worker_version,
+          log: this.log,
+        });
+      } catch {}
+    }
+    try {
+      this._observeHeartbeatUpdate(res);
+    } catch {}
     return res;
   }
 
@@ -379,6 +521,42 @@ export class WorkerRunner {
     }
   }
 
+  _startWakeWatcher() {
+    if (this.once || this._wakeTimer) return;
+    this._lastWakeTickAt = this.nowFn();
+    this._wakeTimer = setInterval(() => {
+      const now = this.nowFn();
+      const gap = now - this._lastWakeTickAt;
+      this._lastWakeTickAt = now;
+      if (gap >= this.wakeWatchIntervalMs + this.wakeJumpThresholdMs) {
+        const sleptSec = Math.max(1, Math.round(gap / 1000));
+        this.log(`Detected system wake after ~${sleptSec}s sleep — reconnecting immediately and re-checking for updates.`);
+        this._wakeReconnectNeeded = true;
+        this._updateCooldownUntil = 0;
+        this._wake();
+      } else if (
+        this._activeJobs.size === 0
+        && !this._pendingUpdate
+        && this._lastUpdateCheckAt > 0
+        && (now - this._lastUpdateCheckAt) >= this.updateCheckIntervalMs
+      ) {
+        // Periodic 10-minute idle update check wakeup
+        this._wakeReconnectNeeded = true;
+        this._wake();
+      }
+    }, this.wakeWatchIntervalMs);
+    if (typeof this._wakeTimer.unref === 'function') {
+      this._wakeTimer.unref();
+    }
+  }
+
+  _stopWakeWatcher() {
+    if (this._wakeTimer) {
+      clearInterval(this._wakeTimer);
+      this._wakeTimer = null;
+    }
+  }
+
   _isJobDeterministicBackedOff(jobId, now = Date.now()) {
     const entry = this._deterministicBackoffByJob.get(jobId);
     return Boolean(entry && entry.delayUntil > now);
@@ -409,13 +587,13 @@ export class WorkerRunner {
     const hbIntervalMs = Math.min(this.backoffHeartbeatChunkMs, Math.max(5_000, Math.floor((this.leaseTtlS * 1000) / 3)));
     const jitterTolMs = Math.min(50, Math.floor(hbIntervalMs / 4));
     let nextHeartbeatAt = Date.now() + hbIntervalMs;
-    while (!this.stopping && !this._fatalErr) {
+    while (!this.stopping && !this._fatalErr && !(this._pendingUpdate && this._activeJobs.size === 0)) {
       const now = Date.now();
       const remaining = untilMs - now;
       if (remaining <= 0) break;
       const untilHb = Math.max(1, nextHeartbeatAt - now);
       await this._sleep(Math.min(remaining, untilHb));
-      if (this.stopping || this._fatalErr) break;
+      if (this.stopping || this._fatalErr || (this._pendingUpdate && this._activeJobs.size === 0)) break;
       const after = Date.now();
       if (untilMs > after && after >= nextHeartbeatAt - jitterTolMs) {
         nextHeartbeatAt = after + hbIntervalMs;
@@ -540,7 +718,9 @@ export class WorkerRunner {
 
   async run() {
     let backoffMs = this.pollMs;
+    let hadTransientError = false;
     this._writePidFile();
+    this._startWakeWatcher();
 
     try {
       const startupResumable = listResumableJobIds(this.runtime?.jobsDir);
@@ -555,15 +735,59 @@ export class WorkerRunner {
         if (err instanceof WorkerApiError && err.fatal) {
           throw err;
         }
+        hadTransientError = true;
         this.log(`Initial heartbeat failed (will retry): ${err.message}`);
       }
 
       while (!this.stopping) {
         if (this._fatalErr) break;
         try {
+          if (this._wakeReconnectNeeded || hadTransientError) {
+            const wasWake = this._wakeReconnectNeeded;
+            this._wakeReconnectNeeded = false;
+            if (wasWake) {
+              backoffMs = this.pollMs;
+            }
+            const wakeMem = await this.readMemoryPressureFn().catch(() => null);
+            try {
+              await this._sendHeartbeat(this._currentActiveClaim(), { retry: false, memoryPressure: wakeMem });
+              if (hadTransientError) {
+                this.log('Connection restored — worker is back online.');
+                hadTransientError = false;
+                backoffMs = this.pollMs;
+              }
+            } catch (hbErr) {
+              if (hbErr instanceof WorkerApiError && hbErr.fatal) {
+                throw hbErr;
+              }
+              hadTransientError = true;
+              this.log(`Reconnect heartbeat failed (will retry in ${backoffMs}ms): ${hbErr.message}`);
+              if (this.once) throw hbErr;
+              await this._sleep(backoffMs);
+              backoffMs = Math.min(this.maxBackoffMs, Math.round(backoffMs * 2));
+              continue;
+            }
+          }
+
+          if (this._pendingUpdate && !this._updating) {
+            if (this._activeJobs.size === 0) {
+              const applied = await this._applyPendingUpdate();
+              if (applied) {
+                this.updateRestartRequested = true;
+                this.stopping = true;
+                break;
+              }
+            } else {
+              // Pause claiming new jobs while draining in-flight job(s) before swapping.
+              await this._sleep(this.pollMs);
+              continue;
+            }
+          }
+
           if (this._resumableDelayUntil > Date.now()) {
             await this._sleepWithHeartbeats(this._resumableDelayUntil);
             if (this.stopping || this._fatalErr) break;
+            if (this._pendingUpdate && !this._updating) continue;
           }
 
           const mem = await this.readMemoryPressureFn().catch(() => null);
@@ -593,6 +817,10 @@ export class WorkerRunner {
             continue;
           }
 
+          if (this._pendingUpdate && !this._updating) {
+            continue;
+          }
+
           const preferredJobId = this._pickPreferredJobId();
           const claimPayload = {
             lease_ttl_s: this.leaseTtlS,
@@ -606,6 +834,7 @@ export class WorkerRunner {
           if (!claim) {
             if (this.once) break;
             await this._sendHeartbeat(this._currentActiveClaim(), { retry: false, memoryPressure: mem }).catch(() => {});
+            if (this._pendingUpdate && !this._updating) continue;
             await this._sleep(backoffMs);
             backoffMs = Math.min(this.maxBackoffMs, Math.round(backoffMs * 1.5));
             continue;
@@ -632,6 +861,7 @@ export class WorkerRunner {
             try { this._abortController.abort(); } catch {}
             break;
           }
+          hadTransientError = true;
           this.log(`Worker loop error (backing off ${backoffMs}ms): ${err.message}`);
           if (this.once) throw err;
           await this._sleep(backoffMs);
@@ -652,6 +882,7 @@ export class WorkerRunner {
       try { this._abortController.abort(); } catch {}
       try { this.voiceMutex.destroy(); } catch {}
       try { this.renderSemaphore.destroy(); } catch {}
+      this._stopWakeWatcher();
       this._stopLeaseHeartbeat();
       this._cleanupPidFile();
     }

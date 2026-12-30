@@ -7,7 +7,7 @@ import {
   MIN_RAM_PCT,
 } from './resources.mjs';
 
-export const WORKER_VERSION = '1.0.10';
+export const WORKER_VERSION = '1.1.0';
 export const DEFAULT_API_URL = 'https://panfluence.com';
 export const DEFAULT_POLL_MS = 5000;
 export const DEFAULT_MAX_BACKOFF_MS = 60000;
@@ -52,6 +52,7 @@ export function usageText() {
     `  --lease-ttl=<SEC>     Requested job lease TTL in seconds (default: ${DEFAULT_LEASE_TTL_S})`,
     '  --once                Run at most one claim/execute cycle in foreground and exit',
     '  --no-bootstrap        Skip auto-installing ffmpeg-static / playwright / kokoro-js into ~/.panfluence',
+    '  --no-auto-update      Disable automatic idle self-updates (or env PANFLUENCE_AUTO_UPDATE=0)',
     '  --dry-run             Run local authoring/render in deterministic dry-run mode (for testing)',
     '  --help, -h            Show this help message',
     '  --version, -v         Print version',
@@ -89,6 +90,7 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env, { con
     maxRamPct: envMaxRamPct !== null ? envMaxRamPct : (Number.isInteger(savedMaxRamPct) ? savedMaxRamPct : null),
     once: false,
     bootstrap: saved.bootstrap !== false,
+    autoUpdate: !['0', 'false', 'off', 'no'].includes(String(env.PANFLUENCE_AUTO_UPDATE ?? '').trim().toLowerCase()) && saved.autoUpdate !== false,
     dryRun: false,
     foreground: false,
     install: false,
@@ -110,6 +112,8 @@ export function parseArgs(argv = process.argv.slice(2), env = process.env, { con
       opts.once = true;
     } else if (arg === '--no-bootstrap') {
       opts.bootstrap = false;
+    } else if (arg === '--no-auto-update') {
+      opts.autoUpdate = false;
     } else if (arg === '--dry-run') {
       opts.dryRun = true;
     } else if (arg === '--foreground') {
