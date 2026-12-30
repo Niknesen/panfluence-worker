@@ -345,13 +345,13 @@ export class WorkerRunner {
         signal.removeEventListener('abort', onAbort);
         resolve();
       }, waitMs);
-      if (typeof timer.unref === 'function') timer.unref();
       signal.addEventListener('abort', onAbort, { once: true });
     });
   }
 
   async _sleepWithHeartbeats(untilMs) {
     const hbIntervalMs = Math.min(this.backoffHeartbeatChunkMs, Math.max(5_000, Math.floor((this.leaseTtlS * 1000) / 3)));
+    const jitterTolMs = Math.min(50, Math.floor(hbIntervalMs / 4));
     let nextHeartbeatAt = Date.now() + hbIntervalMs;
     while (!this.stopping && !this._fatalErr) {
       const now = Date.now();
@@ -361,7 +361,7 @@ export class WorkerRunner {
       await this._sleep(Math.min(remaining, untilHb));
       if (this.stopping || this._fatalErr) break;
       const after = Date.now();
-      if (untilMs > after && after >= nextHeartbeatAt - 50) {
+      if (untilMs > after && after >= nextHeartbeatAt - jitterTolMs) {
         nextHeartbeatAt = after + hbIntervalMs;
         if (this._activeJobs.size === 0) {
           const mem = await this.readMemoryPressureFn().catch(() => null);
@@ -398,6 +398,9 @@ export class WorkerRunner {
           this.log(`Job ${claim.job_id} cooling down ${waitS}s after repeated deterministic QualityGateError (lease heartbeat active).`);
           await this._abortableWaitUntil(detEntry.delayUntil);
         }
+        if (this.stopping || this._fatalErr) {
+          throw new WorkerInterruptedError('Worker stopping; skipping job retry after cooldown');
+        }
         await this.executeJobFn({
           client: this.client,
           claim,
@@ -423,6 +426,7 @@ export class WorkerRunner {
           if (jobErr instanceof WorkerApiError && jobErr.fatal) {
             if (!this._fatalErr) this._fatalErr = jobErr;
             this.stopping = true;
+            try { this._abortController.abort(); } catch {}
             return;
           }
           this._pendingResumeJobIds.add(claim.job_id);
@@ -562,6 +566,8 @@ export class WorkerRunner {
         } catch (err) {
           if (err instanceof WorkerApiError && err.fatal) {
             this.log(`Fatal auth error: ${err.message}`);
+            this.stopping = true;
+            try { this._abortController.abort(); } catch {}
             throw err;
           }
           this.log(`Worker loop error (backing off ${backoffMs}ms): ${err.message}`);
@@ -581,6 +587,7 @@ export class WorkerRunner {
         throw err;
       }
     } finally {
+      try { this._abortController.abort(); } catch {}
       this._stopLeaseHeartbeat();
       this._cleanupPidFile();
     }

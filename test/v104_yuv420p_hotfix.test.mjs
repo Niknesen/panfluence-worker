@@ -5,6 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { WORKER_VERSION } from '../src/cli.mjs';
+import { WorkerApiError } from '../src/client.mjs';
+import { pidFilePath } from '../src/platform.mjs';
 import {
   DEFAULT_QUALITY_GATE_BACKOFF_MS,
   executeJob,
@@ -590,12 +592,142 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
       releaseDetA();
       await runTask;
 
-      // Terminal failure MUST clean up _deterministicBackoffByJob and _pendingResumeJobIds
-      concRunner._pendingResumeJobIds.add('job_terminal');
-      concRunner._deterministicBackoffByJob.set('job_terminal', { backoffMs: 120_000, delayUntil: Date.now() - 1 });
-      await concRunner._launchClaim({ job_id: 'job_terminal', lease_token: 'lt_term' });
-      assert.equal(concRunner._deterministicBackoffByJob.has('job_terminal'), false);
-      assert.equal(concRunner._pendingResumeJobIds.has('job_terminal'), false);
+      // Terminal failure MUST clean up _deterministicBackoffByJob and _pendingResumeJobIds (on an active runner)
+      const termRunner = new WorkerRunner({
+        client: { heartbeat: async () => ({ ok: true }), claim: async () => ({ job: null }) },
+        runtime: { jobsDir, home: tmp },
+        hostInfo: {
+          machine_id: 'm1',
+          hostname: 'h1',
+          os_platform: 'darwin',
+          arch: 'arm64',
+          cpu_count: 8,
+          ram_gb: 16,
+          worker_version: WORKER_VERSION,
+        },
+        readMemoryPressureFn: async () => ({ usedRatio: 0.3 }),
+        executeJobFn: async () => {
+          throw new Error('HTTP 422 policy_rejected');
+        },
+        log: () => {},
+      });
+      termRunner._pendingResumeJobIds.add('job_terminal');
+      termRunner._deterministicBackoffByJob.set('job_terminal', { backoffMs: 120_000, delayUntil: Date.now() - 1 });
+      await termRunner._launchClaim({ job_id: 'job_terminal', lease_token: 'lt_term' });
+      assert.equal(termRunner._deterministicBackoffByJob.has('job_terminal'), false);
+      assert.equal(termRunner._pendingResumeJobIds.has('job_terminal'), false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('real (unmocked) _abortableWaitUntil aborts immediately on stop() AND on sibling fatal 401 auth error without leaking worker.pid', async () => {
+    const tmp = makeTmpDir('pf-v104-realabort-');
+    try {
+      const jobsDir = path.join(tmp, 'jobs');
+
+      // (a) stop() aborts an active 240s real _abortableWaitUntil cooldown immediately and removes worker.pid
+      let stopClaims = 0;
+      let stopExecStarted = false;
+      const stopHome = path.join(tmp, 'home_stop');
+      const stopRunner = new WorkerRunner({
+        client: {
+          heartbeat: async () => ({ ok: true }),
+          claim: async () => {
+            stopClaims += 1;
+            if (stopClaims === 1) {
+              return { job: { job_id: 'job_cool_stop', lease_token: 'lt_cs' } };
+            }
+            return { job: null };
+          },
+        },
+        runtime: { jobsDir, home: stopHome },
+        home: stopHome,
+        hostInfo: {
+          machine_id: 'm1',
+          hostname: 'h1',
+          os_platform: 'darwin',
+          arch: 'arm64',
+          cpu_count: 8,
+          ram_gb: 16,
+          worker_version: WORKER_VERSION,
+        },
+        pollMs: 20,
+        readMemoryPressureFn: async () => ({ usedRatio: 0.3 }),
+        executeJobFn: async () => {
+          stopExecStarted = true;
+          return { status: 'needs_review' };
+        },
+        log: () => {},
+      });
+      stopRunner._deterministicBackoffByJob.set('job_cool_stop', {
+        backoffMs: 240_000,
+        delayUntil: Date.now() + 240_000,
+      });
+
+      const t0 = Date.now();
+      const stopRunPromise = stopRunner.run();
+      // Wait briefly for job_cool_stop to enter real _abortableWaitUntil, then stop()
+      await new Promise((r) => setTimeout(r, 60));
+      assert.equal(stopRunner._activeJobs.has('job_cool_stop'), true);
+      stopRunner.stop('SIGTERM');
+      await stopRunPromise;
+      assert.ok(Date.now() - t0 < 2_000, 'stop() must abort 240s real cooldown immediately');
+      assert.equal(stopExecStarted, false, 'executeJobFn must NOT start after stop() aborts cooldown');
+      assert.equal(existsSync(pidFilePath(stopHome)), false, 'worker.pid must be cleaned up after stop()');
+
+      // (b) Sibling fatal 401 auth error aborts active 240s real _abortableWaitUntil immediately,
+      //     rejects run() with the fatal WorkerApiError, does NOT start cooled-down job, and removes worker.pid
+      let fatalClaims = 0;
+      let detExecStarted = false;
+      const fatalHome = path.join(tmp, 'home_fatal');
+      const fatalRunner = new WorkerRunner({
+        client: {
+          heartbeat: async () => ({ ok: true }),
+          claim: async () => {
+            fatalClaims += 1;
+            if (fatalClaims === 1) return { job: { job_id: 'job_det_cool', lease_token: 'lt_dc' } };
+            if (fatalClaims === 2) return { job: { job_id: 'job_auth_fail', lease_token: 'lt_af' } };
+            return { job: null };
+          },
+        },
+        runtime: { jobsDir, home: fatalHome },
+        home: fatalHome,
+        hostInfo: {
+          machine_id: 'm1',
+          hostname: 'h1',
+          os_platform: 'darwin',
+          arch: 'arm64',
+          cpu_count: 8,
+          ram_gb: 32,
+          worker_version: WORKER_VERSION,
+        },
+        pollMs: 20,
+        maxConcurrentRenders: 2,
+        readMemoryPressureFn: async () => ({ usedRatio: 0.3 }),
+        executeJobFn: async ({ claim }) => {
+          if (claim.job_id === 'job_det_cool') {
+            detExecStarted = true;
+            return { status: 'needs_review' };
+          }
+          await new Promise((r) => setTimeout(r, 40));
+          throw new WorkerApiError('Worker token expired', { status: 401, fatal: true });
+        },
+        log: () => {},
+      });
+      fatalRunner._deterministicBackoffByJob.set('job_det_cool', {
+        backoffMs: 240_000,
+        delayUntil: Date.now() + 240_000,
+      });
+
+      const t1 = Date.now();
+      await assert.rejects(
+        () => fatalRunner.run(),
+        (err) => err instanceof WorkerApiError && err.fatal === true && err.status === 401,
+      );
+      assert.ok(Date.now() - t1 < 2_000, 'Sibling fatal 401 must abort 240s real cooldown immediately');
+      assert.equal(detExecStarted, false, 'Cooled-down job must NOT start executeJobFn after fatal auth error');
+      assert.equal(existsSync(pidFilePath(fatalHome)), false, 'worker.pid must be cleaned up after fatal auth error');
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
