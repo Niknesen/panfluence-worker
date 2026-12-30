@@ -1,10 +1,11 @@
-import { existsSync, openSync, readFileSync, readSync, closeSync, statSync, statfsSync } from 'node:fs';
+import { existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, closeSync, statSync, statfsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { atomicWriteFile } from './checkpoint.mjs';
 import { WORKER_VERSION } from './cli.mjs';
 import { getAiAuthHealthSnapshot } from './director.mjs';
-import { controlStatePath, workerLogPath } from './platform.mjs';
+import { controlStatePath, isPathInsideRoot, jobsDir as defaultJobsDir, workerLogPath } from './platform.mjs';
+import { readUpdateState } from './updater.mjs';
 
 export const REMOTE_CONTROL_ACTIONS = Object.freeze(new Set([
   'abort_job',
@@ -14,7 +15,14 @@ export const REMOTE_CONTROL_ACTIONS = Object.freeze(new Set([
   'resume_claims',
   'clear_job_checkpoint',
   'fetch_diagnostics',
+  'prune_cache',
 ]));
+
+export const DEFAULT_PRUNE_MAX_AGE_HOURS = 6;
+export const MIN_PRUNE_MAX_AGE_HOURS = 1;
+export const MAX_PRUNE_MAX_AGE_HOURS = 168;
+export const MAX_TELEMETRY_ERROR_CHARS = 200;
+export const MAX_TELEMETRY_RENDERER_CHARS = 120;
 
 export const SAFE_JOB_ID_RE = /^(?:[0-9a-f]{8,64}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
 export const MAX_DIAGNOSTICS_BYTES = 16 * 1024;
@@ -261,4 +269,241 @@ export function collectDiagnostics({
     encodedLen = Buffer.byteLength(JSON.stringify(payload), 'utf8');
   }
   return payload;
+}
+
+
+/**
+ * Scrub secrets AND local filesystem paths from compact heartbeat telemetry strings,
+ * collapsing newlines and bounding length strictly to `maxChars`.
+ */
+export function scrubTelemetryText(raw, maxChars = MAX_TELEMETRY_ERROR_CHARS) {
+  if (raw === null || raw === undefined) return null;
+  let text = scrubDiagnosticsText(String(raw));
+  if (!text) return null;
+  // Strip local home/filesystem paths (POSIX & Windows) so zero local usernames/paths leak
+  text = text.replace(/(?:\/Users\/|\/home\/|\/private\/var\/|\/tmp\/|\/var\/folders\/)[^\s"',;)]+/gi, '[PATH]');
+  text = text.replace(/[A-Za-z]:\\(?:Users|Windows|ProgramData|Temp)\\[^\s"',;)]+/gi, '[PATH]');
+  text = text.replace(/[\r\n\x00\t]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!text) return null;
+  const cap = Math.max(16, Number(maxChars) || MAX_TELEMETRY_ERROR_CHARS);
+  return text.length > cap ? text.slice(0, cap - 1) + '…' : text;
+}
+
+/**
+ * Build the compact, zero-secret `render_telemetry` heartbeat object with ONLY safe keys:
+ *   frame, total_frames, ms_per_frame, gpu_renderer, hw_encoder,
+ *   disk_free_mb, last_error_summary, last_failed_version.
+ */
+export function buildRenderTelemetry({
+  home = null,
+  frame = null,
+  totalFrames = null,
+  msPerFrame = null,
+  gpuRenderer = null,
+  hwEncoder = null,
+  lastErrorSummary = null,
+  lastFailedVersion = undefined,
+} = {}) {
+  let diskFreeMb = null;
+  if (home && existsSync(home)) {
+    try {
+      const sfs = statfsSync(home);
+      const bsize = Number(sfs.bsize || 0);
+      const bavail = Number(sfs.bavail ?? sfs.bfree ?? 0);
+      if (bsize > 0 && Number.isFinite(bavail)) {
+        diskFreeMb = Math.max(0, Math.round((bavail * bsize) / (1024 * 1024)));
+      }
+    } catch {}
+  }
+
+  let resolvedFailedVersion = lastFailedVersion;
+  if (resolvedFailedVersion === undefined && home) {
+    try {
+      const st = readUpdateState({ home });
+      if (st && st.rolledBack === true && typeof st.failedVersion === 'string' && st.failedVersion.trim()) {
+        resolvedFailedVersion = st.failedVersion.trim().slice(0, 32);
+      } else {
+        resolvedFailedVersion = null;
+      }
+    } catch {
+      resolvedFailedVersion = null;
+    }
+  }
+
+  const safeInt = (v) => {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+  };
+  const safeNum = (v) => {
+    if (v === null || v === undefined || v === '') return null;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0 ? Math.round(n * 10) / 10 : null;
+  };
+  const safeEncoder = (typeof hwEncoder === 'string' && /^[a-z0-9_.-]{1,32}$/i.test(hwEncoder.trim()))
+    ? hwEncoder.trim()
+    : null;
+  const safeFailedVer = (typeof resolvedFailedVersion === 'string' && /^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?$/i.test(resolvedFailedVersion.trim()))
+    ? resolvedFailedVersion.trim()
+    : null;
+
+  return {
+    frame: safeInt(frame),
+    total_frames: safeInt(totalFrames),
+    ms_per_frame: safeNum(msPerFrame),
+    gpu_renderer: scrubTelemetryText(gpuRenderer, MAX_TELEMETRY_RENDERER_CHARS),
+    hw_encoder: safeEncoder,
+    disk_free_mb: diskFreeMb,
+    last_error_summary: scrubTelemetryText(lastErrorSummary, MAX_TELEMETRY_ERROR_CHARS),
+    last_failed_version: safeFailedVer,
+  };
+}
+
+function measureDirBytesNoFollow(rootDir, maxDepth = 6) {
+  let total = 0;
+  const walk = (dir, depth) => {
+    if (depth > maxDepth) return;
+    let entries = [];
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      const full = path.join(dir, ent.name);
+      let lst;
+      try { lst = lstatSync(full); } catch { continue; }
+      if (lst.isSymbolicLink()) continue;
+      if (lst.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (lst.isFile()) {
+        total += lst.size;
+      }
+    }
+  };
+  walk(rootDir, 0);
+  return total;
+}
+
+function hasResumableCheckpoint(jobDir) {
+  const cpPath = path.join(jobDir, 'checkpoint.json');
+  if (!existsSync(cpPath)) return false;
+  try {
+    const lst = lstatSync(cpPath);
+    if (lst.isSymbolicLink() || !lst.isFile()) return false;
+    const doc = JSON.parse(readFileSync(cpPath, 'utf8'));
+    if (!doc || typeof doc !== 'object') return false;
+    if (doc.status === 'completed' || doc.completed === true) return false;
+    return Boolean(doc.job_id || (doc.stages && typeof doc.stages === 'object'));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Safe cache pruning confined strictly inside `panfluenceHome`:
+ *  - Removes ONLY completed/orphaned `jobs/<non-active-id>` folders (no valid resumable checkpoint)
+ *    older than `maxAgeHours` (default 6h, valid 1..168) AND stray `.render_proxies-*` / `.render_lanes-*`
+ *    temp folders older than `maxAgeHours`.
+ *  - NEVER touches active jobs, NEVER touches resumable checkpoints of queued/paused jobs,
+ *    and NEVER follows symlinks or escapes `panfluenceHome`.
+ */
+export function pruneWorkerCache({
+  home,
+  jobsDir = null,
+  activeJobIds = null,
+  maxAgeHours = DEFAULT_PRUNE_MAX_AGE_HOURS,
+  nowMs = Date.now(),
+  platform = process.platform,
+} = {}) {
+  if (!home || !existsSync(home)) {
+    return { freed_mb: 0, removed_count: 0 };
+  }
+  const homeReal = realpathSync(home);
+  const targetJobsDir = jobsDir || defaultJobsDir(home);
+  const activeSet = new Set(Array.isArray(activeJobIds) ? activeJobIds : (activeJobIds instanceof Set ? [...activeJobIds] : []));
+  const safeHours = Math.max(MIN_PRUNE_MAX_AGE_HOURS, Math.min(MAX_PRUNE_MAX_AGE_HOURS, Math.floor(Number(maxAgeHours) || DEFAULT_PRUNE_MAX_AGE_HOURS)));
+  const cutoffMs = Number(nowMs) - safeHours * 3_600_000;
+
+  let freedBytes = 0;
+  let removedCount = 0;
+
+  const isTempDirName = (name) => typeof name === 'string' && (name.startsWith('.render_proxies-') || name.startsWith('.render_lanes-'));
+
+  const tryRemoveConfinedDir = (dirPath, rootReal) => {
+    let lst;
+    try { lst = lstatSync(dirPath); } catch { return; }
+    if (lst.isSymbolicLink() || !lst.isDirectory()) return;
+    let real;
+    try { real = realpathSync(dirPath); } catch { return; }
+    if (!isPathInsideRoot(real, homeReal, platform) || !isPathInsideRoot(real, rootReal, platform)) return;
+    if (path.resolve(real) === path.resolve(homeReal) || path.resolve(real) === path.resolve(rootReal)) return;
+    if (lst.mtimeMs > cutoffMs) return;
+    const bytes = measureDirBytesNoFollow(real);
+    try {
+      rmSync(real, { recursive: true, force: true });
+      freedBytes += bytes;
+      removedCount += 1;
+    } catch {}
+  };
+
+  // 1. Prune stray .render_proxies-* / .render_lanes-* directly under panfluenceHome (if any)
+  try {
+    for (const ent of readdirSync(homeReal, { withFileTypes: true })) {
+      if (isTempDirName(ent.name)) {
+        tryRemoveConfinedDir(path.join(homeReal, ent.name), homeReal);
+      }
+    }
+  } catch {}
+
+  // 2. Prune inside jobsDir (strictly confined inside homeReal)
+  if (targetJobsDir && existsSync(targetJobsDir)) {
+    let jobsLst;
+    try { jobsLst = lstatSync(targetJobsDir); } catch { jobsLst = null; }
+    if (jobsLst && !jobsLst.isSymbolicLink() && jobsLst.isDirectory()) {
+      let jobsReal = null;
+      try { jobsReal = realpathSync(targetJobsDir); } catch {}
+      if (jobsReal && isPathInsideRoot(jobsReal, homeReal, platform)) {
+        let entries = [];
+        try { entries = readdirSync(jobsReal, { withFileTypes: true }); } catch {}
+        for (const ent of entries) {
+          const entryPath = path.join(jobsReal, ent.name);
+          let lst;
+          try { lst = lstatSync(entryPath); } catch { continue; }
+          if (lst.isSymbolicLink() || !lst.isDirectory()) continue;
+          if (isTempDirName(ent.name)) {
+            tryRemoveConfinedDir(entryPath, jobsReal);
+            continue;
+          }
+          if (activeSet.has(ent.name)) continue;
+
+          // Non-active job directory: NEVER remove if it has a valid resumable checkpoint!
+          if (hasResumableCheckpoint(entryPath)) {
+            // Still safe to prune old ephemeral .render_proxies-* / .render_lanes-* inside its out/ dir
+            const outSub = path.join(entryPath, 'out');
+            if (existsSync(outSub)) {
+              try {
+                const outLst = lstatSync(outSub);
+                if (!outLst.isSymbolicLink() && outLst.isDirectory()) {
+                  const outReal = realpathSync(outSub);
+                  if (isPathInsideRoot(outReal, jobsReal, platform)) {
+                    for (const sub of readdirSync(outReal, { withFileTypes: true })) {
+                      if (isTempDirName(sub.name)) {
+                        tryRemoveConfinedDir(path.join(outReal, sub.name), outReal);
+                      }
+                    }
+                  }
+                }
+              } catch {}
+            }
+            continue;
+          }
+
+          // Completed or orphaned job directory (no resumable checkpoint) older than cutoff -> remove!
+          tryRemoveConfinedDir(entryPath, jobsReal);
+        }
+      }
+    }
+  }
+
+  return {
+    freed_mb: Math.round((freedBytes / (1024 * 1024)) * 100) / 100,
+    removed_count: removedCount,
+  };
 }

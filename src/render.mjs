@@ -1,9 +1,10 @@
 import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { isPathInsideRoot, spawnTool, terminateProcessTree, WorkerInterruptedError } from './platform.mjs';
+import { isPathInsideRoot, linkAbortSignals, spawnTool, terminateProcessTree, WorkerInterruptedError } from './platform.mjs';
 import { applyPolitePriority, computeFfmpegThreads } from './resources.mjs';
 import { findFfprobePath, probeMedia } from './transcribe.mjs';
 import {
@@ -50,7 +51,132 @@ export class QualityGateError extends Error {
 
 export const ACCEPTED_OUTPUT_PIX_FMTS = Object.freeze(['yuv420p', 'yuvj420p']);
 export const DEFAULT_FRAME_TIMEOUT_MS = 30_000;
+export const DEFAULT_WARMUP_FRAME_TIMEOUT_MS = 60_000;
+export const DEFAULT_VIDEO_SEEK_TIMEOUT_MS = 250;
+export const MAX_CONSECUTIVE_VIDEO_SEEK_TIMEOUTS = 3;
+export const DEFAULT_PROXY_TIMEOUT_MS = 45_000;
+export const DEFAULT_HW_PROXY_TIMEOUT_MS = 25_000;
+export const DEFAULT_PROXY_TOTAL_BUDGET_MS = 120_000;
+export const DEFAULT_PROXY_CONCURRENCY = 2;
+export const DEFAULT_HW_PROBE_TIMEOUT_MS = 5_000;
+export const MIN_FRAMES_FOR_MULTI_LANE = 120;
+export const MAX_RENDER_LANES = 4;
 export const VIDEO_PROXY_EXTENSIONS = Object.freeze(['.mp4', '.mov', '.m4v', '.mkv', '.webm', '.avi']);
+
+const _hwEncoderCache = new Map();
+
+export function resetHardwareEncoderCache() {
+  _hwEncoderCache.clear();
+}
+
+/**
+ * Platform-ordered hardware H.264 encoder candidates (universal across macOS, Windows, Linux).
+ * Always fails open to libx264 if no hardware encoder passes the fast 2-frame smoke probe.
+ */
+export function getHardwareEncoderCandidates(platform = process.platform) {
+  if (platform === 'darwin') return ['h264_videotoolbox'];
+  if (platform === 'win32') return ['h264_nvenc', 'h264_amf', 'h264_qsv'];
+  if (platform === 'linux') return ['h264_nvenc'];
+  return [];
+}
+
+/**
+ * Build encoder-specific H.264 FFmpeg arguments preserving TV-range BT.709 yuv420p
+ * across macOS VideoToolbox, Windows/Linux NVENC, Windows AMF/QSV, and universal libx264.
+ * NEVER passes -g 1 to h264_videotoolbox (which can stall Apple Silicon encoders for minutes).
+ */
+export function buildH264EncoderArgs({
+  encoder = 'libx264',
+  mode = 'final',
+  gop = null,
+  targetFps = 30,
+  threads = 2,
+} = {}) {
+  const safeFps = Math.max(1, Math.round(Number(targetFps) || 30));
+  const rawGop = Number.isFinite(Number(gop)) && Number(gop) > 0
+    ? Math.round(Number(gop))
+    : (mode === 'proxy' ? 15 : safeFps * 2);
+  const colorMeta = [
+    '-pix_fmt', 'yuv420p',
+    '-color_range', 'tv',
+    '-colorspace', 'bt709',
+    '-color_primaries', 'bt709',
+    '-color_trc', 'bt709',
+  ];
+
+  if (encoder === 'h264_videotoolbox') {
+    // Enforce safe GOP >= 15 for VideoToolbox (never -g 1, which stalls Apple Silicon hardware encoders)
+    const vtGop = String(Math.max(15, rawGop));
+    return [
+      '-c:v', 'h264_videotoolbox',
+      '-q:v', mode === 'proxy' ? '68' : '72',
+      '-g', vtGop,
+      '-bf', '0',
+      ...colorMeta,
+    ];
+  }
+  if (encoder === 'h264_nvenc') {
+    const g = String(Math.max(1, rawGop));
+    return [
+      '-c:v', 'h264_nvenc',
+      '-preset', mode === 'proxy' ? 'p1' : 'p4',
+      '-rc', 'vbr',
+      '-cq', mode === 'proxy' ? '21' : '19',
+      '-b:v', '0',
+      '-g', g,
+      ...(mode === 'proxy' ? ['-bf', '0'] : []),
+      ...colorMeta,
+    ];
+  }
+  if (encoder === 'h264_amf') {
+    const g = String(Math.max(1, rawGop));
+    const qp = mode === 'proxy' ? '20' : '19';
+    return [
+      '-c:v', 'h264_amf',
+      '-quality', mode === 'proxy' ? 'speed' : 'balanced',
+      '-rc', 'cqp',
+      '-qp_i', qp,
+      '-qp_p', qp,
+      '-g', g,
+      ...(mode === 'proxy' ? ['-bf', '0'] : []),
+      ...colorMeta,
+    ];
+  }
+  if (encoder === 'h264_qsv') {
+    const g = String(Math.max(1, rawGop));
+    return [
+      '-c:v', 'h264_qsv',
+      '-preset', 'veryfast',
+      '-global_quality', mode === 'proxy' ? '21' : '19',
+      '-g', g,
+      ...(mode === 'proxy' ? ['-bf', '0'] : []),
+      ...colorMeta,
+    ];
+  }
+
+  // Universal libx264 fallback
+  const g = String(Math.max(1, rawGop));
+  if (mode === 'proxy') {
+    return [
+      '-c:v', 'libx264',
+      '-preset', 'ultrafast',
+      '-tune', 'fastdecode',
+      '-crf', '20',
+      '-g', g,
+      '-keyint_min', g,
+      '-sc_threshold', '0',
+      '-bf', '0',
+      ...colorMeta,
+    ];
+  }
+  return [
+    '-c:v', 'libx264',
+    '-preset', 'veryfast',
+    '-crf', '19',
+    '-g', g,
+    ...colorMeta,
+  ];
+}
 
 /**
  * Returns true if the probed pixel format or container alpha_mode indicates an alpha channel
@@ -124,16 +250,17 @@ export function buildFastSeekProxyArgs({
   inputPath,
   outputPath,
   targetCodec = 'h264',
+  videoEncoder = null,
   useVideoToolbox = false,
   maxShortSide = 1080,
   maxLongSide = 1920,
-  gop = 12,
+  gop = 15,
   targetFps = 30,
   sourceFps = null,
   threads = 2,
 }) {
   const safeThreads = String(Math.max(1, Number(threads) || 2));
-  const safeGop = String(Math.max(1, Math.round(Number(gop) || 12)));
+  const safeGop = String(Math.max(1, Math.round(Number(gop) || 15)));
   const vfParts = [];
   if (sourceFps && targetFps && Number(sourceFps) > Number(targetFps) + 1.5) {
     vfParts.push(`fps=${Math.round(Number(targetFps))}`);
@@ -171,29 +298,14 @@ export function buildFastSeekProxyArgs({
     ];
   }
 
-  if (useVideoToolbox) {
-    return [
-      '-nostdin', '-y',
-      '-protocol_whitelist', 'file',
-      '-i', inputPath,
-      '-threads', safeThreads,
-      '-vf', vf,
-      '-c:v', 'h264_videotoolbox',
-      '-q:v', '70',
-      '-g', safeGop,
-      '-bf', '0',
-      '-allow_sw', '1',
-      '-pix_fmt', 'yuv420p',
-      '-color_range', 'tv',
-      '-colorspace', 'bt709',
-      '-color_primaries', 'bt709',
-      '-color_trc', 'bt709',
-      '-movflags', '+faststart',
-      '-an',
-      '-f', 'mp4',
-      outputPath,
-    ];
-  }
+  const effectiveEncoder = videoEncoder || (useVideoToolbox ? 'h264_videotoolbox' : 'libx264');
+  const encArgs = buildH264EncoderArgs({
+    encoder: effectiveEncoder,
+    mode: 'proxy',
+    gop: Number(gop) || 15,
+    targetFps,
+    threads,
+  });
 
   return [
     '-nostdin', '-y',
@@ -201,19 +313,7 @@ export function buildFastSeekProxyArgs({
     '-i', inputPath,
     '-threads', safeThreads,
     '-vf', vf,
-    '-c:v', 'libx264',
-    '-preset', 'ultrafast',
-    '-tune', 'fastdecode',
-    '-crf', '18',
-    '-g', safeGop,
-    '-keyint_min', safeGop,
-    '-sc_threshold', '0',
-    '-bf', '0',
-    '-pix_fmt', 'yuv420p',
-    '-color_range', 'tv',
-    '-colorspace', 'bt709',
-    '-color_primaries', 'bt709',
-    '-color_trc', 'bt709',
+    ...encArgs,
     '-movflags', '+faststart',
     '-an',
     '-f', 'mp4',
@@ -222,10 +322,10 @@ export function buildFastSeekProxyArgs({
 }
 
 /**
- * Build Chromium headless launch arguments tuned for fast, deterministic Stage 4 frame capture
- * across macOS, Windows, and Linux without breaking WebGL/Three.js.
+ * Build Chromium headless launch arguments tuned for universal native GPU acceleration
+ * (Metal on macOS Apple Silicon & Intel, D3D11 on Windows NVIDIA/AMD/Intel, safe auto/SwiftShader on Linux).
  */
-export function buildChromiumLaunchArgs({ platform = process.platform } = {}) {
+export function buildChromiumLaunchArgs({ platform = process.platform, gpu = true } = {}) {
   const args = [
     '--autoplay-policy=no-user-gesture-required',
     '--ignore-gpu-blocklist',
@@ -239,10 +339,87 @@ export function buildChromiumLaunchArgs({ platform = process.platform } = {}) {
     '--disable-component-update',
     '--no-first-run',
   ];
+  if (gpu) {
+    if (platform === 'darwin') {
+      args.push(
+        '--use-gl=angle',
+        '--use-angle=metal',
+        '--enable-gpu-rasterization',
+      );
+    } else if (platform === 'win32') {
+      args.push(
+        '--use-gl=angle',
+        '--use-angle=d3d11',
+        '--enable-gpu-rasterization',
+        '--enable-zero-copy',
+      );
+    }
+  }
   if (platform === 'linux') {
     args.push('--disable-dev-shm-usage');
   }
   return args;
+}
+
+/**
+ * Build Playwright chromium.launch() options.
+ * On macOS and Windows with gpu=true, selects full Chromium (channel: 'chromium', --headless=new)
+ * so ANGLE Metal / D3D11 hardware GPU acceleration is active instead of software chromium_headless_shell.
+ * Omits channel when executablePath is explicitly provided (Playwright disallows combining both).
+ */
+export function buildChromiumLaunchOptions({
+  platform = process.platform,
+  executablePath = undefined,
+  gpu = true,
+} = {}) {
+  const useFullGpuChannel = Boolean(gpu && (platform === 'darwin' || platform === 'win32'));
+  return {
+    headless: true,
+    ...(executablePath
+      ? { executablePath }
+      : (useFullGpuChannel ? { channel: 'chromium' } : {})),
+    args: buildChromiumLaunchArgs({ platform, gpu: useFullGpuChannel }),
+  };
+}
+
+/**
+ * Launch Chromium with universal hardware GPU acceleration on macOS (Metal) & Windows (D3D11),
+ * automatically falling back to standard headless Chromium if GPU launch fails.
+ */
+export async function launchRenderBrowser(chromium, {
+  platform = process.platform,
+  executablePath = undefined,
+  gpu = true,
+  log = () => {},
+} = {}) {
+  const tryGpu = Boolean(gpu && (platform === 'darwin' || platform === 'win32'));
+  if (tryGpu) {
+    const gpuOpts = buildChromiumLaunchOptions({ platform, executablePath, gpu: true });
+    try {
+      const browser = await chromium.launch(gpuOpts);
+      return {
+        browser,
+        gpuMode: platform === 'darwin' ? 'metal' : 'd3d11',
+        fallbackUsed: false,
+      };
+    } catch (err) {
+      log(`Stage 4 GPU Chromium launch failed (${platform}); falling back to standard headless: ${err?.message?.slice(0, 160) || err}`);
+      const swOpts = buildChromiumLaunchOptions({ platform, executablePath, gpu: false });
+      const browser = await chromium.launch(swOpts);
+      return {
+        browser,
+        gpuMode: 'software',
+        fallbackUsed: true,
+      };
+    }
+  }
+  const opts = buildChromiumLaunchOptions({ platform, executablePath, gpu: false });
+  const browser = await chromium.launch(opts);
+  return {
+    browser,
+    gpuMode: platform === 'linux' ? 'auto' : 'software',
+    fallbackUsed: false,
+  };
 }
 
 /**
@@ -292,7 +469,15 @@ export function buildMjpegEncodeArgs({
   targetFps,
   threads,
   videoOnlyPath,
+  videoEncoder = 'libx264',
 }) {
+  const encArgs = buildH264EncoderArgs({
+    encoder: videoEncoder || 'libx264',
+    mode: 'final',
+    gop: targetFps * 2,
+    targetFps,
+    threads,
+  });
   return [
     '-y',
     '-f', 'image2pipe',
@@ -301,15 +486,8 @@ export function buildMjpegEncodeArgs({
     '-i', input,
     '-threads', String(threads),
     '-vf', `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease:in_range=full:out_range=tv:out_color_matrix=bt709:flags=lanczos,pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2,format=yuv420p`,
-    '-c:v', 'libx264',
-    '-preset', 'veryfast',
-    '-crf', '19',
-    '-g', String(targetFps * 2),
-    '-color_range', 'tv',
-    '-colorspace', 'bt709',
-    '-color_primaries', 'bt709',
-    '-color_trc', 'bt709',
-    '-pix_fmt', 'yuv420p',
+    ...encArgs,
+    '-video_track_timescale', '90000',
     '-an',
     videoOnlyPath,
   ];
@@ -636,22 +814,169 @@ async function probeVideoMaxGop(filePath, { ffmpegPath = null, ffprobePath = nul
   }
 }
 
-async function detectVideoToolboxEncoder(ffmpegPath, { platform = process.platform, signal = null } = {}) {
-  if (platform !== 'darwin' || !ffmpegPath) return false;
+/**
+ * Probe the fastest working hardware H.264 encoder once per worker boot via a fast
+ * 2-frame synthetic 256x256 smoke test (<1s, strict 5s timeout — never a 300s hang!).
+ * Priority:
+ *  - macOS:   h264_videotoolbox (safe GOP >= 15) -> libx264
+ *  - Windows: h264_nvenc -> h264_amf -> h264_qsv -> libx264
+ *  - Linux:   h264_nvenc -> libx264
+ */
+export async function probeHardwareVideoEncoder(ffmpegPath, {
+  platform = process.platform,
+  signal = null,
+  forceRefresh = false,
+  timeoutMs = DEFAULT_HW_PROBE_TIMEOUT_MS,
+  execFn = runFfmpegExec,
+  log = () => {},
+} = {}) {
+  if (!ffmpegPath) {
+    return { encoder: 'libx264', hardware: false, cached: false };
+  }
+  const cacheKey = `${platform}|${ffmpegPath}`;
+  if (!forceRefresh && _hwEncoderCache.has(cacheKey)) {
+    return { ..._hwEncoderCache.get(cacheKey), cached: true };
+  }
+  const candidates = getHardwareEncoderCandidates(platform);
+  if (candidates.length === 0) {
+    const res = { encoder: 'libx264', hardware: false };
+    _hwEncoderCache.set(cacheKey, res);
+    return { ...res, cached: false };
+  }
+
+  let availableEncoders = '';
   try {
-    const res = await runFfmpegExec(
+    const listRes = await execFn(
       ffmpegPath,
       ['-hide_banner', '-encoders'],
-      { timeoutMs: 10_000, platform, captureStdout: true, signal },
+      { timeoutMs: Math.min(timeoutMs, 5_000), platform, captureStdout: true, signal },
     );
-    return /\bh264_videotoolbox\b/.test(res.stdout.toString('utf8'));
+    availableEncoders = listRes.stdout.toString('utf8');
   } catch (err) {
     if (err instanceof WorkerInterruptedError || signal?.aborted) throw err;
-    return false;
+    const res = { encoder: 'libx264', hardware: false };
+    _hwEncoderCache.set(cacheKey, res);
+    return { ...res, cached: false };
   }
+
+  for (const cand of candidates) {
+    if (signal?.aborted) {
+      throw new WorkerInterruptedError('Hardware encoder probe aborted by worker shutdown');
+    }
+    if (!new RegExp(`\\b${cand}\\b`).test(availableEncoders)) continue;
+    try {
+      const smokeArgs = [
+        '-nostdin', '-hide_banner', '-v', 'error',
+        '-f', 'lavfi', '-i', 'color=c=black:s=256x256:r=30:d=0.1',
+        '-frames:v', '2',
+        ...buildH264EncoderArgs({ encoder: cand, mode: 'proxy', gop: 15, targetFps: 30, threads: 2 }),
+        '-f', 'null', '-',
+      ];
+      await execFn(ffmpegPath, smokeArgs, { timeoutMs, platform, signal });
+      const res = { encoder: cand, hardware: true };
+      _hwEncoderCache.set(cacheKey, res);
+      log(`Hardware H.264 encoder verified: ${cand} (${platform})`);
+      return { ...res, cached: false };
+    } catch (err) {
+      if (err instanceof WorkerInterruptedError || signal?.aborted) throw err;
+      log(`Hardware H.264 encoder probe skipped ${cand}: ${err?.message?.slice(0, 120) || err}`);
+    }
+  }
+
+  const fallback = { encoder: 'libx264', hardware: false };
+  _hwEncoderCache.set(cacheKey, fallback);
+  return { ...fallback, cached: false };
 }
 
-function collectCandidateVideos(workDir, { allowedRoots = null, blockedPaths = null, platform = process.platform, maxDepth = 4 } = {}) {
+/**
+ * Scan index.html and local workDir scripts/manifests to find video files actually referenced
+ * by the composition, so unused fetched B-roll or untouched raw takes are NEVER wastefully transcoded.
+ */
+export function extractReferencedVideos(workDir, { htmlPath = null, platform = process.platform, maxDepth = 2 } = {}) {
+  const workReal = realpathSync(workDir);
+  const entryHtml = (htmlPath && existsSync(htmlPath))
+    ? htmlPath
+    : (existsSync(path.join(workReal, 'index.html')) ? path.join(workReal, 'index.html') : null);
+  if (!entryHtml) {
+    return { mode: 'all', refs: new Set(), basenames: new Set() };
+  }
+
+  const TEXT_EXTS = new Set(['.html', '.htm', '.js', '.mjs', '.json', '.css']);
+  const SKIP_DIRS = new Set(['.git', 'node_modules', STYLE_REF_DIR_NAME, '.render_proxies', 'out']);
+  const MAX_SCAN_BYTES = 2 * 1024 * 1024;
+  const filesToScan = new Set();
+  try {
+    const entryReal = realpathSync(entryHtml);
+    if (isPathInsideRoot(entryReal, workReal, platform)) filesToScan.add(entryReal);
+  } catch {}
+
+  const walkText = (dir, depth) => {
+    if (depth > maxDepth) return;
+    let entries = [];
+    try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      if (!ent?.name || ent.name.startsWith('.')) continue;
+      if (ent.isDirectory() && SKIP_DIRS.has(ent.name)) continue;
+      const full = path.join(dir, ent.name);
+      let st;
+      try { st = statSync(full); } catch { continue; }
+      if (st.isDirectory()) {
+        if (!ent.isSymbolicLink()) walkText(full, depth + 1);
+        continue;
+      }
+      if (!st.isFile() || st.size > MAX_SCAN_BYTES) continue;
+      const ext = path.extname(ent.name).toLowerCase();
+      if (!TEXT_EXTS.has(ext)) continue;
+      try {
+        const real = realpathSync(full);
+        if (isPathInsideRoot(real, workReal, platform)) filesToScan.add(real);
+      } catch {}
+    }
+  };
+  walkText(workReal, 0);
+
+  const refs = new Set();
+  const basenames = new Set();
+  let hasVideoElement = false;
+  const caseFold = platform === 'darwin' || platform === 'win32';
+  const normKey = (s) => (caseFold ? s.toLowerCase() : s);
+  const videoRefRe = /['"`(=,\s]([./a-zA-Z0-9_%:@+\-\\/]+?\.(?:mp4|mov|m4v|mkv|webm|avi))(?:[?#][^'"`\s)>]*)?/gi;
+  const dynamicVideoRe = /<video\b|createElement\s*\(\s*['"]video['"]\s*\)|\bnew\s+Video\b/i;
+
+  for (const filePath of filesToScan) {
+    let text;
+    try { text = readFileSync(filePath, 'utf8'); } catch { continue; }
+    if (dynamicVideoRe.test(text)) hasVideoElement = true;
+    videoRefRe.lastIndex = 0;
+    let m;
+    while ((m = videoRefRe.exec(text)) !== null) {
+      const raw = m[1];
+      if (!raw || /^https?:\/\//i.test(raw)) continue;
+      let decoded = raw;
+      try { decoded = decodeURIComponent(raw); } catch {}
+      const cleaned = decoded.replace(/\\/g, '/').replace(/^(\.\/|\/)+/, '');
+      if (!cleaned) continue;
+      refs.add(normKey(cleaned));
+      basenames.add(normKey(path.posix.basename(cleaned)));
+    }
+  }
+
+  if (refs.size > 0) {
+    return { mode: 'referenced', refs, basenames };
+  }
+  if (!hasVideoElement) {
+    return { mode: 'none', refs, basenames };
+  }
+  return { mode: 'all', refs, basenames };
+}
+
+function collectCandidateVideos(workDir, {
+  htmlPath = null,
+  allowedRoots = null,
+  blockedPaths = null,
+  platform = process.platform,
+  maxDepth = 4,
+} = {}) {
   const workReal = realpathSync(workDir);
   const canonicalRoots = [workReal];
   for (const r of (Array.isArray(allowedRoots) ? allowedRoots : [])) {
@@ -678,6 +1003,13 @@ function collectCandidateVideos(workDir, { allowedRoots = null, blockedPaths = n
     } catch {}
   }
 
+  const refFilter = extractReferencedVideos(workReal, { htmlPath, platform });
+  if (refFilter.mode === 'none') {
+    return [];
+  }
+  const caseFold = platform === 'darwin' || platform === 'win32';
+  const normKey = (s) => (caseFold ? s.toLowerCase() : s);
+
   const SKIP_DIRS = new Set(['.git', 'node_modules', STYLE_REF_DIR_NAME, '.render_proxies', 'out']);
   const seenReal = new Map();
   const walk = (dir, depth) => {
@@ -699,6 +1031,13 @@ function collectCandidateVideos(workDir, { allowedRoots = null, blockedPaths = n
       if (!st.isFile()) continue;
       const ext = path.extname(ent.name).toLowerCase();
       if (!VIDEO_PROXY_EXTENSIONS.includes(ext)) continue;
+      if (refFilter.mode === 'referenced') {
+        const relKey = normKey(rel);
+        const baseKey = normKey(path.posix.basename(rel));
+        if (!refFilter.refs.has(relKey) && !refFilter.basenames.has(baseKey)) {
+          continue;
+        }
+      }
       let real;
       try { real = realpathSync(full); } catch { continue; }
       if (!canonicalRoots.some((rootDir) => isPathInsideRoot(real, rootDir, platform))) continue;
@@ -713,12 +1052,14 @@ function collectCandidateVideos(workDir, { allowedRoots = null, blockedPaths = n
 }
 
 /**
- * Transcode heavy, oversized, B-frame, or long-GOP video inputs referenced from workDir
+ * Transcode heavy, oversized, B-frame, or long-GOP video inputs ACTUALLY referenced from workDir
  * into ephemeral fast-seeking local render proxies (without ever mutating original inputs).
- * Transparently mapped by canonical real path inside startLocalAssetServer().
+ * Runs with bounded concurrency, strict per-clip & total wall-clock caps, and universal hardware
+ * acceleration with automatic instant libx264 fallback.
  */
 export async function prepareFastSeekVideoProxies({
   workDir,
+  htmlPath = null,
   outDir,
   allowedRoots = null,
   blockedPaths = null,
@@ -726,29 +1067,31 @@ export async function prepareFastSeekVideoProxies({
   ffprobePath = null,
   targetFps = 30,
   targetCodec = 'h264',
+  videoEncoder = null,
   gop = null,
   threads = 2,
+  concurrency = DEFAULT_PROXY_CONCURRENCY,
+  proxyTimeoutMs = DEFAULT_PROXY_TIMEOUT_MS,
+  hwProxyTimeoutMs = DEFAULT_HW_PROXY_TIMEOUT_MS,
+  maxTotalProxyMs = DEFAULT_PROXY_TOTAL_BUDGET_MS,
   platform = process.platform,
   signal = null,
+  onProxyProgress = null,
   log = () => {},
 } = {}) {
   let proxyDir = null;
   const proxyMap = new Map();
   if (!workDir || !existsSync(workDir) || !ffmpegPath) {
-    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0 };
+    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0, videoEncoder: 'libx264' };
   }
-  const candidates = collectCandidateVideos(workDir, { allowedRoots, blockedPaths, platform });
+  const candidates = collectCandidateVideos(workDir, { htmlPath, allowedRoots, blockedPaths, platform });
   if (candidates.length === 0) {
-    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0 };
+    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0, videoEncoder: 'libx264' };
   }
 
-  let videoToolboxChecked = false;
-  let hasVideoToolbox = false;
   let transcodedCount = 0;
   let skippedCount = 0;
-  const outExt = targetCodec === 'vp8' ? '.webm' : '.mp4';
-  const contentType = targetCodec === 'vp8' ? 'video/webm' : 'video/mp4';
-
+  const toTranscode = [];
   for (const cand of candidates) {
     if (signal?.aborted) {
       throw new WorkerInterruptedError('Fast-seek proxy preparation aborted by worker shutdown');
@@ -764,7 +1107,6 @@ export async function prepareFastSeekVideoProxies({
       skippedCount += 1;
       continue;
     }
-
     const decision = shouldTranscodeForFastSeek(probe, {
       ext: cand.ext,
       targetCodec,
@@ -774,79 +1116,162 @@ export async function prepareFastSeekVideoProxies({
       skippedCount += 1;
       continue;
     }
+    toTranscode.push({ cand, probe, decision });
+  }
 
-    if (targetCodec === 'h264' && !videoToolboxChecked) {
-      videoToolboxChecked = true;
-      hasVideoToolbox = await detectVideoToolboxEncoder(ffmpegPath, { platform, signal });
-    }
+  if (toTranscode.length === 0) {
+    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount, videoEncoder: 'libx264' };
+  }
 
-    if (!proxyDir) {
-      mkdirSync(outDir, { recursive: true });
-      proxyDir = mkdtempSync(path.join(outDir, '.render_proxies-'));
+  let activeHwEncoder = 'libx264';
+  const KNOWN_HW_ENCODERS = new Set(['h264_videotoolbox', 'h264_nvenc', 'h264_amf', 'h264_qsv']);
+  if (targetCodec === 'h264') {
+    if (videoEncoder) {
+      activeHwEncoder = KNOWN_HW_ENCODERS.has(videoEncoder) ? videoEncoder : 'libx264';
+    } else {
+      const probed = await probeHardwareVideoEncoder(ffmpegPath, { platform, signal, log });
+      activeHwEncoder = probed.encoder;
     }
-    const key = createHash('sha256').update(cand.real).digest('hex').slice(0, 16);
-    const nonce = randomBytes(4).toString('hex');
-    const proxyPath = path.join(proxyDir, `proxy_${key}${outExt}`);
-    const tmpPath = path.join(proxyDir, `proxy_${key}.${nonce}.tmp`);
-    const t0 = Date.now();
-    try {
-      let encoded = false;
+  }
+  let hwEncoderFailed = activeHwEncoder === 'libx264';
+
+  mkdirSync(outDir, { recursive: true });
+  proxyDir = mkdtempSync(path.join(outDir, '.render_proxies-'));
+  const outExt = targetCodec === 'vp8' ? '.webm' : '.mp4';
+  const contentType = targetCodec === 'vp8' ? 'video/webm' : 'video/mp4';
+  const effConcurrency = Math.max(1, Math.min(Math.round(Number(concurrency) || DEFAULT_PROXY_CONCURRENCY), toTranscode.length));
+  const perJobThreads = Math.max(1, Math.floor((Number(threads) || 2) / effConcurrency));
+  const safeSwTimeoutMs = Math.max(1_000, Number(proxyTimeoutMs) || DEFAULT_PROXY_TIMEOUT_MS);
+  const safeHwTimeoutMs = Math.max(1_000, Number(hwProxyTimeoutMs) || DEFAULT_HW_PROXY_TIMEOUT_MS);
+  const prepDeadline = Date.now() + Math.max(safeSwTimeoutMs, Number(maxTotalProxyMs) || DEFAULT_PROXY_TOTAL_BUDGET_MS);
+
+  const emitProgress = (completed, rel = null) => {
+    if (typeof onProxyProgress === 'function') {
+      try {
+        onProxyProgress({ completed, total: toTranscode.length, rel, transcodedCount, skippedCount });
+      } catch {}
+    }
+  };
+  emitProgress(0, null);
+
+  let nextIdx = 0;
+  let completedCount = 0;
+  let abortErr = null;
+
+  const worker = async () => {
+    while (true) {
+      if (abortErr) return;
+      if (signal?.aborted) {
+        abortErr = new WorkerInterruptedError('Fast-seek proxy preparation aborted by worker shutdown');
+        return;
+      }
+      const idx = nextIdx;
+      if (idx >= toTranscode.length) return;
+      nextIdx += 1;
+
+      const { cand, probe, decision } = toTranscode[idx];
+      const remainingBudgetMs = prepDeadline - Date.now();
+      if (remainingBudgetMs <= 1_000) {
+        log(`Fast-seek proxy total budget reached; using original for ${cand.rel}`);
+        skippedCount += 1;
+        completedCount += 1;
+        emitProgress(completedCount, cand.rel);
+        continue;
+      }
+
+      const key = createHash('sha256').update(cand.real).digest('hex').slice(0, 16);
+      const nonce = randomBytes(4).toString('hex');
+      const proxyPath = path.join(proxyDir, `proxy_${key}${outExt}`);
+      const tmpPath = path.join(proxyDir, `proxy_${key}.${nonce}.tmp`);
+      const t0 = Date.now();
       const effectiveGop = Number.isFinite(Number(gop)) && Number(gop) > 0
         ? Math.round(Number(gop))
-        : (probe.durationS > 0 && probe.durationS <= 180 ? 1 : 8);
-      if (targetCodec === 'h264' && hasVideoToolbox) {
-        try {
-          const vtArgs = buildFastSeekProxyArgs({
+        : 15;
+
+      try {
+        let encoded = false;
+        let usedEncoder = targetCodec === 'vp8' ? 'libvpx' : 'libx264';
+
+        if (targetCodec === 'h264' && !hwEncoderFailed && activeHwEncoder !== 'libx264') {
+          const hwCapMs = Math.min(safeHwTimeoutMs, Math.max(1_000, prepDeadline - Date.now()));
+          try {
+            const hwArgs = buildFastSeekProxyArgs({
+              inputPath: cand.real,
+              outputPath: tmpPath,
+              targetCodec,
+              videoEncoder: activeHwEncoder,
+              gop: effectiveGop,
+              targetFps,
+              sourceFps: probe.fps,
+              threads: perJobThreads,
+            });
+            await runFfmpegExec(ffmpegPath, hwArgs, { cwd: proxyDir, platform, signal, timeoutMs: hwCapMs });
+            encoded = true;
+            usedEncoder = activeHwEncoder;
+          } catch (hwErr) {
+            if (hwErr instanceof WorkerInterruptedError || signal?.aborted) throw hwErr;
+            hwEncoderFailed = true;
+            try { rmSync(tmpPath, { force: true }); } catch {}
+            log(`Fast-seek proxy ${activeHwEncoder} fallback to libx264 for ${cand.rel}: ${hwErr?.message?.slice(0, 120) || hwErr}`);
+          }
+        }
+
+        if (!encoded) {
+          const swCapMs = Math.min(safeSwTimeoutMs, Math.max(1_000, prepDeadline - Date.now()));
+          const swArgs = buildFastSeekProxyArgs({
             inputPath: cand.real,
             outputPath: tmpPath,
             targetCodec,
-            useVideoToolbox: true,
+            videoEncoder: 'libx264',
             gop: effectiveGop,
             targetFps,
             sourceFps: probe.fps,
-            threads,
+            threads: perJobThreads,
           });
-          await runFfmpegExec(ffmpegPath, vtArgs, { cwd: proxyDir, platform, signal, timeoutMs: 300_000 });
-          encoded = true;
-        } catch (vtErr) {
-          if (vtErr instanceof WorkerInterruptedError || signal?.aborted) throw vtErr;
-          hasVideoToolbox = false;
-          try { rmSync(tmpPath, { force: true }); } catch {}
-          log(`Fast-seek proxy VideoToolbox fallback to libx264 for ${cand.rel}: ${vtErr?.message?.slice(0, 120) || vtErr}`);
+          await runFfmpegExec(ffmpegPath, swArgs, { cwd: proxyDir, platform, signal, timeoutMs: swCapMs });
         }
-      }
-      if (!encoded) {
-        const args = buildFastSeekProxyArgs({
-          inputPath: cand.real,
-          outputPath: tmpPath,
-          targetCodec,
-          useVideoToolbox: false,
-          gop: effectiveGop,
-          targetFps,
-          sourceFps: probe.fps,
-          threads,
-        });
-        await runFfmpegExec(ffmpegPath, args, { cwd: proxyDir, platform, signal, timeoutMs: 300_000 });
-      }
-      if (existsSync(tmpPath) && statSync(tmpPath).size > 1024) {
-        renameSync(tmpPath, proxyPath);
-        proxyMap.set(cand.real, { proxyPath, contentType });
-        transcodedCount += 1;
-        log(`Prepared fast-seek ${targetCodec.toUpperCase()} proxy for ${cand.rel} (reason=${decision.reason}, ${Date.now() - t0}ms).`);
-      } else {
+
+        if (existsSync(tmpPath) && statSync(tmpPath).size > 1024) {
+          renameSync(tmpPath, proxyPath);
+          proxyMap.set(cand.real, { proxyPath, contentType });
+          transcodedCount += 1;
+          log(`Prepared fast-seek ${targetCodec.toUpperCase()} proxy (${usedEncoder}) for ${cand.rel} (reason=${decision.reason}, ${Date.now() - t0}ms).`);
+        } else {
+          try { rmSync(tmpPath, { force: true }); } catch {}
+          skippedCount += 1;
+        }
+      } catch (err) {
         try { rmSync(tmpPath, { force: true }); } catch {}
+        if (err instanceof WorkerInterruptedError || signal?.aborted) {
+          abortErr = err instanceof WorkerInterruptedError
+            ? err
+            : new WorkerInterruptedError('Fast-seek proxy preparation aborted by worker shutdown');
+          return;
+        }
+        log(`Fast-seek proxy skipped for ${cand.rel} (using original): ${err?.message?.slice(0, 160) || err}`);
         skippedCount += 1;
+      } finally {
+        completedCount += 1;
+        emitProgress(completedCount, cand.rel);
       }
-    } catch (err) {
-      try { rmSync(tmpPath, { force: true }); } catch {}
-      if (err instanceof WorkerInterruptedError || signal?.aborted) throw err;
-      log(`Fast-seek proxy skipped for ${cand.rel} (using original): ${err?.message?.slice(0, 160) || err}`);
-      skippedCount += 1;
     }
+  };
+
+  await Promise.all(Array.from({ length: effConcurrency }, () => worker()));
+  if (abortErr) {
+    try { rmSync(proxyDir, { recursive: true, force: true }); } catch {}
+    throw abortErr;
   }
 
   const proxyRoot = proxyDir && existsSync(proxyDir) ? realpathSync(proxyDir) : null;
-  return { proxyDir, proxyRoot, proxyMap, transcodedCount, skippedCount };
+  return {
+    proxyDir,
+    proxyRoot,
+    proxyMap,
+    transcodedCount,
+    skippedCount,
+    videoEncoder: hwEncoderFailed ? 'libx264' : activeHwEncoder,
+  };
 }
 
 async function loadChromium(playwrightRef) {
@@ -871,9 +1296,17 @@ async function loadChromium(playwrightRef) {
  *  - window.__hf.seek(t)        (HyperFrames contract)
  *  - GSAP globalTimeline, CSS/Web Animations, and frame-accurate <video> seeking.
  */
-export async function seekPageToTime(page, timeSec) {
-  await page.evaluate(async (t) => {
+export async function seekPageToTime(page, timeSec, {
+  videoSeekTimeoutMs = DEFAULT_VIDEO_SEEK_TIMEOUT_MS,
+  maxConsecutiveTimeouts = MAX_CONSECUTIVE_VIDEO_SEEK_TIMEOUTS,
+} = {}) {
+  const safeTimeoutMs = Math.max(20, Math.round(Number(videoSeekTimeoutMs) || DEFAULT_VIDEO_SEEK_TIMEOUT_MS));
+  const safeMaxTimeouts = Math.max(1, Math.round(Number(maxConsecutiveTimeouts) || MAX_CONSECUTIVE_VIDEO_SEEK_TIMEOUTS));
+  await page.evaluate(async ({ t, timeoutMs, maxTimeouts }) => {
     window.__panfluenceCurrentTime = t;
+    const stalledVideos = window.__panfluenceStalledVideos || (window.__panfluenceStalledVideos = new WeakSet());
+    const timeoutCounts = window.__panfluenceVideoTimeoutCounts || (window.__panfluenceVideoTimeoutCounts = new WeakMap());
+
     const videos = Array.from(document.querySelectorAll('video'));
     const prevTimes = videos.map((v) => v.currentTime || 0);
     let handledVideo = false;
@@ -905,7 +1338,30 @@ export async function seekPageToTime(page, timeSec) {
     }
 
     const hasCanvas = document.querySelector('canvas') !== null;
+    const isElementHidden = (v) => {
+      try {
+        const cs = window.getComputedStyle(v);
+        const rect = v.getBoundingClientRect();
+        return cs.display === 'none'
+          || cs.visibility === 'hidden'
+          || cs.visibility === 'collapse'
+          || Number(cs.opacity) <= 0.001
+          || rect.width <= 0
+          || rect.height <= 0;
+      } catch {
+        return false;
+      }
+    };
+
     const waitVideoReady = (v, setTarget = null) => new Promise((resolve) => {
+      if (setTarget !== null && Math.abs((v.currentTime || 0) - setTarget) <= 0.015 && !v.seeking) {
+        timeoutCounts.set(v, 0);
+        return resolve();
+      }
+      if (setTarget === null && !v.seeking && v.readyState >= 2) {
+        timeoutCounts.set(v, 0);
+        return resolve();
+      }
       let done = false;
       let timer = null;
       const cleanup = () => {
@@ -914,28 +1370,38 @@ export async function seekPageToTime(page, timeSec) {
           timer = null;
         }
         try { v.removeEventListener('seeked', onSeeked); } catch {}
-        try { v.removeEventListener('error', finish); } catch {}
-        try { v.removeEventListener('loadeddata', finish); } catch {}
-        try { v.removeEventListener('canplay', finish); } catch {}
+        try { v.removeEventListener('error', onReady); } catch {}
+        try { v.removeEventListener('loadeddata', onReady); } catch {}
+        try { v.removeEventListener('canplay', onReady); } catch {}
       };
-      const finish = () => {
+      const finish = (timedOut) => {
         if (!done) {
           done = true;
           cleanup();
+          if (timedOut) {
+            const count = (timeoutCounts.get(v) || 0) + 1;
+            timeoutCounts.set(v, count);
+            if (count >= maxTimeouts) {
+              stalledVideos.add(v);
+            }
+          } else {
+            timeoutCounts.set(v, 0);
+          }
           resolve();
         }
       };
+      const onReady = () => finish(false);
       const onSeeked = () => {
         if (v.readyState >= 2) {
-          finish();
+          finish(false);
         } else {
-          v.addEventListener('loadeddata', finish, { once: true });
-          v.addEventListener('canplay', finish, { once: true });
+          v.addEventListener('loadeddata', onReady, { once: true });
+          v.addEventListener('canplay', onReady, { once: true });
         }
       };
       v.addEventListener('seeked', onSeeked, { once: true });
-      v.addEventListener('error', finish, { once: true });
-      timer = setTimeout(finish, 1500);
+      v.addEventListener('error', onReady, { once: true });
+      timer = setTimeout(() => finish(true), timeoutMs);
       if (setTarget !== null) {
         v.currentTime = setTarget;
       } else if (!v.seeking) {
@@ -946,26 +1412,22 @@ export async function seekPageToTime(page, timeSec) {
     if (videos.length > 0) {
       await Promise.all(videos.map((v, vi) => (async () => {
         try {
-          if (v.error || v.readyState < 1 || (!v.currentSrc && !v.src)) return;
+          if (stalledVideos.has(v)) return;
+          if (v.error || v.readyState < 1 || v.networkState === 3 || (!v.currentSrc && !v.src)) return;
           v.pause();
+          const hidden = isElementHidden(v);
           const customMutated = handledVideo || v.seeking || Math.abs((v.currentTime || 0) - prevTimes[vi]) > 1e-4;
           if (customMutated) {
-            if (v.seeking) {
-              await waitVideoReady(v, null);
+            if (!v.seeking) {
+              timeoutCounts.set(v, 0);
+              return;
             }
+            if (!hasCanvas && hidden) return;
+            await waitVideoReady(v, null);
             return;
           }
-          // Skip truly hidden/offscreen <video> elements when no <canvas> exists to read them via drawImage()
           if (!hasCanvas) {
-            const cs = window.getComputedStyle(v);
-            const rect = v.getBoundingClientRect();
-            const isHidden = cs.display === 'none'
-              || cs.visibility === 'hidden'
-              || cs.visibility === 'collapse'
-              || Number(cs.opacity) <= 0.001
-              || rect.width <= 0
-              || rect.height <= 0;
-            if (isHidden) return;
+            if (hidden) return;
           } else {
             const dsStart = v.dataset.start !== undefined && v.dataset.start !== '' ? Number(v.dataset.start) : null;
             const dsEnd = v.dataset.end !== undefined && v.dataset.end !== '' ? Number(v.dataset.end) : null;
@@ -973,6 +1435,8 @@ export async function seekPageToTime(page, timeSec) {
               || (dsEnd !== null && Number.isFinite(dsEnd) && t > dsEnd + 0.05)) {
               return;
             }
+            // Hidden <video> stuck below HAVE_CURRENT_DATA cannot be drawn to canvas and only causes timeouts
+            if (hidden && v.readyState < 2) return;
           }
           const start = Number(v.dataset.start || 0);
           const trim = Number(v.dataset.trimStart || 0);
@@ -980,15 +1444,17 @@ export async function seekPageToTime(page, timeSec) {
           const rawTarget = Math.max(0, trim + Math.max(0, t - start) * rate);
           const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : rawTarget;
           const target = Math.min(Math.max(0, dur - 0.01), rawTarget);
-          if (Math.abs((v.currentTime || 0) - target) > 0.012) {
-            await waitVideoReady(v, target);
+          if (Math.abs((v.currentTime || 0) - target) <= 0.015 && !v.seeking) {
+            timeoutCounts.set(v, 0);
+            return;
           }
+          await waitVideoReady(v, target);
         } catch {}
       })()));
     }
 
     await new Promise((resolve) => requestAnimationFrame(resolve));
-  }, timeSec);
+  }, { t: timeSec, timeoutMs: safeTimeoutMs, maxTimeouts: safeMaxTimeouts });
 }
 
 /**
@@ -1382,6 +1848,269 @@ function waitForDrainOrExit(stream, ffDone, { signal = null } = {}) {
   });
 }
 
+/**
+ * Resolve exact Stage 4 composition duration in seconds.
+ * Honors authored reel duration (window.__panfluenceDuration, window.__hf.duration,
+ * data-duration, mixManifest.duration_s, bundle.duration_seconds) before falling back to
+ * full raw voice/source duration so uncut 5-minute source takes are never rendered in full
+ * when the composition edits a shorter reel.
+ */
+export function resolveCompositionDuration({
+  explicitDurationS = null,
+  pageDurationS = null,
+  mixDurationS = null,
+  bundleDurationS = null,
+  wordsDurationS = null,
+  audioDurationS = null,
+  fallbackDurationS = 5.0,
+} = {}) {
+  const valid = (v) => {
+    if (v === null || v === undefined || v === '') return 0;
+    const n = Number(v);
+    return Number.isFinite(n) && n >= 0.5 && n <= 3600 ? n : 0;
+  };
+  const chosen = valid(explicitDurationS)
+    || valid(pageDurationS)
+    || valid(mixDurationS)
+    || valid(bundleDurationS)
+    || valid(wordsDurationS)
+    || valid(audioDurationS)
+    || valid(fallbackDurationS)
+    || 5.0;
+  return Math.max(1.0, Math.round(chosen * 1000) / 1000);
+}
+
+/**
+ * Compute safe parallel Stage 4 capture lane count scaled by CPU cores, total RAM, and free RAM:
+ *  - <= 8 GB RAM or <= 2 CPU cores or < 2 GB free RAM -> 1 lane
+ *  - 12-16 GB RAM (or 4-7 cores)                      -> 2 lanes
+ *  - >= 16 GB RAM + >= 8 cores + >= 4 GB free RAM     -> 3 lanes
+ *  - >= 24 GB RAM + >= 10 cores + >= 8 GB free RAM    -> 4 lanes
+ *  - Short clips (< minFramesForMultiLane, default 120 frames) -> 1 lane
+ */
+export function computeRenderLanes({
+  totalFrames = 300,
+  cpuCount = os.cpus().length,
+  totalMemBytes = os.totalmem(),
+  freeMemBytes = os.freemem(),
+  override = null,
+  minFramesForMultiLane = MIN_FRAMES_FOR_MULTI_LANE,
+} = {}) {
+  const safeFrames = Math.max(1, Math.round(Number(totalFrames) || 1));
+  if (override !== null && override !== undefined && override !== '') {
+    const n = Math.round(Number(override));
+    if (Number.isFinite(n) && n >= 1) {
+      return Math.max(1, Math.min(MAX_RENDER_LANES, n, safeFrames));
+    }
+  }
+  if (safeFrames < Math.max(2, Number(minFramesForMultiLane) || MIN_FRAMES_FOR_MULTI_LANE)) {
+    return 1;
+  }
+  const cpus = Math.max(1, Number(cpuCount) || 1);
+  const ramGb = Number(totalMemBytes || 0) / (1024 ** 3);
+  const freeGb = (freeMemBytes !== null && freeMemBytes !== undefined && Number.isFinite(Number(freeMemBytes)))
+    ? Number(freeMemBytes) / (1024 ** 3)
+    : null;
+
+  if (cpus <= 2 || ramGb <= 8.5) return 1;
+  if (freeGb !== null && freeGb < 2.0) return 1;
+
+  let lanes = 2;
+  if (ramGb >= 23.5 && cpus >= 10 && (freeGb === null || freeGb >= 8.0)) {
+    lanes = 4;
+  } else if (ramGb >= 15.5 && cpus >= 8 && (freeGb === null || freeGb >= 4.0)) {
+    lanes = 3;
+  } else if (ramGb < 11.5) {
+    lanes = 1;
+  }
+
+  const maxUseful = Math.max(1, Math.floor(safeFrames / 30));
+  return Math.max(1, Math.min(MAX_RENDER_LANES, lanes, maxUseful));
+}
+
+/**
+ * Partition [0, totalFrames) into `lanes` balanced, contiguous, non-overlapping half-open ranges.
+ */
+export function planFrameChunks(totalFrames, lanes = 1) {
+  const safeFrames = Math.max(1, Math.round(Number(totalFrames) || 1));
+  const safeLanes = Math.max(1, Math.min(Math.round(Number(lanes) || 1), safeFrames));
+  const chunks = [];
+  const base = Math.floor(safeFrames / safeLanes);
+  const rem = safeFrames % safeLanes;
+  let cursor = 0;
+  for (let i = 0; i < safeLanes; i += 1) {
+    const count = base + (i < rem ? 1 : 0);
+    const startFrame = cursor;
+    const endFrame = cursor + count;
+    chunks.push({ laneIndex: i, startFrame, endFrame });
+    cursor = endFrame;
+  }
+  return chunks;
+}
+
+/**
+ * Losslessly concatenate parallel lane MP4 segments into a single exact-frame-count video track.
+ * Uses relative basenames inside lanesDir with FFmpeg -safe 1 and -protocol_whitelist file.
+ */
+export async function concatLaneVideos({
+  lanePaths,
+  outputPath,
+  ffmpegPath,
+  cwd,
+  platform = process.platform,
+  signal = null,
+} = {}) {
+  if (!Array.isArray(lanePaths) || lanePaths.length === 0) {
+    throw new Error('Cannot concat empty lane video list');
+  }
+  const listPath = path.join(cwd, 'concat.txt');
+  const lines = lanePaths.map((lp) => {
+    const base = path.basename(lp);
+    if (!/^[a-zA-Z0-9_.-]+$/.test(base) || base.startsWith('.')) {
+      throw new Error(`Unsafe lane filename for concat: ${base}`);
+    }
+    return `file '${base}'`;
+  });
+  writeFileSync(listPath, lines.join('\n') + '\n', 'utf8');
+  await runFfmpegExec(
+    ffmpegPath,
+    [
+      '-nostdin', '-y',
+      '-protocol_whitelist', 'file',
+      '-f', 'concat',
+      '-safe', '1',
+      '-i', 'concat.txt',
+      '-c', 'copy',
+      '-movflags', '+faststart',
+      outputPath,
+    ],
+    { cwd, platform, signal, timeoutMs: 60_000 },
+  );
+  return outputPath;
+}
+
+async function setupAndPreloadRenderPage(page, { serverBaseUrl, relHtml, signal = null, pageErrors = null } = {}) {
+  // Block all non-loopback network egress so Chromium cannot leak local assets or depend on external CDNs
+  await page.route('**/*', (route) => {
+    const u = route.request().url();
+    if (u.startsWith(`${serverBaseUrl}/`) || u === serverBaseUrl || u.startsWith('data:') || u.startsWith('blob:') || u.startsWith('about:')) {
+      return route.continue();
+    }
+    return route.abort('blockedbyclient');
+  });
+  if (Array.isArray(pageErrors)) {
+    page.on('pageerror', (err) => pageErrors.push(err?.message || String(err)));
+  }
+  await withFrameTimeout(
+    page.goto(`${serverBaseUrl}/${relHtml}`, { waitUntil: 'load', timeout: 45_000 }),
+    45_000,
+    'page.goto',
+    { signal },
+  );
+  // Soft-cap document.fonts.ready at 3s so a blocked/hanging @font-face NEVER fails Stage 4!
+  await withFrameTimeout(
+    page.evaluate(async () => {
+      try {
+        if (document.fonts?.ready) {
+          await Promise.race([
+            document.fonts.ready.catch(() => {}),
+            new Promise((r) => setTimeout(r, 3000)),
+          ]);
+        }
+      } catch {}
+      const vids = Array.from(document.querySelectorAll('video'));
+      await Promise.all(vids.map((v) => new Promise((resolve) => {
+        try { v.pause(); } catch {}
+        if (v.error || v.readyState >= 2 || v.networkState === 3 || (!v.currentSrc && !v.src)) return resolve();
+        let finished = false;
+        const done = () => {
+          if (finished) return;
+          finished = true;
+          clearTimeout(t);
+          try { v.removeEventListener('loadeddata', done); } catch {}
+          try { v.removeEventListener('canplay', done); } catch {}
+          try { v.removeEventListener('error', done); } catch {}
+          resolve();
+        };
+        const t = setTimeout(done, 4000);
+        v.addEventListener('loadeddata', done, { once: true });
+        v.addEventListener('canplay', done, { once: true });
+        v.addEventListener('error', done, { once: true });
+      })));
+    }),
+    15_000,
+    'preload fonts/videos',
+    { signal },
+  );
+}
+
+async function inspectLoadedRenderPage(page, { signal = null } = {}) {
+  return await withFrameTimeout(
+    page.evaluate(() => {
+      let webglRenderer = 'unavailable';
+      try {
+        const c = document.createElement('canvas');
+        const gl = c.getContext('webgl2') || c.getContext('webgl') || c.getContext('experimental-webgl');
+        if (gl) {
+          const dbg = gl.getExtension('WEBGL_debug_renderer_info');
+          const renderer = dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER);
+          const vendor = dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : gl.getParameter(gl.VENDOR);
+          webglRenderer = [vendor, renderer].filter(Boolean).join(' / ') || 'unknown';
+          try { gl.getExtension('WEBGL_lose_context')?.loseContext(); } catch {}
+        }
+      } catch {
+        webglRenderer = 'unavailable';
+      }
+      const hasDeterministicSeek = typeof window.__panfluenceSeek === 'function'
+        || typeof window.renderAt === 'function'
+        || Boolean(window.__hf && typeof window.__hf.seek === 'function');
+
+      const rawDurs = [
+        window.__panfluenceDuration,
+        window.__hf?.duration,
+        document.documentElement?.dataset?.duration,
+        document.body?.dataset?.duration,
+      ];
+      let pageDurationS = null;
+      for (const d of rawDurs) {
+        if (d === null || d === undefined || d === '') continue;
+        const n = Number(d);
+        if (Number.isFinite(n) && n >= 0.5 && n <= 3600) {
+          pageDurationS = n;
+          break;
+        }
+      }
+      return { webglRenderer, hasDeterministicSeek, pageDurationS };
+    }),
+    10_000,
+    'inspect page capabilities',
+    { signal },
+  );
+}
+
+async function stopFfmpegChildCleanly(childToStop, { platform = process.platform, removePath = null } = {}) {
+  if (!childToStop) return;
+  try { childToStop.stdin?.destroy(); } catch {}
+  terminateProcessTree(childToStop, { platform, graceMs: 1500 });
+  await new Promise((resolve) => {
+    if (childToStop.exitCode !== null || childToStop.signalCode !== null) return resolve();
+    const done = () => resolve();
+    childToStop.once('close', done);
+    const t = setTimeout(done, 3000);
+    if (typeof t.unref === 'function') t.unref();
+  });
+  if (removePath) {
+    try { rmSync(removePath, { force: true }); } catch {}
+  }
+}
+
+function isHardwareEncodeFailure(err) {
+  if (!err) return false;
+  if (err instanceof WorkerInterruptedError) return false;
+  const msg = String(err?.message || '');
+  return /^ffmpeg video encode exited\b/i.test(msg);
+}
+
 export async function renderV2Timeline({
   bundle = null,
   htmlPath,
@@ -1403,9 +2132,18 @@ export async function renderV2Timeline({
   platform = process.platform,
   buildPromoExcerptFn = null,
   frameTimeoutMs = DEFAULT_FRAME_TIMEOUT_MS,
+  videoSeekTimeoutMs = DEFAULT_VIDEO_SEEK_TIMEOUT_MS,
   enableFastSeekProxies = true,
+  enableGpu = true,
+  lanes = null,
+  cpuCount = undefined,
+  totalMemBytes = undefined,
+  freeMemBytes = undefined,
+  videoEncoder = null,
   signal = null,
   onProgress = null,
+  onProxyProgress = null,
+  onStage = null,
   log = () => {},
 }) {
   if (!runtime?.ffmpegPath) {
@@ -1427,20 +2165,16 @@ export async function renderV2Timeline({
   const targetHeight = Math.round(Number(height || profile.height) || 1920);
   const targetFps = Math.round(Number(fps || profile.fps) || 30);
 
-  let durationS = Number(durationSeconds || wordsManifest?.duration_s) || 0;
-  if (durationS <= 0 && audioPath && existsSync(audioPath)) {
+  let audioDurationS = 0;
+  if (audioPath && existsSync(audioPath)) {
     try {
       const p = await probeMedia(audioPath, { ffmpegPath: runtime.ffmpegPath, platform, signal });
-      if (p.durationS > 0.2) durationS = p.durationS;
+      if (p.durationS > 0.2) audioDurationS = p.durationS;
     } catch (err) {
       if (err instanceof WorkerInterruptedError || signal?.aborted) throw err;
     }
   }
-  if (durationS <= 0) durationS = 5.0;
-  durationS = Math.max(1.0, Math.round(durationS * 1000) / 1000);
-  const totalFrames = Math.max(targetFps, Math.ceil(durationS * targetFps));
   const threads = Math.max(1, Number(ffmpegThreads || computeFfmpegThreads()));
-
   const chromium = await loadChromium(runtime.playwrightRef);
 
   const serveRoot = workDir || path.dirname(htmlPath);
@@ -1472,32 +2206,45 @@ export async function renderV2Timeline({
   const reelPath = path.join(outDir, 'reel.mp4');
   let createdProxyDir = null;
   let browser = null;
-  let ffmpegChild = null;
   let proxiesPrepared = 0;
+  let gpuMode = 'software';
+  let webglRenderer = 'unknown';
+  let durationS = 5.0;
+  let totalFrames = targetFps * 5;
+  let effectiveLanes = 1;
+  let finalEncoderUsed = 'libx264';
 
   try {
     if (signal?.aborted) {
       throw new WorkerInterruptedError('Stage 4 render aborted by worker shutdown');
     }
     const executablePath = runtime?.chromiumExecutablePath || process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined;
-    browser = await chromium.launch({
-      headless: true,
-      ...(executablePath ? { executablePath } : {}),
-      args: buildChromiumLaunchArgs({ platform }),
+    const launched = await launchRenderBrowser(chromium, {
+      platform,
+      executablePath,
+      gpu: enableGpu,
+      log,
     });
+    browser = launched.browser;
+    gpuMode = launched.gpuMode;
     if (signal?.aborted) {
       throw new WorkerInterruptedError('Stage 4 render aborted after Chromium launch');
     }
     try { applyPolitePriority(browser.process?.()?.pid, { platform }); } catch {}
 
-    const context = await browser.newContext({
+    const primaryContext = await browser.newContext({
       viewport: { width: targetWidth, height: targetHeight },
       deviceScaleFactor: 1,
     });
-    const page = await context.newPage();
+    const primaryPage = await primaryContext.newPage();
+
+    const probedEnc = videoEncoder
+      ? { encoder: videoEncoder, hardware: videoEncoder !== 'libx264' }
+      : await probeHardwareVideoEncoder(runtime.ffmpegPath, { platform, signal, log });
+    let activeVideoEncoder = probedEnc.encoder;
 
     if (enableFastSeekProxies) {
-      const h264Supported = await page.evaluate(() => {
+      const h264Supported = await primaryPage.evaluate(() => {
         try {
           const v = document.createElement('video');
           return Boolean(
@@ -1508,17 +2255,31 @@ export async function renderV2Timeline({
           return false;
         }
       }).catch(() => true);
+      let proxyStageEmitted = false;
       const proxyRes = await prepareFastSeekVideoProxies({
         workDir: serveRoot,
+        htmlPath,
         outDir,
         allowedRoots: allowedDirs,
         blockedPaths: styleBlocked,
         ffmpegPath: runtime.ffmpegPath,
         targetFps,
         targetCodec: h264Supported ? 'h264' : 'vp8',
+        videoEncoder: activeVideoEncoder,
         threads,
         platform,
         signal,
+        onProxyProgress: (info) => {
+          if (!proxyStageEmitted && info?.total > 0) {
+            proxyStageEmitted = true;
+            if (typeof onStage === 'function') {
+              try { onStage('preparing_proxies', info); } catch {}
+            }
+          }
+          if (typeof onProxyProgress === 'function') {
+            try { onProxyProgress(info); } catch {}
+          }
+        },
         log,
       });
       createdProxyDir = proxyRes.proxyDir;
@@ -1529,93 +2290,44 @@ export async function renderV2Timeline({
         videoProxyMap.set(k, v);
       }
       proxiesPrepared = proxyRes.transcodedCount;
+      if (h264Supported && proxyRes.videoEncoder === 'libx264' && activeVideoEncoder !== 'libx264' && proxyRes.transcodedCount > 0) {
+        activeVideoEncoder = 'libx264';
+      }
     }
 
-    // Block all non-loopback network egress so Chromium cannot leak local assets or depend on external CDNs
-    await page.route('**/*', (route) => {
-      const u = route.request().url();
-      if (u.startsWith(`${server.baseUrl}/`) || u === server.baseUrl || u.startsWith('data:') || u.startsWith('blob:') || u.startsWith('about:')) {
-        return route.continue();
-      }
-      return route.abort('blockedbyclient');
-    });
+    if (typeof onStage === 'function') {
+      try { onStage('lighting_scene'); } catch {}
+    }
 
     const pageErrors = [];
-    page.on('pageerror', (err) => pageErrors.push(err?.message || String(err)));
-
-    await withFrameTimeout(
-      page.goto(`${server.baseUrl}/${relHtml}`, { waitUntil: 'load', timeout: 45_000 }),
-      45_000,
-      'page.goto',
-      { signal },
-    );
-    await withFrameTimeout(
-      page.evaluate(async () => {
-        try { await document.fonts?.ready; } catch {}
-        const vids = Array.from(document.querySelectorAll('video'));
-        await Promise.all(vids.map((v) => new Promise((resolve) => {
-          v.pause();
-          if (v.readyState >= 2) return resolve();
-          const done = () => resolve();
-          v.addEventListener('loadeddata', done, { once: true });
-          v.addEventListener('error', done, { once: true });
-          setTimeout(done, 4000);
-        })));
-      }),
-      15_000,
-      'preload fonts/videos',
-      { signal },
-    );
-
-    let cdp = null;
-    try {
-      cdp = await context.newCDPSession(page);
-    } catch {
-      cdp = null;
-    }
-
-    // Stream MJPEG frames directly into ffmpeg libx264 as TV-range BT.709 yuv420p (flat RAM, zero disk frame pileup!)
-    ffmpegChild = spawnTool(
-      runtime.ffmpegPath,
-      buildMjpegEncodeArgs({
-        targetWidth,
-        targetHeight,
-        targetFps,
-        threads,
-        videoOnlyPath,
-      }),
-      { cwd: outDir, platform, polite: true, stdio: ['pipe', 'ignore', 'pipe'] },
-    );
-
-    let ffStderr = '';
-    let ffEarlyError = null;
-    ffmpegChild.stdin?.on('error', (err) => {
-      if (!ffEarlyError && err?.code !== 'EPIPE') ffEarlyError = err;
+    await setupAndPreloadRenderPage(primaryPage, {
+      serverBaseUrl: server.baseUrl,
+      relHtml,
+      signal,
+      pageErrors,
     });
-    ffmpegChild.stderr?.on('data', (d) => {
-      if (ffStderr.length < 32_768) ffStderr += d.toString();
+
+    const pageMeta = await inspectLoadedRenderPage(primaryPage, { signal });
+    webglRenderer = pageMeta.webglRenderer || 'unknown';
+
+    durationS = resolveCompositionDuration({
+      explicitDurationS: durationSeconds,
+      pageDurationS: pageMeta.pageDurationS,
+      mixDurationS: mixManifest?.duration_s ?? mixManifest?.duration_seconds ?? null,
+      bundleDurationS: bundle?.duration_seconds ?? bundle?.render_profile?.duration_s ?? bundle?.brief?.duration_s ?? null,
+      wordsDurationS: wordsManifest?.duration_s ?? null,
+      audioDurationS,
     });
-    const ffDone = new Promise((resolve, reject) => {
-      ffmpegChild.once('error', (err) => {
-        ffEarlyError = err;
-        reject(err);
-      });
-      ffmpegChild.once('close', (code, signal) => {
-        if (code === 0) {
-          resolve();
-        } else if (signal === 'SIGTERM' || signal === 'SIGINT' || signal === 'SIGKILL') {
-          const err = new WorkerInterruptedError(`ffmpeg video encode interrupted by ${signal}`);
-          ffEarlyError = err;
-          reject(err);
-        } else {
-          const err = new Error(`ffmpeg video encode exited ${code}: ${ffStderr.slice(-400)}`);
-          ffEarlyError = err;
-          reject(err);
-        }
-      });
+    totalFrames = Math.max(targetFps, Math.ceil(durationS * targetFps));
+
+    const requestedLanes = computeRenderLanes({
+      totalFrames,
+      ...(cpuCount !== undefined ? { cpuCount } : {}),
+      ...(totalMemBytes !== undefined ? { totalMemBytes } : {}),
+      ...(freeMemBytes !== undefined ? { freeMemBytes } : {}),
+      override: lanes,
     });
-    // Prevent unhandledRejection if ffmpeg exits while the Playwright frame loop is still awaiting Chromium
-    ffDone.catch(() => {});
+    effectiveLanes = pageMeta.hasDeterministicSeek ? requestedLanes : 1;
 
     // Pick candidate poster frames around 1.5s-2.5s and midpoints (NEVER black frame 0)
     const posterCandidates = new Set([
@@ -1623,102 +2335,339 @@ export async function renderV2Timeline({
       Math.min(totalFrames - 1, Math.max(1, Math.round(durationS * 0.42 * targetFps))),
       Math.min(totalFrames - 1, Math.max(1, Math.round(durationS * 0.65 * targetFps))),
     ]);
-    let bestPosterBuf = null;
-    let bestPosterScore = -1;
 
-    log(`Rendering ${totalFrames} deterministic frames (${targetWidth}x${targetHeight} @ ${targetFps}fps, ${durationS}s, proxies=${proxiesPrepared})...`);
+    log(`Stage 4 GPU renderer: ${webglRenderer} (launchMode=${gpuMode}, encoder=${activeVideoEncoder}, lanes=${effectiveLanes})`);
+    if (typeof onStage === 'function') {
+      try {
+        onStage('gpu_info', {
+          gpuRenderer: webglRenderer,
+          hwEncoder: activeVideoEncoder,
+          gpuMode,
+          lanes: effectiveLanes,
+        });
+      } catch {}
+    }
+    log(`Rendering ${totalFrames} deterministic frames (${targetWidth}x${targetHeight} @ ${targetFps}fps, ${durationS}s, lanes=${effectiveLanes}, proxies=${proxiesPrepared})...`);
 
-    const loopStartedAt = Date.now();
-    let lastProgressCbAt = loopStartedAt;
-    let lastDiagLogAt = loopStartedAt;
-    const progressStride = Math.max(1, Math.min(targetFps, 15));
+    const runLaneCapture = async ({
+      laneIndex,
+      startFrame,
+      endFrame,
+      laneOutPath,
+      laneThreads,
+      encoderName,
+      reuseContext = null,
+      reusePage = null,
+      laneSignal,
+      onLaneFrame,
+    }) => {
+      let ownContext = null;
+      let page = reusePage;
+      let context = reuseContext;
+      let ffmpegChild = null;
+      let bestPosterBuf = null;
+      let bestPosterScore = -1;
+      const laneFrameCount = endFrame - startFrame;
+      try {
+        if (laneSignal?.aborted) {
+          throw new WorkerInterruptedError(`Stage 4 lane ${laneIndex} aborted before start`);
+        }
+        if (!page) {
+          ownContext = await browser.newContext({
+            viewport: { width: targetWidth, height: targetHeight },
+            deviceScaleFactor: 1,
+          });
+          context = ownContext;
+          page = await ownContext.newPage();
+          await setupAndPreloadRenderPage(page, {
+            serverBaseUrl: server.baseUrl,
+            relHtml,
+            signal: laneSignal,
+            pageErrors,
+          });
+        }
 
-    for (let f = 0; f < totalFrames; f += 1) {
-      if (signal?.aborted) {
-        throw new WorkerInterruptedError(`Stage 4 render aborted at frame ${f}/${totalFrames}`);
-      }
-      if (ffEarlyError) throw ffEarlyError;
-      const t = f / targetFps;
-      await withFrameTimeout(
-        seekPageToTime(page, t),
-        frameTimeoutMs,
-        `frame ${f + 1}/${totalFrames} seek`,
-        { signal },
-      );
-      if (ffEarlyError) throw ffEarlyError;
-      let frameBuf;
-      if (cdp) {
-        const res = await withFrameTimeout(
-          cdp.send('Page.captureScreenshot', {
-            format: 'jpeg',
-            quality: 92,
-            fromSurface: true,
-            optimizeForSpeed: true,
+        let cdp = null;
+        try {
+          cdp = await context.newCDPSession(page);
+        } catch {
+          cdp = null;
+        }
+
+        ffmpegChild = spawnTool(
+          runtime.ffmpegPath,
+          buildMjpegEncodeArgs({
+            targetWidth,
+            targetHeight,
+            targetFps,
+            threads: laneThreads,
+            videoOnlyPath: laneOutPath,
+            videoEncoder: encoderName,
           }),
-          frameTimeoutMs,
-          `frame ${f + 1}/${totalFrames} captureScreenshot`,
-          { signal },
+          { cwd: path.dirname(laneOutPath), platform, polite: true, stdio: ['pipe', 'ignore', 'pipe'] },
         );
-        frameBuf = Buffer.from(res.data, 'base64');
+
+        let ffStderr = '';
+        let ffEarlyError = null;
+        ffmpegChild.stdin?.on('error', (err) => {
+          if (!ffEarlyError && err?.code !== 'EPIPE') ffEarlyError = err;
+        });
+        ffmpegChild.stderr?.on('data', (d) => {
+          if (ffStderr.length < 32_768) ffStderr += d.toString();
+        });
+        const ffDone = new Promise((resolve, reject) => {
+          ffmpegChild.once('error', (err) => {
+            ffEarlyError = err;
+            reject(err);
+          });
+          ffmpegChild.once('close', (code, closeSignal) => {
+            if (code === 0) {
+              resolve();
+            } else if (closeSignal === 'SIGTERM' || closeSignal === 'SIGINT' || closeSignal === 'SIGKILL') {
+              const err = new WorkerInterruptedError(`ffmpeg video encode interrupted by ${closeSignal}`);
+              ffEarlyError = err;
+              reject(err);
+            } else {
+              const err = new Error(`ffmpeg video encode exited ${code}: ${ffStderr.slice(-400)}`);
+              ffEarlyError = err;
+              reject(err);
+            }
+          });
+        });
+        ffDone.catch(() => {});
+
+        let cdpUseOptimizeForSpeed = true;
+        for (let f = startFrame; f < endFrame; f += 1) {
+          if (laneSignal?.aborted) {
+            throw new WorkerInterruptedError(`Stage 4 render aborted at frame ${f}/${totalFrames}`);
+          }
+          if (ffEarlyError) throw ffEarlyError;
+          const isWarmupFrame = f === startFrame;
+          const stepTimeoutMs = isWarmupFrame
+            ? Math.max(frameTimeoutMs, DEFAULT_WARMUP_FRAME_TIMEOUT_MS)
+            : frameTimeoutMs;
+          const t = f / targetFps;
+          await withFrameTimeout(
+            seekPageToTime(page, t, { videoSeekTimeoutMs }),
+            stepTimeoutMs,
+            `frame ${f + 1}/${totalFrames} seek`,
+            { signal: laneSignal },
+          );
+          if (ffEarlyError) throw ffEarlyError;
+
+          let frameBuf;
+          if (cdp) {
+            const captureParams = cdpUseOptimizeForSpeed
+              ? { format: 'jpeg', quality: 92, fromSurface: true, optimizeForSpeed: true }
+              : { format: 'jpeg', quality: 92, fromSurface: true };
+            try {
+              const res = await withFrameTimeout(
+                cdp.send('Page.captureScreenshot', captureParams),
+                stepTimeoutMs,
+                `frame ${f + 1}/${totalFrames} captureScreenshot`,
+                { signal: laneSignal },
+              );
+              frameBuf = Buffer.from(res.data, 'base64');
+            } catch (cdpErr) {
+              if (cdpErr instanceof WorkerInterruptedError || laneSignal?.aborted || !cdpUseOptimizeForSpeed) {
+                throw cdpErr;
+              }
+              // Retry once without optimizeForSpeed in case a Chromium build rejects that optional CDP parameter
+              cdpUseOptimizeForSpeed = false;
+              const res = await withFrameTimeout(
+                cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 92, fromSurface: true }),
+                stepTimeoutMs,
+                `frame ${f + 1}/${totalFrames} captureScreenshot`,
+                { signal: laneSignal },
+              );
+              frameBuf = Buffer.from(res.data, 'base64');
+            }
+          } else {
+            frameBuf = await withFrameTimeout(
+              page.screenshot({ type: 'jpeg', quality: 92 }),
+              stepTimeoutMs,
+              `frame ${f + 1}/${totalFrames} page.screenshot`,
+              { signal: laneSignal },
+            );
+          }
+
+          if (posterCandidates.has(f) && frameBuf.length > bestPosterScore) {
+            bestPosterScore = frameBuf.length;
+            bestPosterBuf = frameBuf;
+          }
+
+          if (ffEarlyError) throw ffEarlyError;
+          if (!ffmpegChild.stdin.write(frameBuf)) {
+            await waitForDrainOrExit(ffmpegChild.stdin, ffDone, { signal: laneSignal });
+          }
+
+          onLaneFrame(laneIndex, f - startFrame + 1, laneFrameCount);
+        }
+
+        ffmpegChild.stdin.end();
+        await withFrameTimeout(ffDone, 0, `ffmpeg finalize lane ${laneIndex}`, { signal: laneSignal });
+        ffmpegChild = null;
+        return { laneIndex, bestPosterBuf, bestPosterScore, frames: laneFrameCount };
+      } finally {
+        if (ffmpegChild) {
+          const childToStop = ffmpegChild;
+          ffmpegChild = null;
+          await stopFfmpegChildCleanly(childToStop, { platform, removePath: laneOutPath });
+        }
+        if (ownContext) {
+          try { await withFrameTimeout(ownContext.close(), 5_000, `close lane ${laneIndex} context`); } catch {}
+        }
+      }
+    };
+
+    const runCapturePass = async (encoderName) => {
+      const loopStartedAt = Date.now();
+      let lastProgressCbAt = loopStartedAt;
+      let lastDiagLogAt = loopStartedAt;
+      let lastReportedDone = 0;
+      const progressStride = Math.max(1, Math.min(targetFps, 15));
+      const chunks = planFrameChunks(totalFrames, effectiveLanes);
+      const laneCompleted = new Array(chunks.length).fill(0);
+
+      const handleLaneFrame = (laneIdx, doneInLane) => {
+        laneCompleted[laneIdx] = doneInLane;
+        let totalDone = 0;
+        for (let i = 0; i < laneCompleted.length; i += 1) totalDone += laneCompleted[i];
+        const now = Date.now();
+        if (
+          typeof onProgress === 'function'
+          && (totalDone >= totalFrames || (totalDone - lastReportedDone) >= progressStride || (now - lastProgressCbAt) >= 2000)
+        ) {
+          lastProgressCbAt = now;
+          lastReportedDone = totalDone;
+          const elapsedMs = Math.max(1, now - loopStartedAt);
+          const msPerFrame = Math.round((elapsedMs / Math.max(1, totalDone)) * 10) / 10;
+          try {
+            onProgress(totalDone, totalFrames, {
+              msPerFrame,
+              gpuRenderer: webglRenderer,
+              hwEncoder: encoderName,
+              lanes: chunks.length,
+            });
+          } catch {}
+        }
+        if ((now - lastDiagLogAt) >= 15_000 || totalDone >= totalFrames) {
+          lastDiagLogAt = now;
+          const elapsedMs = Math.max(1, now - loopStartedAt);
+          const msPerFrame = (elapsedMs / Math.max(1, totalDone)).toFixed(1);
+          log(`Stage 4 frame ${totalDone}/${totalFrames} (${((totalDone / totalFrames) * 100).toFixed(0)}%, ${msPerFrame} ms/frame avg, lanes=${chunks.length})`);
+        }
+      };
+
+      if (chunks.length === 1) {
+        const res = await runLaneCapture({
+          laneIndex: 0,
+          startFrame: 0,
+          endFrame: totalFrames,
+          laneOutPath: videoOnlyPath,
+          laneThreads: threads,
+          encoderName,
+          reuseContext: primaryContext,
+          reusePage: primaryPage,
+          laneSignal: signal,
+          onLaneFrame: handleLaneFrame,
+        });
+        return { bestPosterBuf: res.bestPosterBuf };
+      }
+
+      const lanesDir = mkdtempSync(path.join(outDir, '.render_lanes-'));
+      const laneAbort = new AbortController();
+      const linked = linkAbortSignals(signal, laneAbort.signal);
+      const laneThreads = Math.max(1, Math.floor(threads / chunks.length));
+      const lanePaths = chunks.map((c) => path.join(lanesDir, `lane_${c.laneIndex}.mp4`));
+
+      try {
+        let firstErr = null;
+        const settled = await Promise.allSettled(chunks.map((chunk, i) => runLaneCapture({
+          laneIndex: chunk.laneIndex,
+          startFrame: chunk.startFrame,
+          endFrame: chunk.endFrame,
+          laneOutPath: lanePaths[i],
+          laneThreads,
+          encoderName,
+          reuseContext: i === 0 ? primaryContext : null,
+          reusePage: i === 0 ? primaryPage : null,
+          laneSignal: linked.signal,
+          onLaneFrame: handleLaneFrame,
+        }).catch((err) => {
+          if (!firstErr && !(err instanceof WorkerInterruptedError)) {
+            firstErr = err;
+          }
+          if (!laneAbort.signal.aborted) {
+            try { laneAbort.abort(err); } catch {}
+          }
+          throw err;
+        })));
+
+        if (signal?.aborted) {
+          throw new WorkerInterruptedError('Stage 4 multi-lane render aborted by worker shutdown');
+        }
+        if (firstErr) throw firstErr;
+        const rejected = settled.find((r) => r.status === 'rejected');
+        if (rejected) throw rejected.reason;
+
+        let bestPosterBuf = null;
+        let bestPosterScore = -1;
+        for (const r of settled) {
+          if (r.value?.bestPosterBuf && r.value.bestPosterScore > bestPosterScore) {
+            bestPosterScore = r.value.bestPosterScore;
+            bestPosterBuf = r.value.bestPosterBuf;
+          }
+        }
+
+        await concatLaneVideos({
+          lanePaths,
+          outputPath: videoOnlyPath,
+          ffmpegPath: runtime.ffmpegPath,
+          cwd: lanesDir,
+          platform,
+          signal,
+        });
+        return { bestPosterBuf };
+      } finally {
+        linked.cleanup();
+        try { rmSync(lanesDir, { recursive: true, force: true }); } catch {}
+      }
+    };
+
+    let captureResult;
+    finalEncoderUsed = activeVideoEncoder;
+    try {
+      captureResult = await runCapturePass(activeVideoEncoder);
+    } catch (encErr) {
+      if (activeVideoEncoder !== 'libx264' && !signal?.aborted && isHardwareEncodeFailure(encErr)) {
+        log(`Stage 4 hardware encoder ${activeVideoEncoder} failed; falling back to libx264: ${encErr?.message?.slice(0, 140) || encErr}`);
+        try { rmSync(videoOnlyPath, { force: true }); } catch {}
+        finalEncoderUsed = 'libx264';
+        if (typeof onStage === 'function') {
+          try {
+            onStage('gpu_info', {
+              gpuRenderer: webglRenderer,
+              hwEncoder: 'libx264',
+              gpuMode,
+              lanes: effectiveLanes,
+            });
+          } catch {}
+        }
+        captureResult = await runCapturePass('libx264');
       } else {
-        frameBuf = await withFrameTimeout(
-          page.screenshot({ type: 'jpeg', quality: 92 }),
-          frameTimeoutMs,
-          `frame ${f + 1}/${totalFrames} page.screenshot`,
-          { signal },
-        );
-      }
-
-      // Track highest-detail poster candidate (JPEG entropy correlates directly with rich visual content vs blank frames)
-      if (posterCandidates.has(f) && frameBuf.length > bestPosterScore) {
-        bestPosterScore = frameBuf.length;
-        bestPosterBuf = frameBuf;
-      }
-
-      if (ffEarlyError) throw ffEarlyError;
-      if (!ffmpegChild.stdin.write(frameBuf)) {
-        await waitForDrainOrExit(ffmpegChild.stdin, ffDone, { signal });
-      }
-
-      const now = Date.now();
-      if (typeof onProgress === 'function' && (f % progressStride === 0 || (now - lastProgressCbAt) >= 2000 || f === totalFrames - 1)) {
-        lastProgressCbAt = now;
-        try { onProgress(f + 1, totalFrames); } catch {}
-      }
-      if ((now - lastDiagLogAt) >= 15_000 || f === totalFrames - 1) {
-        lastDiagLogAt = now;
-        const elapsedMs = Math.max(1, now - loopStartedAt);
-        const msPerFrame = (elapsedMs / (f + 1)).toFixed(1);
-        log(`Stage 4 frame ${f + 1}/${totalFrames} (${((f + 1) / totalFrames * 100).toFixed(0)}%, ${msPerFrame} ms/frame avg)`);
+        throw encErr;
       }
     }
 
-    ffmpegChild.stdin.end();
-    await withFrameTimeout(ffDone, 0, 'ffmpeg finalize', { signal });
-    ffmpegChild = null;
-
-    if (bestPosterBuf) {
-      writeFileSync(posterPath, bestPosterBuf);
+    if (captureResult?.bestPosterBuf) {
+      writeFileSync(posterPath, captureResult.bestPosterBuf);
     }
 
     if (pageErrors.length > 0) {
       log(`Render pageerror warnings (${pageErrors.length}): ${pageErrors[0].slice(0, 180)}`);
     }
   } finally {
-    if (ffmpegChild) {
-      const childToStop = ffmpegChild;
-      ffmpegChild = null;
-      try { childToStop.stdin?.destroy(); } catch {}
-      terminateProcessTree(childToStop, { platform, graceMs: 1500 });
-      await new Promise((resolve) => {
-        if (childToStop.exitCode !== null || childToStop.signalCode !== null) return resolve();
-        const done = () => resolve();
-        childToStop.once('close', done);
-        const t = setTimeout(done, 3000);
-        if (typeof t.unref === 'function') t.unref();
-      });
-      try { rmSync(videoOnlyPath, { force: true }); } catch {}
-    }
     if (browser) {
       const browserProc = browser.process?.();
       try {
@@ -1812,6 +2761,10 @@ export async function renderV2Timeline({
     fps: targetFps,
     durationS,
     totalFrames,
+    lanes: effectiveLanes,
+    gpuMode,
+    webglRenderer,
+    videoEncoder: finalEncoderUsed,
     audioMix: audioMixResult,
     qualityGate,
   };

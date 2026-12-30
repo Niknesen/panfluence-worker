@@ -574,9 +574,15 @@ export async function runLocalRender({
   ffmpegThreads = computeFfmpegThreads(),
   platform = process.platform,
   frameTimeoutMs = undefined,
+  videoSeekTimeoutMs = undefined,
   enableFastSeekProxies = undefined,
+  enableGpu = undefined,
+  lanes = undefined,
+  videoEncoder = undefined,
   signal = null,
   onProgress = null,
+  onProxyProgress = null,
+  onStage = null,
   log = () => {},
 }) {
   return await renderV2Timeline({
@@ -597,10 +603,16 @@ export async function runLocalRender({
     ffmpegThreads,
     platform,
     ...(frameTimeoutMs !== undefined ? { frameTimeoutMs } : {}),
+    ...(videoSeekTimeoutMs !== undefined ? { videoSeekTimeoutMs } : {}),
     ...(enableFastSeekProxies !== undefined ? { enableFastSeekProxies } : {}),
+    ...(enableGpu !== undefined ? { enableGpu } : {}),
+    ...(lanes !== undefined ? { lanes } : {}),
+    ...(videoEncoder !== undefined ? { videoEncoder } : {}),
     signal,
     buildPromoExcerptFn: buildPromoPreservingExcerpt,
     onProgress,
+    onProxyProgress,
+    onStage,
     log,
   });
 }
@@ -1129,7 +1141,29 @@ export async function executeJob({
           if (signal?.aborted) {
             throw new WorkerInterruptedError('Worker shutdown aborted Stage 4 render before start');
           }
-          if (pauseAttempt === 0) await reportBestEffort('rendering', 65, 'Lighting the scene');
+          let lightingReported = false;
+          const isRealRenderer = renderFn === runLocalRender;
+          if (!isRealRenderer && pauseAttempt === 0) {
+            lightingReported = true;
+            await reportBestEffort('rendering', 65, 'Lighting the scene');
+          }
+          const onRenderStage = (stageName, info = null) => {
+            if (stageName === 'preparing_proxies') {
+              if (pauseAttempt === 0 && !lightingReported) {
+                reportBestEffort('rendering', 64, 'Preparing video clips').catch(() => {});
+              }
+            } else if (stageName === 'lighting_scene') {
+              if (pauseAttempt === 0 && !lightingReported) {
+                lightingReported = true;
+                reportBestEffort('rendering', 65, 'Lighting the scene').catch(() => {});
+              }
+            } else if (stageName === 'gpu_info' && info) {
+              notifyState({
+                gpu_renderer: info.gpuRenderer || null,
+                hw_encoder: info.hwEncoder || null,
+              });
+            }
+          };
           const onRenderProgress = createRenderProgressReporter({
             startPct: 65,
             endPct: 84,
@@ -1139,8 +1173,15 @@ export async function executeJob({
               reportBestEffort('rendering', pct, 'Rendering final frames').catch(() => {});
             },
           });
-          const onTrackedRenderProgress = (frame, totalFrames) => {
-            notifyState({ stage: 'rendering', frame, total_frames: totalFrames });
+          const onTrackedRenderProgress = (frame, totalFrames, meta = null) => {
+            notifyState({
+              stage: 'rendering',
+              frame,
+              total_frames: totalFrames,
+              ...(meta && Number.isFinite(Number(meta.msPerFrame)) ? { ms_per_frame: Number(meta.msPerFrame) } : {}),
+              ...(meta?.gpuRenderer ? { gpu_renderer: meta.gpuRenderer } : {}),
+              ...(meta?.hwEncoder ? { hw_encoder: meta.hwEncoder } : {}),
+            });
             onRenderProgress(frame, totalFrames);
           };
           rendered = await renderFn({
@@ -1158,8 +1199,15 @@ export async function executeJob({
             dryRun,
             signal,
             log,
+            onStage: onRenderStage,
             onProgress: onTrackedRenderProgress,
           });
+          if (rendered && typeof rendered === 'object') {
+            notifyState({
+              ...(rendered.webglRenderer ? { gpu_renderer: rendered.webglRenderer } : {}),
+              ...(rendered.videoEncoder ? { hw_encoder: rendered.videoEncoder } : {}),
+            });
+          }
         } finally {
           if (releaseRenderSlot) {
             releaseRenderSlot();
@@ -1318,6 +1366,9 @@ export async function executeJob({
         err = abortErrorFromSignal(signal, rawErr?.message || 'Job aborted remotely');
       }
       const cls = classifyWorkerError(err);
+      if (cls.kind !== 'interrupted' && cls.kind !== 'cancelled') {
+        notifyState({ last_error_summary: `${currentStage}: ${err?.message || String(err)}` });
+      }
 
       if (cls.kind === 'cancelled') {
         log(`Job ${jobId} was cancelled or removed on server; cleaning up local checkpoint.`);

@@ -12,9 +12,14 @@ import { createWakeLock } from './wake-lock.mjs';
 import { executeJob, isResumableJobError, WorkerInterruptedError, WorkerJobAbortedError } from './pipeline.mjs';
 import { abortErrorFromSignal, heartbeatFilePath, isPathInsideRoot, jobsDir as defaultJobsDir, linkAbortSignals, panfluenceHome, pidFilePath, safeJobPath } from './platform.mjs';
 import {
+  buildRenderTelemetry,
   collectDiagnostics,
+  DEFAULT_PRUNE_MAX_AGE_HOURS,
   isAllowedRemoteAction,
   isSafeJobId,
+  MAX_PRUNE_MAX_AGE_HOURS,
+  MIN_PRUNE_MAX_AGE_HOURS,
+  pruneWorkerCache,
   readControlState,
   scrubDiagnosticsText,
   writeControlState,
@@ -272,6 +277,14 @@ export class WorkerRunner {
     this._pendingResumeJobIds = new Set();
     this._fatalErr = null;
     this._lastRamLogAt = 0;
+    this._renderTelemetry = {
+      frame: null,
+      totalFrames: null,
+      msPerFrame: null,
+      gpuRenderer: null,
+      hwEncoder: null,
+      lastErrorSummary: null,
+    };
     this._resumableBackoffMs = 0;
     this._resumableDelayUntil = 0;
     this._deterministicBackoffByJob = new Map();
@@ -401,6 +414,15 @@ export class WorkerRunner {
       ...(memoryPressure && Number.isFinite(memoryPressure.usedRatio)
         ? { ram_used_pct: Math.round(memoryPressure.usedRatio * 100) }
         : {}),
+      render_telemetry: buildRenderTelemetry({
+        home: this.home,
+        frame: active ? (this._activeJobs.get(active.job_id)?.frame ?? this._renderTelemetry.frame) : this._renderTelemetry.frame,
+        totalFrames: active ? (this._activeJobs.get(active.job_id)?.totalFrames ?? this._renderTelemetry.totalFrames) : this._renderTelemetry.totalFrames,
+        msPerFrame: active ? (this._activeJobs.get(active.job_id)?.msPerFrame ?? this._renderTelemetry.msPerFrame) : this._renderTelemetry.msPerFrame,
+        gpuRenderer: this._renderTelemetry.gpuRenderer,
+        hwEncoder: this._renderTelemetry.hwEncoder,
+        lastErrorSummary: this._renderTelemetry.lastErrorSummary,
+      }),
     };
   }
 
@@ -937,6 +959,34 @@ export class WorkerRunner {
             }
           }
         }
+      } else if (action === 'prune_cache') {
+        const rawHours = params?.max_age_hours;
+        if (
+          rawHours !== undefined
+          && rawHours !== null
+          && (typeof rawHours === 'boolean' || !Number.isInteger(Number(rawHours)) || Number(rawHours) < MIN_PRUNE_MAX_AGE_HOURS || Number(rawHours) > MAX_PRUNE_MAX_AGE_HOURS)
+        ) {
+          ack = { command_id: id, status: 'failed', result: { ok: false, action: 'prune_cache', error: 'invalid_max_age_hours' } };
+        } else {
+          const maxAgeHours = rawHours === undefined || rawHours === null ? DEFAULT_PRUNE_MAX_AGE_HOURS : Number(rawHours);
+          const pruned = pruneWorkerCache({
+            home: this.home,
+            jobsDir: this.runtime?.jobsDir || defaultJobsDir(this.home),
+            activeJobIds: new Set(this._activeJobs.keys()),
+            maxAgeHours,
+          });
+          this.log(`Remote control prune_cache: removed ${pruned.removed_count} stale entries, freed ${pruned.freed_mb} MB (max_age_hours=${maxAgeHours}).`);
+          ack = {
+            command_id: id,
+            status: 'acked',
+            result: {
+              ok: true,
+              action: 'prune_cache',
+              freed_mb: pruned.freed_mb,
+              removed_count: pruned.removed_count,
+            },
+          };
+        }
       } else if (action === 'restart') {
         this._restarting = true;
         const abortedJobs = await this._abortAllJobsForControl(
@@ -1158,12 +1208,34 @@ export class WorkerRunner {
             if (!patch || typeof patch !== 'object') return;
             if (typeof patch.stage === 'string') entry.stage = patch.stage;
             if (Number.isFinite(Number(patch.progress_pct))) entry.progressPct = Number(patch.progress_pct);
-            if (patch.frame !== undefined) entry.frame = patch.frame;
-            if (patch.total_frames !== undefined) entry.totalFrames = patch.total_frames;
+            if (patch.frame !== undefined) {
+              entry.frame = patch.frame;
+              this._renderTelemetry.frame = patch.frame;
+            }
+            if (patch.total_frames !== undefined) {
+              entry.totalFrames = patch.total_frames;
+              this._renderTelemetry.totalFrames = patch.total_frames;
+            }
+            if (patch.ms_per_frame !== undefined) {
+              entry.msPerFrame = patch.ms_per_frame;
+              this._renderTelemetry.msPerFrame = patch.ms_per_frame;
+            }
+            if (patch.gpu_renderer !== undefined && patch.gpu_renderer !== null) {
+              this._renderTelemetry.gpuRenderer = patch.gpu_renderer;
+            }
+            if (patch.hw_encoder !== undefined && patch.hw_encoder !== null) {
+              this._renderTelemetry.hwEncoder = patch.hw_encoder;
+            }
+            if (patch.last_error_summary !== undefined && patch.last_error_summary !== null) {
+              this._renderTelemetry.lastErrorSummary = patch.last_error_summary;
+            }
           },
           log: this.log,
         });
         entry.completed = true;
+        this._renderTelemetry.frame = null;
+        this._renderTelemetry.totalFrames = null;
+        this._renderTelemetry.msPerFrame = null;
         this._pendingResumeJobIds.delete(claim.job_id);
         this._deterministicBackoffByJob.delete(claim.job_id);
         this._resumableBackoffMs = 0;
