@@ -4,6 +4,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline as streamPipeline } from 'node:stream/promises';
 import { WORKER_VERSION } from './cli.mjs';
+import { abortErrorFromSignal, linkAbortSignals, WorkerInterruptedError } from './platform.mjs';
 
 const TRANSIENT_ERROR_CODES = new Set([
   'ECONNRESET',
@@ -45,7 +46,7 @@ export function isLeaseExpiredError(err) {
 }
 
 export function isTransientNetworkError(err) {
-  if (!err || err.isProcessTimeout || err.isAuthoringError) return false;
+  if (!err || err.isProcessTimeout || err.isAuthoringError || err instanceof WorkerInterruptedError || err.interrupted || err.isRemoteJobAbort || err.name === 'AbortError') return false;
   if (err instanceof WorkerApiError) {
     return err.status === 0 || err.status === 408 || err.status === 429 || (err.status >= 500 && err.status <= 599);
   }
@@ -55,8 +56,22 @@ export function isTransientNetworkError(err) {
   return /fetch failed|network|socket hang up|econnreset|etimedout|enotfound|eai_again|epipe|timed out/i.test(msg);
 }
 
-function defaultSleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+function defaultSleep(ms, signal = null) {
+  if (signal?.aborted) {
+    return Promise.reject(abortErrorFromSignal(signal, 'Retry sleep aborted'));
+  }
+  return new Promise((resolve, reject) => {
+    let timer = null;
+    const onAbort = () => {
+      if (timer) clearTimeout(timer);
+      reject(abortErrorFromSignal(signal, 'Retry sleep aborted'));
+    };
+    timer = setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    if (signal) signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 export async function withRetry(fn, {
@@ -66,13 +81,20 @@ export async function withRetry(fn, {
   shouldRetry = isTransientNetworkError,
   sleepFn = defaultSleep,
   onRetry = null,
+  signal = null,
 } = {}) {
   const attempts = Math.max(1, Number(maxAttempts) || 1);
   let lastErr;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
+    if (signal?.aborted) {
+      throw abortErrorFromSignal(signal, 'Request aborted');
+    }
     try {
       return await fn(attempt);
     } catch (err) {
+      if (signal?.aborted) {
+        throw abortErrorFromSignal(signal, err?.message || 'Request aborted');
+      }
       lastErr = err;
       if (attempt >= attempts || !shouldRetry(err, attempt)) {
         throw err;
@@ -81,7 +103,7 @@ export async function withRetry(fn, {
       if (typeof onRetry === 'function') {
         onRetry(err, attempt, delay);
       }
-      await sleepFn(delay);
+      await sleepFn(delay, signal);
     }
   }
   throw lastErr;
@@ -104,20 +126,24 @@ export class LocalWorkerClient {
     };
   }
 
-  async _json(method, routePath, body = undefined, extraHeaders = {}, { timeoutMs = this.requestTimeoutMs } = {}) {
+  async _json(method, routePath, body = undefined, extraHeaders = {}, { timeoutMs = this.requestTimeoutMs, signal = null } = {}) {
+    if (signal?.aborted) {
+      throw abortErrorFromSignal(signal, `${method} ${routePath} aborted`);
+    }
     const headers = {
       Authorization: `Bearer ${this.token}`,
       'User-Agent': `panfluence-worker/${WORKER_VERSION}`,
       Accept: 'application/json',
       ...extraHeaders,
     };
-    const controller = new AbortController();
+    const timeoutController = new AbortController();
     const safeTimeoutMs = Math.max(100, Number(timeoutMs) || DEFAULT_REQUEST_TIMEOUT_MS);
     const timer = setTimeout(() => {
-      controller.abort(new Error(`${method} ${routePath} timed out after ${safeTimeoutMs}ms`));
+      timeoutController.abort(new Error(`${method} ${routePath} timed out after ${safeTimeoutMs}ms`));
     }, safeTimeoutMs);
+    const linked = linkAbortSignals(timeoutController.signal, signal);
 
-    const init = { method, headers, signal: controller.signal };
+    const init = { method, headers, signal: linked.signal };
     if (body !== undefined) {
       headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);
@@ -128,7 +154,10 @@ export class LocalWorkerClient {
       res = await this.fetchFn(`${this.apiUrl}${routePath}`, init);
       text = await res.text();
     } catch (err) {
-      if (controller.signal.aborted) {
+      if (signal?.aborted) {
+        throw abortErrorFromSignal(signal, `${method} ${routePath} aborted`);
+      }
+      if (timeoutController.signal.aborted) {
         const timeoutErr = new Error(`${method} ${routePath} timed out after ${safeTimeoutMs}ms`);
         timeoutErr.code = 'ETIMEDOUT';
         throw timeoutErr;
@@ -136,6 +165,7 @@ export class LocalWorkerClient {
       throw err;
     } finally {
       clearTimeout(timer);
+      linked.cleanup();
     }
     let parsed = null;
     try {
@@ -162,12 +192,12 @@ export class LocalWorkerClient {
     return this._json('POST', '/v1/local-worker/claim', payload);
   }
 
-  getBundle(jobId, leaseToken) {
+  getBundle(jobId, leaseToken, { signal = null } = {}) {
     return withRetry(
       () => this._json('GET', `/v1/local-worker/jobs/${encodeURIComponent(jobId)}/bundle`, undefined, {
         'X-RF-Lease-Token': leaseToken,
-      }),
-      this.retry,
+      }, { signal }),
+      { ...this.retry, signal },
     );
   }
 
@@ -190,21 +220,41 @@ export class LocalWorkerClient {
     );
   }
 
-  getUploadUrls(jobId, { leaseToken, files = ['reel.mp4'] }) {
+  getUploadUrls(jobId, { leaseToken, files = ['reel.mp4'], signal = null }) {
     return withRetry(
       () => this._json('POST', `/v1/local-worker/jobs/${encodeURIComponent(jobId)}/upload-url`, {
         lease_token: leaseToken,
         files,
-      }),
-      this.retry,
+      }, {}, { signal }),
+      { ...this.retry, signal },
     );
   }
 
-  completeJob(jobId, payload) {
+  completeJob(jobId, payload, { signal = null } = {}) {
     return withRetry(
-      () => this._json('POST', `/v1/local-worker/jobs/${encodeURIComponent(jobId)}/complete`, payload),
-      this.retry,
+      () => this._json('POST', `/v1/local-worker/jobs/${encodeURIComponent(jobId)}/complete`, payload, {}, { signal }),
+      { ...this.retry, signal },
     );
+  }
+
+  releaseJob(jobId, { leaseToken, reason = 'abort' } = {}) {
+    return this._json('POST', `/v1/local-worker/jobs/${encodeURIComponent(jobId)}/release`, {
+      lease_token: leaseToken,
+      reason: String(reason || 'abort').slice(0, 64),
+    });
+  }
+
+  ackCommand({ command_id, status = 'acked', result = {} }, { retry = false } = {}) {
+    const payload = {
+      command_id: String(command_id || ''),
+      status: status === 'failed' ? 'failed' : 'acked',
+      result: result && typeof result === 'object' ? result : {},
+    };
+    if (!retry) return this._json('POST', '/v1/local-worker/command-ack', payload);
+    return withRetry(() => this._json('POST', '/v1/local-worker/command-ack', payload), {
+      ...this.retry,
+      maxAttempts: Math.min(3, this.retry.maxAttempts),
+    });
   }
 
   failJob(jobId, { leaseToken, error, stage = 'local_worker', retryable = false }) {
@@ -300,8 +350,11 @@ export class LocalWorkerClient {
     return { url: resolved.href, headers, isSameApiAsset };
   }
 
-  async downloadFile(signedUrl, destPath, { leaseToken = null } = {}) {
+  async downloadFile(signedUrl, destPath, { leaseToken = null, signal = null } = {}) {
     return withRetry(async () => {
+      if (signal?.aborted) {
+        throw abortErrorFromSignal(signal, 'Asset download aborted');
+      }
       const tmpPath = path.join(
         path.dirname(destPath),
         `.${path.basename(destPath)}.${process.pid}.${randomBytes(4).toString('hex')}.part`,
@@ -312,6 +365,7 @@ export class LocalWorkerClient {
           method: 'GET',
           ...(Object.keys(req.headers).length > 0 ? { headers: req.headers } : {}),
           ...(req.isSameApiAsset ? { redirect: 'error' } : {}),
+          ...(signal ? { signal } : {}),
         };
         const res = await this.fetchFn(req.url, init);
         if (!res.ok) {
@@ -336,7 +390,7 @@ export class LocalWorkerClient {
         }
         if (res.body) {
           const nodeStream = Readable.fromWeb(res.body);
-          await streamPipeline(nodeStream, createWriteStream(tmpPath));
+          await streamPipeline(nodeStream, createWriteStream(tmpPath), signal ? { signal } : {});
         } else {
           const buf = Buffer.from(await res.arrayBuffer());
           const out = createWriteStream(tmpPath);
@@ -350,29 +404,47 @@ export class LocalWorkerClient {
         return statSync(destPath).size;
       } catch (err) {
         try { rmSync(tmpPath, { force: true }); } catch {}
+        if (signal?.aborted) {
+          throw abortErrorFromSignal(signal, 'Asset download aborted');
+        }
         throw err;
       }
-    }, this.retry);
+    }, { ...this.retry, signal });
   }
 
-  async uploadFile(signedUrl, filePath, contentType = 'application/octet-stream', extraHeaders = {}) {
+  async uploadFile(signedUrl, filePath, contentType = 'application/octet-stream', extraHeaders = {}, { signal = null } = {}) {
     const size = statSync(filePath).size;
     return withRetry(async () => {
-      const stream = createReadStream(filePath);
-      const res = await this.fetchFn(signedUrl, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': contentType,
-          'Content-Length': String(size),
-          ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
-        },
-        body: Readable.toWeb(stream),
-        duplex: 'half',
-      });
-      if (!res.ok) {
-        throw new WorkerApiError(`Artifact upload failed (HTTP ${res.status})`, { status: res.status, storage: true });
+      if (signal?.aborted) {
+        throw abortErrorFromSignal(signal, 'Artifact upload aborted');
       }
-      return size;
-    }, this.retry);
+      const stream = createReadStream(filePath);
+      const onAbort = signal ? () => { try { stream.destroy(); } catch {} } : null;
+      if (signal && onAbort) signal.addEventListener('abort', onAbort, { once: true });
+      try {
+        const res = await this.fetchFn(signedUrl, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': contentType,
+            'Content-Length': String(size),
+            ...(extraHeaders && typeof extraHeaders === 'object' ? extraHeaders : {}),
+          },
+          body: Readable.toWeb(stream),
+          duplex: 'half',
+          ...(signal ? { signal } : {}),
+        });
+        if (!res.ok) {
+          throw new WorkerApiError(`Artifact upload failed (HTTP ${res.status})`, { status: res.status, storage: true });
+        }
+        return size;
+      } catch (err) {
+        if (signal?.aborted) {
+          throw abortErrorFromSignal(signal, 'Artifact upload aborted');
+        }
+        throw err;
+      } finally {
+        if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      }
+    }, { ...this.retry, signal });
   }
 }

@@ -1,4 +1,5 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
 import { atomicWriteFile, listResumableJobIds } from './checkpoint.mjs';
 import {
   isJobCancelledError,
@@ -8,8 +9,15 @@ import {
 import { createAiUsageTracker } from './ai-usage.mjs';
 import { getAiAuthHealthSnapshot } from './director.mjs';
 import { createWakeLock } from './wake-lock.mjs';
-import { executeJob, isResumableJobError, WorkerInterruptedError } from './pipeline.mjs';
-import { heartbeatFilePath, panfluenceHome, pidFilePath } from './platform.mjs';
+import { executeJob, isResumableJobError, WorkerInterruptedError, WorkerJobAbortedError } from './pipeline.mjs';
+import { abortErrorFromSignal, heartbeatFilePath, isPathInsideRoot, jobsDir as defaultJobsDir, linkAbortSignals, panfluenceHome, pidFilePath, safeJobPath } from './platform.mjs';
+import {
+  collectDiagnostics,
+  isAllowedRemoteAction,
+  isSafeJobId,
+  readControlState,
+  writeControlState,
+} from './remote-control.mjs';
 import {
   DEFAULT_UPDATE_CHECK_INTERVAL_MS,
   DEFAULT_UPDATE_RETRY_COOLDOWN_MS,
@@ -183,6 +191,7 @@ export class WorkerRunner {
     executeJobFn = executeJob,
     usageTracker = null,
     wakeLock = null,
+    claimsPaused = null,
     log = () => {},
   }) {
     this.client = client;
@@ -234,6 +243,16 @@ export class WorkerRunner {
 
     this.stopping = false;
     this.updateRestartRequested = false;
+    this.restartRequested = false;
+    this.claimsPaused = typeof claimsPaused === 'boolean'
+      ? claimsPaused
+      : Boolean(readControlState(this.home).claims_paused);
+    this._forceUpdating = false;
+    this._restarting = false;
+    this._latestUpdateMeta = null;
+    this._processedCommandIds = new Map();
+    this._inflightCommandIds = new Set();
+    this._commandQueuePromise = Promise.resolve();
     this._updateVerified = false;
     this._pendingUpdate = null;
     this._updating = false;
@@ -374,6 +393,7 @@ export class WorkerRunner {
       background_service: this.backgroundService,
       active_jobs: this._activeJobs.size,
       active_renders: this.renderSemaphore.activeCount,
+      claims_paused: Boolean(this.claimsPaused),
       ...aiHealth,
       ...(aiUsage ? { ai_usage: aiUsage } : {}),
       ...(memoryPressure && Number.isFinite(memoryPressure.usedRatio)
@@ -409,6 +429,20 @@ export class WorkerRunner {
 
   _observeHeartbeatUpdate(res) {
     if (!res || typeof res !== 'object' || !res.latest_worker_version) return;
+    const rawVer = String(res.latest_worker_version).trim();
+    if (rawVer) {
+      let resolvedUrl = null;
+      if (typeof res.worker_update_url === 'string' && res.worker_update_url.trim()) {
+        resolvedUrl = res.worker_update_url.trim();
+      } else {
+        try { resolvedUrl = defaultUpdateUrlForVersion(rawVer); } catch {}
+      }
+      const rawShaMeta = res.worker_update_sha256;
+      const resolvedSha = (rawShaMeta === undefined || rawShaMeta === null || rawShaMeta === '')
+        ? null
+        : (typeof rawShaMeta === 'string' ? rawShaMeta.trim() : rawShaMeta);
+      this._latestUpdateMeta = { version: rawVer, url: resolvedUrl, sha256: resolvedSha };
+    }
     if (this._updating || this.stopping) return;
     const currentVersion = this.hostInfo?.worker_version;
     const check = shouldAttemptAutoUpdate({
@@ -499,7 +533,368 @@ export class WorkerRunner {
     try {
       this._observeHeartbeatUpdate(res);
     } catch {}
+    try {
+      this._observeHeartbeatJobControl(active, res);
+    } catch {}
+    try {
+      if (Array.isArray(res?.commands) && res.commands.length > 0) {
+        this._enqueueRemoteCommands(res.commands);
+      }
+    } catch {}
     return res;
+  }
+
+  _abortSingleJob(jobId, { action = 'abort', preserveCheckpoint = undefined, releaseOnAbort = false, reason = null } = {}) {
+    const entry = this._activeJobs.get(jobId);
+    if (!entry) return false;
+    const normalizedAction = String(action || 'abort').trim().toLowerCase();
+    const keepCp = preserveCheckpoint === undefined ? normalizedAction !== 'cancel' : Boolean(preserveCheckpoint);
+    entry.releaseOnAbort = Boolean(entry.releaseOnAbort || releaseOnAbort);
+    entry.abortReasonAction = normalizedAction;
+    if (!entry.jobAbort.signal.aborted) {
+      const msg = reason || `Job ${jobId} aborted (${normalizedAction})`;
+      this.log(msg);
+      try {
+        entry.jobAbort.abort(new WorkerJobAbortedError(normalizedAction, msg, { preserveCheckpoint: keepCp }));
+      } catch {}
+    }
+    return true;
+  }
+
+  _observeHeartbeatJobControl(active, res) {
+    if (!active || !active.job_id || !res || typeof res !== 'object') return;
+    const rawAction = typeof res.job_action === 'string' ? res.job_action.trim().toLowerCase() : '';
+    const targetJobId = (typeof res.job_action_job_id === 'string' && res.job_action_job_id.trim())
+      ? res.job_action_job_id.trim()
+      : active.job_id;
+    if (rawAction === 'abort' || rawAction === 'pause' || rawAction === 'cancel') {
+      this._abortSingleJob(targetJobId, {
+        action: rawAction,
+        preserveCheckpoint: rawAction !== 'cancel',
+        releaseOnAbort: false,
+        reason: `Server heartbeat requested '${rawAction}' for job ${targetJobId}`,
+      });
+      return;
+    }
+    if (res.lease_renewed === false) {
+      this._abortSingleJob(active.job_id, {
+        action: 'abort',
+        preserveCheckpoint: true,
+        releaseOnAbort: false,
+        reason: `Server heartbeat reported lease not renewed for job ${active.job_id}; aborting active execution while preserving checkpoint.`,
+      });
+    }
+  }
+
+  _recordProcessedCommand(id, ackPayload) {
+    if (this._processedCommandIds.size >= 500) {
+      const oldestKey = this._processedCommandIds.keys().next().value;
+      if (oldestKey !== undefined) this._processedCommandIds.delete(oldestKey);
+    }
+    this._processedCommandIds.set(id, ackPayload);
+  }
+
+  async _sendCommandAck(ackPayload) {
+    if (typeof this.client?.ackCommand !== 'function') return;
+    try {
+      await this.client.ackCommand(ackPayload, { retry: false });
+    } catch (err) {
+      this.log(`Remote command ACK warning (${ackPayload.command_id}): ${err?.message || String(err)}`);
+    }
+  }
+
+  _enqueueRemoteCommands(commands) {
+    if (!Array.isArray(commands) || commands.length === 0) return;
+    for (const rawCmd of commands) {
+      if (!rawCmd || typeof rawCmd !== 'object') continue;
+      const id = typeof rawCmd.id === 'string' ? rawCmd.id.trim() : '';
+      if (!id) continue;
+      if (this._inflightCommandIds.has(id)) continue;
+      if (this._processedCommandIds.has(id)) {
+        // Idempotent recovery: never re-run the command; optionally re-ACK cached result.
+        const cached = this._processedCommandIds.get(id);
+        if (cached) {
+          this._sendCommandAck(cached).catch(() => {});
+        }
+        continue;
+      }
+      this._inflightCommandIds.add(id);
+      this._commandQueuePromise = this._commandQueuePromise
+        .then(() => this._executeRemoteCommand({
+          id,
+          action: typeof rawCmd.action === 'string' ? rawCmd.action.trim() : '',
+          params: rawCmd.params && typeof rawCmd.params === 'object' ? rawCmd.params : {},
+        }))
+        .catch((err) => {
+          this.log(`Remote command execution error (${id}): ${err?.message || String(err)}`);
+        })
+        .finally(() => {
+          this._inflightCommandIds.delete(id);
+        });
+    }
+  }
+
+  async _abortAllJobsForControl(reasonAction, message, { waitMs = 5000 } = {}) {
+    const entries = [...this._activeJobs.values()];
+    const abortedJobIds = [];
+    for (const entry of entries) {
+      const jid = entry.claim.job_id;
+      if (this._abortSingleJob(jid, {
+        action: reasonAction,
+        preserveCheckpoint: true,
+        releaseOnAbort: true,
+        reason: message,
+      })) {
+        abortedJobIds.push(jid);
+      }
+    }
+    if (entries.length > 0) {
+      const allSettled = Promise.allSettled(entries.map((e) => e.promise));
+      await Promise.race([
+        allSettled,
+        new Promise((resolve) => {
+          const t = setTimeout(resolve, Math.max(100, waitMs));
+          if (typeof t.unref === 'function') t.unref();
+        }),
+      ]);
+    }
+    return abortedJobIds;
+  }
+
+  async _executeRemoteCommand(cmd) {
+    const { id, action, params } = cmd;
+    if (!isAllowedRemoteAction(action)) {
+      this.log(`Rejected unsupported remote control action: '${String(action).slice(0, 64)}'`);
+      const ack = { command_id: id, status: 'failed', result: { ok: false, error: 'unsupported_action' } };
+      this._recordProcessedCommand(id, ack);
+      await this._sendCommandAck(ack);
+      return;
+    }
+
+    let ack;
+    try {
+      if (action === 'abort_job') {
+        const jobId = typeof params.job_id === 'string' ? params.job_id : '';
+        if (!isSafeJobId(jobId)) {
+          ack = { command_id: id, status: 'failed', result: { ok: false, error: 'invalid_job_id' } };
+        } else {
+          const preserveCheckpoint = params.preserve_checkpoint !== false;
+          const entry = this._activeJobs.get(jobId);
+          const wasActive = this._abortSingleJob(jobId, {
+            action: preserveCheckpoint ? 'abort' : 'cancel',
+            preserveCheckpoint,
+            releaseOnAbort: preserveCheckpoint,
+            reason: `Remote control abort_job for ${jobId} (preserve_checkpoint=${preserveCheckpoint})`,
+          });
+          let settled = !wasActive;
+          if (wasActive && entry?.promise) {
+            await Promise.race([
+              entry.promise.then(() => { settled = true; }).catch(() => { settled = true; }),
+              new Promise((resolve) => {
+                const t = setTimeout(resolve, 2500);
+                if (typeof t.unref === 'function') t.unref();
+              }),
+            ]);
+          }
+          ack = {
+            command_id: id,
+            status: 'acked',
+            result: {
+              ok: true,
+              action: 'abort_job',
+              job_id: jobId,
+              aborted: wasActive,
+              settled,
+              preserve_checkpoint: preserveCheckpoint,
+            },
+          };
+        }
+      } else if (action === 'pause_claims' || action === 'resume_claims') {
+        this.claimsPaused = action === 'pause_claims';
+        writeControlState(this.home, { claims_paused: this.claimsPaused });
+        this.log(this.claimsPaused
+          ? 'Remote control paused new job claims (worker remains online and heartbeating).'
+          : 'Remote control resumed job claims.');
+        if (!this.claimsPaused) {
+          this._wake();
+        }
+        ack = {
+          command_id: id,
+          status: 'acked',
+          result: { ok: true, action, claims_paused: this.claimsPaused },
+        };
+      } else if (action === 'clear_job_checkpoint') {
+        const jobId = typeof params.job_id === 'string' ? params.job_id : '';
+        if (!isSafeJobId(jobId)) {
+          ack = { command_id: id, status: 'failed', result: { ok: false, error: 'invalid_job_id' } };
+        } else {
+          const jobsRoot = this.runtime?.jobsDir || defaultJobsDir(this.home);
+          const jobRoot = safeJobPath(jobsRoot, jobId);
+          if (!isPathInsideRoot(jobRoot, jobsRoot) || path.resolve(jobRoot) === path.resolve(jobsRoot)) {
+            ack = { command_id: id, status: 'failed', result: { ok: false, error: 'unsafe_job_path' } };
+          } else {
+            const entry = this._activeJobs.get(jobId);
+            const wasActive = this._abortSingleJob(jobId, {
+              action: 'cancel',
+              preserveCheckpoint: false,
+              releaseOnAbort: true,
+              reason: `Remote control clear_job_checkpoint aborting active job ${jobId}`,
+            });
+            if (wasActive && entry?.promise) {
+              await Promise.race([
+                entry.promise.catch(() => {}),
+                new Promise((resolve) => {
+                  const t = setTimeout(resolve, 3000);
+                  if (typeof t.unref === 'function') t.unref();
+                }),
+              ]);
+            }
+            const existed = existsSync(jobRoot);
+            if (existed) {
+              rmSync(jobRoot, { recursive: true, force: true });
+            }
+            this._pendingResumeJobIds.delete(jobId);
+            this._deterministicBackoffByJob.delete(jobId);
+            ack = {
+              command_id: id,
+              status: 'acked',
+              result: { ok: true, action: 'clear_job_checkpoint', job_id: jobId, cleared: existed, was_active: wasActive },
+            };
+          }
+        }
+      } else if (action === 'fetch_diagnostics') {
+        const diagnostics = collectDiagnostics({
+          home: this.home,
+          hostInfo: this.hostInfo,
+          activeJobs: [...this._activeJobs.values()],
+          claimsPaused: this.claimsPaused,
+          wakeLock: this.wakeLock,
+          tailLines: params.tail_lines,
+          nowFn: this.nowFn,
+        });
+        ack = {
+          command_id: id,
+          status: 'acked',
+          result: { ok: true, action: 'fetch_diagnostics', diagnostics },
+        };
+      } else if (action === 'force_update') {
+        if (this._forceUpdating || this._updating) {
+          ack = { command_id: id, status: 'acked', result: { ok: true, action: 'force_update', updated: false, reason: 'already_updating' } };
+        } else {
+          let meta = this._pendingUpdate || this._latestUpdateMeta;
+          if (!meta || !meta.version) {
+            try {
+              const fresh = await this.client.heartbeat(this._heartbeatPayload(this._currentActiveClaim()), { retry: false });
+              this._observeHeartbeatUpdate(fresh);
+              meta = this._pendingUpdate || this._latestUpdateMeta;
+            } catch {}
+          }
+          const currentVersion = this.hostInfo?.worker_version;
+          const targetVersion = meta?.version || null;
+          const check = shouldAttemptAutoUpdate({
+            enabled: true,
+            once: this.once,
+            dryRun: this.dryRun,
+            home: this.home,
+            entryPath: this.entryPath,
+            currentVersion,
+            latestVersion: targetVersion,
+            activeJobCount: 0,
+            env: this.env,
+          });
+          if (!check.allowed) {
+            ack = {
+              command_id: id,
+              status: 'acked',
+              result: {
+                ok: true,
+                action: 'force_update',
+                updated: false,
+                reason: check.reason,
+                current_version: currentVersion || null,
+                latest_version: targetVersion,
+              },
+            };
+          } else {
+            this._forceUpdating = true;
+            this._updateCooldownUntil = 0;
+            const abortedJobs = await this._abortAllJobsForControl(
+              'abort',
+              `Remote control force_update to v${check.targetVersion}: aborting active job while preserving checkpoint`,
+            );
+            if (this._activeJobs.size > 0) {
+              this._forceUpdating = false;
+              ack = {
+                command_id: id,
+                status: 'failed',
+                result: { ok: false, action: 'force_update', error: 'active_jobs_did_not_settle', aborted_jobs: abortedJobs },
+              };
+            } else {
+              this._pendingUpdate = {
+                version: check.targetVersion,
+                url: meta?.url || defaultUpdateUrlForVersion(check.targetVersion),
+                sha256: meta?.sha256 || null,
+              };
+              const applied = await this._applyPendingUpdate();
+              if (applied) {
+                ack = {
+                  command_id: id,
+                  status: 'acked',
+                  result: {
+                    ok: true,
+                    action: 'force_update',
+                    updated: true,
+                    from: currentVersion || null,
+                    to: check.targetVersion,
+                    aborted_jobs: abortedJobs,
+                  },
+                };
+                this._recordProcessedCommand(id, ack);
+                await this._sendCommandAck(ack);
+                this.updateRestartRequested = true;
+                this.stopping = true;
+                this._wake();
+                return;
+              }
+              this._forceUpdating = false;
+              ack = {
+                command_id: id,
+                status: 'failed',
+                result: { ok: false, action: 'force_update', error: 'self_update_failed', aborted_jobs: abortedJobs },
+              };
+            }
+          }
+        }
+      } else if (action === 'restart') {
+        this._restarting = true;
+        const abortedJobs = await this._abortAllJobsForControl(
+          'abort',
+          'Remote control restart: aborting active job while preserving checkpoint',
+        );
+        ack = {
+          command_id: id,
+          status: 'acked',
+          result: { ok: true, action: 'restart', restarting: true, aborted_jobs: abortedJobs },
+        };
+        this._recordProcessedCommand(id, ack);
+        await this._sendCommandAck(ack);
+        this.restartRequested = true;
+        this.stopping = true;
+        this._wake();
+        return;
+      }
+    } catch (err) {
+      ack = {
+        command_id: id,
+        status: 'failed',
+        result: { ok: false, action, error: String(err?.message || err).slice(0, 400) },
+      };
+    }
+
+    if (ack) {
+      this._recordProcessedCommand(id, ack);
+      await this._sendCommandAck(ack);
+    }
   }
 
   _ensureLeaseHeartbeat() {
@@ -579,18 +974,17 @@ export class WorkerRunner {
     return Boolean(entry && entry.delayUntil > now);
   }
 
-  _abortableWaitUntil(untilMs) {
+  _abortableWaitUntil(untilMs, signal = this._abortController.signal) {
     const waitMs = untilMs - Date.now();
     if (waitMs <= 0) return Promise.resolve();
-    const signal = this._abortController.signal;
     if (signal.aborted) {
-      return Promise.reject(new WorkerInterruptedError('Worker shutdown aborted deterministic backoff wait'));
+      return Promise.reject(abortErrorFromSignal(signal, 'Worker shutdown aborted deterministic backoff wait'));
     }
     return new Promise((resolve, reject) => {
       let timer = null;
       const onAbort = () => {
         if (timer) clearTimeout(timer);
-        reject(new WorkerInterruptedError('Worker shutdown aborted deterministic backoff wait'));
+        reject(abortErrorFromSignal(signal, 'Worker shutdown aborted deterministic backoff wait'));
       };
       timer = setTimeout(() => {
         signal.removeEventListener('abort', onAbort);
@@ -637,7 +1031,23 @@ export class WorkerRunner {
   _launchClaim(claim) {
     // R2 fix #2: Register active job entry BEFORE invoking executeJobFn synchronously
     // so sync throws or sync stop() calls cannot leak a slot or cancel active lease heartbeats.
-    const entry = { claim, promise: null };
+    const jobAbort = new AbortController();
+    const linked = linkAbortSignals(this._abortController.signal, jobAbort.signal);
+    const entry = {
+      claim,
+      jobAbort,
+      signal: linked.signal,
+      cleanupSignal: linked.cleanup,
+      promise: null,
+      startedAt: this.nowFn(),
+      stage: 'claimed',
+      progressPct: 0,
+      frame: null,
+      totalFrames: null,
+      releaseOnAbort: false,
+      abortReasonAction: null,
+      completed: false,
+    };
     this._activeJobs.set(claim.job_id, entry);
     try { this.wakeLock?.acquire(); } catch {}
     this._ensureLeaseHeartbeat();
@@ -648,7 +1058,10 @@ export class WorkerRunner {
         if (detEntry && detEntry.delayUntil > Date.now()) {
           const waitS = Math.max(1, Math.round((detEntry.delayUntil - Date.now()) / 1000));
           this.log(`Job ${claim.job_id} cooling down ${waitS}s after repeated deterministic QualityGateError (lease heartbeat active).`);
-          await this._abortableWaitUntil(detEntry.delayUntil);
+          await this._abortableWaitUntil(detEntry.delayUntil, entry.signal);
+        }
+        if (entry.signal.aborted) {
+          throw abortErrorFromSignal(entry.signal, 'Job aborted before start');
         }
         if (this.stopping || this._fatalErr) {
           throw new WorkerInterruptedError('Worker stopping; skipping job retry after cooldown');
@@ -662,15 +1075,46 @@ export class WorkerRunner {
           ffmpegThreads: this.ffmpegThreads,
           voiceMutex: this.voiceMutex,
           renderSemaphore: this.renderSemaphore,
-          signal: this._abortController.signal,
+          signal: entry.signal,
+          onStateChange: (patch) => {
+            if (!patch || typeof patch !== 'object') return;
+            if (typeof patch.stage === 'string') entry.stage = patch.stage;
+            if (Number.isFinite(Number(patch.progress_pct))) entry.progressPct = Number(patch.progress_pct);
+            if (patch.frame !== undefined) entry.frame = patch.frame;
+            if (patch.total_frames !== undefined) entry.totalFrames = patch.total_frames;
+          },
           log: this.log,
         });
+        entry.completed = true;
         this._pendingResumeJobIds.delete(claim.job_id);
         this._deterministicBackoffByJob.delete(claim.job_id);
         this._resumableBackoffMs = 0;
         this._resumableDelayUntil = 0;
-      } catch (jobErr) {
-        if (isJobCancelledError(jobErr)) {
+      } catch (rawJobErr) {
+        let jobErr = rawJobErr;
+        if (
+          entry.jobAbort.signal.aborted
+          && !(rawJobErr instanceof WorkerJobAbortedError)
+          && (entry.jobAbort.signal.reason instanceof WorkerJobAbortedError || entry.jobAbort.signal.reason?.isRemoteJobAbort)
+        ) {
+          jobErr = abortErrorFromSignal(entry.jobAbort.signal, rawJobErr?.message || 'Job aborted remotely');
+        }
+        if (jobErr instanceof WorkerJobAbortedError || jobErr?.isRemoteJobAbort) {
+          if (jobErr.action === 'cancel' || jobErr.preserveCheckpoint === false) {
+            this._pendingResumeJobIds.delete(claim.job_id);
+            this._deterministicBackoffByJob.delete(claim.job_id);
+            this._resumableBackoffMs = 0;
+            this._resumableDelayUntil = 0;
+            this.log(`Job ${claim.job_id} aborted/cancelled remotely (checkpoint removed); will not re-claim.`);
+          } else if (jobErr.action === 'pause') {
+            this._pendingResumeJobIds.delete(claim.job_id);
+            this._deterministicBackoffByJob.delete(claim.job_id);
+            this.log(`Job ${claim.job_id} paused remotely; checkpoint preserved on disk.`);
+          } else {
+            this._pendingResumeJobIds.add(claim.job_id);
+            this.log(`Job ${claim.job_id} aborted remotely (${jobErr.action}); checkpoint preserved on disk.`);
+          }
+        } else if (isJobCancelledError(jobErr)) {
           this._pendingResumeJobIds.delete(claim.job_id);
           this._deterministicBackoffByJob.delete(claim.job_id);
           this._resumableBackoffMs = 0;
@@ -720,6 +1164,13 @@ export class WorkerRunner {
           }
         }
       } finally {
+        try { entry.cleanupSignal(); } catch {}
+        if (!entry.completed && entry.releaseOnAbort && typeof this.client?.releaseJob === 'function') {
+          await this.client.releaseJob(claim.job_id, {
+            leaseToken: claim.lease_token,
+            reason: entry.abortReasonAction || 'abort',
+          }).catch(() => {});
+        }
         this._activeJobs.delete(claim.job_id);
         try { this.wakeLock?.release(); } catch {}
         if (this._activeJobs.size === 0) {
@@ -727,7 +1178,9 @@ export class WorkerRunner {
         }
         this._refreshUsageBestEffort({ force: true });
         // R2 fix #3: Never clobber active_job_id to null while a sibling job is still active.
-        await this._sendHeartbeat(this._currentActiveClaim(), { retry: false }).catch(() => {});
+        if (!this._forceUpdating && !this._restarting) {
+          await this._sendHeartbeat(this._currentActiveClaim(), { retry: false }).catch(() => {});
+        }
         this._wake();
       }
     })();
@@ -790,6 +1243,11 @@ export class WorkerRunner {
             }
           }
 
+          if (this._forceUpdating || this._restarting) {
+            await this._sleep(this.pollMs);
+            continue;
+          }
+
           if (this._pendingUpdate && !this._updating) {
             if (this._activeJobs.size === 0) {
               const applied = await this._applyPendingUpdate();
@@ -803,6 +1261,17 @@ export class WorkerRunner {
               await this._sleep(this.pollMs);
               continue;
             }
+          }
+
+          if (this.claimsPaused) {
+            if (this.once && this._activeJobs.size === 0) break;
+            if (this._activeJobs.size === 0) {
+              const pausedMem = await this.readMemoryPressureFn().catch(() => null);
+              await this._sendHeartbeat(null, { retry: false, memoryPressure: pausedMem }).catch(() => {});
+            }
+            if (this.stopping || !this.claimsPaused || this._forceUpdating || this._restarting) continue;
+            await this._sleep(this.pollMs);
+            continue;
           }
 
           if (this._resumableDelayUntil > Date.now()) {

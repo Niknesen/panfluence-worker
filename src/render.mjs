@@ -1482,6 +1482,9 @@ export async function renderV2Timeline({
       ...(executablePath ? { executablePath } : {}),
       args: buildChromiumLaunchArgs({ platform }),
     });
+    if (signal?.aborted) {
+      throw new WorkerInterruptedError('Stage 4 render aborted after Chromium launch');
+    }
     try { applyPolitePriority(browser.process?.()?.pid, { platform }); } catch {}
 
     const context = await browser.newContext({
@@ -1537,19 +1540,29 @@ export async function renderV2Timeline({
     const pageErrors = [];
     page.on('pageerror', (err) => pageErrors.push(err?.message || String(err)));
 
-    await page.goto(`${server.baseUrl}/${relHtml}`, { waitUntil: 'load', timeout: 45_000 });
-    await page.evaluate(async () => {
-      try { await document.fonts?.ready; } catch {}
-      const vids = Array.from(document.querySelectorAll('video'));
-      await Promise.all(vids.map((v) => new Promise((resolve) => {
-        v.pause();
-        if (v.readyState >= 2) return resolve();
-        const done = () => resolve();
-        v.addEventListener('loadeddata', done, { once: true });
-        v.addEventListener('error', done, { once: true });
-        setTimeout(done, 4000);
-      })));
-    });
+    await withFrameTimeout(
+      page.goto(`${server.baseUrl}/${relHtml}`, { waitUntil: 'load', timeout: 45_000 }),
+      45_000,
+      'page.goto',
+      { signal },
+    );
+    await withFrameTimeout(
+      page.evaluate(async () => {
+        try { await document.fonts?.ready; } catch {}
+        const vids = Array.from(document.querySelectorAll('video'));
+        await Promise.all(vids.map((v) => new Promise((resolve) => {
+          v.pause();
+          if (v.readyState >= 2) return resolve();
+          const done = () => resolve();
+          v.addEventListener('loadeddata', done, { once: true });
+          v.addEventListener('error', done, { once: true });
+          setTimeout(done, 4000);
+        })));
+      }),
+      15_000,
+      'preload fonts/videos',
+      { signal },
+    );
 
     let cdp = null;
     try {

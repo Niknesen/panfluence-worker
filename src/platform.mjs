@@ -38,6 +38,10 @@ export function workerLogPath(home = panfluenceHome()) {
   return path.join(home, 'worker.log');
 }
 
+export function controlStatePath(home = panfluenceHome()) {
+  return path.join(home, 'control-state.json');
+}
+
 /**
  * Strictly validate a relative asset filename and resolve it inside jobDir.
  * Defends against POSIX and Windows path traversal (.., drive letters, UNC paths, NUL bytes).
@@ -747,6 +751,68 @@ export class WorkerInterruptedError extends Error {
     this.name = 'WorkerInterruptedError';
     this.interrupted = true;
   }
+}
+
+export class WorkerJobAbortedError extends WorkerInterruptedError {
+  constructor(action = 'abort', message = null, { preserveCheckpoint = undefined } = {}) {
+    const normalized = String(action || 'abort').trim().toLowerCase();
+    const defaultPreserve = normalized !== 'cancel';
+    super(message || `Job aborted remotely (${normalized})`);
+    this.name = 'WorkerJobAbortedError';
+    this.action = normalized;
+    this.preserveCheckpoint = preserveCheckpoint === undefined ? defaultPreserve : Boolean(preserveCheckpoint);
+    this.isRemoteJobAbort = true;
+    this.isJobCancel = normalized === 'cancel';
+  }
+}
+
+/**
+ * Extract a deterministic WorkerJobAbortedError / WorkerInterruptedError from an aborted AbortSignal.
+ */
+export function abortErrorFromSignal(signal, fallbackMessage = 'Operation aborted') {
+  const reason = signal?.reason;
+  if (reason instanceof WorkerJobAbortedError || reason instanceof WorkerInterruptedError) {
+    return reason;
+  }
+  if (reason && typeof reason === 'object' && reason.isRemoteJobAbort) {
+    return new WorkerJobAbortedError(reason.action || 'abort', reason.message || fallbackMessage, {
+      preserveCheckpoint: reason.preserveCheckpoint,
+    });
+  }
+  const msg = reason instanceof Error && reason.message ? reason.message : fallbackMessage;
+  return new WorkerInterruptedError(msg);
+}
+
+/**
+ * Link multiple AbortSignals cleanly without retaining listeners on long-lived parent signals.
+ * Always call cleanup() in a finally block.
+ */
+export function linkAbortSignals(...signals) {
+  const valid = signals.filter(Boolean);
+  const controller = new AbortController();
+  const listeners = [];
+  for (const sig of valid) {
+    if (sig.aborted) {
+      controller.abort(sig.reason);
+      return { signal: controller.signal, cleanup: () => {} };
+    }
+  }
+  for (const sig of valid) {
+    const onAbort = () => {
+      if (!controller.signal.aborted) {
+        controller.abort(sig.reason);
+      }
+    };
+    sig.addEventListener('abort', onAbort, { once: true });
+    listeners.push([sig, onAbort]);
+  }
+  const cleanup = () => {
+    for (const [sig, onAbort] of listeners) {
+      try { sig.removeEventListener('abort', onAbort); } catch {}
+    }
+    listeners.length = 0;
+  };
+  return { signal: controller.signal, cleanup };
 }
 
 export function isPathInsideRoot(targetPath, rootPath, platform = process.platform) {

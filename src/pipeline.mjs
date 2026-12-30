@@ -26,7 +26,7 @@ import {
   runV2Director,
   WorkerPauseError,
 } from './director.mjs';
-import { safeJobPath, spawnTool, terminateProcessTree, WorkerInterruptedError } from './platform.mjs';
+import { abortErrorFromSignal, safeJobPath, spawnTool, terminateProcessTree, WorkerInterruptedError, WorkerJobAbortedError } from './platform.mjs';
 import { renderV2Timeline } from './render.mjs';
 import { computeFfmpegThreads } from './resources.mjs';
 import { buildWordsManifest, extractSourceContactSheet } from './transcribe.mjs';
@@ -48,7 +48,7 @@ export async function fileHashes(filePath) {
   };
 }
 
-export { WorkerInterruptedError };
+export { WorkerInterruptedError, WorkerJobAbortedError };
 
 export const DEFAULT_PAUSE_DELAYS_MS = Object.freeze([60_000, 120_000, 300_000]);
 export const DEFAULT_TRANSIENT_DELAYS_MS = Object.freeze([5_000, 15_000, 30_000, 60_000, 120_000]);
@@ -59,6 +59,9 @@ export { PAUSED_MESSAGES, WorkerPauseError, classifyProviderFailure };
 
 export function isResumableJobError(err) {
   if (!err) return false;
+  if (err instanceof WorkerJobAbortedError || err.isRemoteJobAbort) {
+    return err.preserveCheckpoint !== false && err.action !== 'cancel';
+  }
   if (err instanceof WorkerInterruptedError || err.interrupted || err.name === 'AbortError') return true;
   if (err instanceof WorkerApiError && err.fatal) return true;
   if (isLeaseExpiredError(err)) return true;
@@ -73,6 +76,12 @@ export function isResumableJobError(err) {
  */
 export function classifyWorkerError(err) {
   if (!err) return { kind: 'transient', pausedReason: null, message: 'Retrying in the studio' };
+  if (err instanceof WorkerJobAbortedError || err.isRemoteJobAbort) {
+    if (err.preserveCheckpoint === false || err.action === 'cancel') {
+      return { kind: 'cancelled', pausedReason: null, message: 'Cancelled' };
+    }
+    return { kind: 'interrupted', pausedReason: null, message: 'Interrupted' };
+  }
   if (isJobCancelledError(err)) return { kind: 'cancelled', pausedReason: null, message: 'Cancelled' };
   if (err instanceof WorkerApiError && err.fatal) return { kind: 'fatal_auth', pausedReason: null, message: 'Worker token expired' };
   if (isLeaseExpiredError(err)) return { kind: 'lease_expired', pausedReason: null, message: 'Reclaiming job lease' };
@@ -631,7 +640,7 @@ function collectBundleAssets(bundle) {
 
 function defaultAbortableSleep(ms, signal = null) {
   if (signal?.aborted) {
-    return Promise.reject(new WorkerInterruptedError('Worker sleep aborted'));
+    return Promise.reject(abortErrorFromSignal(signal, 'Worker sleep aborted'));
   }
   const waitMs = Math.max(0, Number(ms) || 0);
   if (waitMs === 0) return Promise.resolve();
@@ -639,7 +648,7 @@ function defaultAbortableSleep(ms, signal = null) {
     let timer = null;
     const onAbort = () => {
       if (timer) clearTimeout(timer);
-      reject(new WorkerInterruptedError('Worker sleep aborted'));
+      reject(abortErrorFromSignal(signal, 'Worker sleep aborted'));
     };
     timer = setTimeout(() => {
       if (signal) signal.removeEventListener('abort', onAbort);
@@ -727,6 +736,7 @@ export async function executeJob({
   maxPauseCycles = Infinity,
   maxTransientRetries = 3,
   maxDeterministicQualityGateRetries = MAX_DETERMINISTIC_QUALITY_GATE_RETRIES,
+  onStateChange = null,
   log = () => {},
 }) {
   const { job_id: jobId, lease_token: leaseToken } = claim;
@@ -751,9 +761,17 @@ export async function executeJob({
     consecutiveSameQualityGate = 0;
   };
 
+  const notifyState = (patch) => {
+    if (typeof onStateChange === 'function') {
+      try { onStateChange(patch); } catch {}
+    }
+  };
+
   const reportBestEffort = async (stage, percent, message, checkpointStage = null, pausedReason = null) => {
     const safePct = Number.isFinite(Number(percent)) ? Math.max(0, Math.min(100, Math.round(Number(percent)))) : lastReportedPct;
     if (safePct > lastReportedPct) lastReportedPct = safePct;
+    notifyState({ stage, progress_pct: safePct });
+    if (signal?.aborted) return;
     try {
       await client.reportProgress(jobId, {
         leaseToken,
@@ -773,7 +791,7 @@ export async function executeJob({
 
   while (true) {
     if (signal?.aborted) {
-      throw new WorkerInterruptedError(`Job ${jobId} interrupted by worker shutdown`);
+      throw abortErrorFromSignal(signal, `Job ${jobId} interrupted by worker shutdown`);
     }
 
     const existingCp = readCheckpoint(jobRoot, jobId);
@@ -813,14 +831,20 @@ export async function executeJob({
         log(`Resuming job ${jobId}: skipping completed stage 'bundle' (checksums verified)`);
       } else {
         if (pauseAttempt === 0) await reportBestEffort('preparing', 10, 'Setting up the studio');
-        bundle = await client.getBundle(jobId, leaseToken);
+        if (signal?.aborted) {
+          throw abortErrorFromSignal(signal, `Job ${jobId} aborted before bundle download`);
+        }
+        bundle = await client.getBundle(jobId, leaseToken, { signal });
         const allBundleAssets = collectBundleAssets(bundle);
         downloadedAssets = [];
         const assetCheckpoints = [];
         for (const asset of allBundleAssets) {
+          if (signal?.aborted) {
+            throw abortErrorFromSignal(signal, `Job ${jobId} aborted during Stage 1 asset download`);
+          }
           const dest = safeJobPath(inputsDir, asset.name);
           mkdirSync(path.dirname(dest), { recursive: true });
-          const bytes = await client.downloadFile(asset.url, dest, { leaseToken });
+          const bytes = await client.downloadFile(asset.url, dest, { leaseToken, ...(signal ? { signal } : {}) });
           const digest = await computeFileSha256(dest);
           const { url: _dropUrl, ...metaWithoutUrl } = asset;
           downloadedAssets.push({ ...metaWithoutUrl, localPath: dest, downloadedBytes: bytes });
@@ -904,7 +928,7 @@ export async function executeJob({
             voiceAudioUrl: bundle.voice_audio_url || null,
             wordsManifest: bundle.words_manifest || null,
             downloadVoiceFn: bundle.voice_audio_url && client && typeof client.downloadFile === 'function'
-              ? (url, dest) => client.downloadFile(url, dest, { leaseToken })
+              ? (url, dest) => client.downloadFile(url, dest, { leaseToken, ...(signal ? { signal } : {}) })
               : null,
             sourceAudioPath: sourceAsset ? sourceAsset.localPath : null,
             workDir,
@@ -1098,6 +1122,10 @@ export async function executeJob({
               reportBestEffort('rendering', pct, 'Rendering final frames').catch(() => {});
             },
           });
+          const onTrackedRenderProgress = (frame, totalFrames) => {
+            notifyState({ stage: 'rendering', frame, total_frames: totalFrames });
+            onRenderProgress(frame, totalFrames);
+          };
           rendered = await renderFn({
             bundle,
             htmlPath: authored.htmlPath,
@@ -1113,7 +1141,7 @@ export async function executeJob({
             dryRun,
             signal,
             log,
-            onProgress: onRenderProgress,
+            onProgress: onTrackedRenderProgress,
           });
         } finally {
           if (releaseRenderSlot) {
@@ -1165,29 +1193,41 @@ export async function executeJob({
         if (hasPkgFile) filesToRequest.push('packaging.json');
 
         const uploadAll = async () => {
-          const uploadPlan = await client.getUploadUrls(jobId, { leaseToken, files: filesToRequest });
+          if (signal?.aborted) {
+            throw abortErrorFromSignal(signal, `Job ${jobId} aborted before Stage 5 upload`);
+          }
+          const uploadPlan = await client.getUploadUrls(jobId, { leaseToken, files: filesToRequest, signal });
           const uploads = uploadPlan.uploads || {};
           await client.uploadFile(
             uploads['reel.mp4'].url,
             rendered.reelPath,
             uploads['reel.mp4'].content_type || 'video/mp4',
             uploads['reel.mp4'].headers || {},
+            { signal },
           );
           if (hasPosterFile && uploads['poster.jpg']) {
+            if (signal?.aborted) {
+              throw abortErrorFromSignal(signal, `Job ${jobId} aborted during Stage 5 upload`);
+            }
             await client.uploadFile(
               uploads['poster.jpg'].url,
               rendered.posterPath,
               uploads['poster.jpg'].content_type || 'image/jpeg',
               uploads['poster.jpg'].headers || {},
+              { signal },
             );
           }
           uploadedPkg = false;
           if (hasPkgFile && uploads['packaging.json']) {
+            if (signal?.aborted) {
+              throw abortErrorFromSignal(signal, `Job ${jobId} aborted during Stage 5 upload`);
+            }
             await client.uploadFile(
               uploads['packaging.json'].url,
               authored.pkgPath,
               uploads['packaging.json'].content_type || 'application/json',
               uploads['packaging.json'].headers || {},
+              { signal },
             );
             uploadedPkg = true;
           }
@@ -1217,6 +1257,9 @@ export async function executeJob({
         await reportBestEffort('uploading', 95, 'Delivering your reel', 'upload');
       }
 
+      if (signal?.aborted) {
+        throw abortErrorFromSignal(signal, `Job ${jobId} aborted before completion`);
+      }
       const done = await client.completeJob(jobId, {
         lease_token: leaseToken,
         reel_sha256: reelHash.sha256,
@@ -1246,7 +1289,17 @@ export async function executeJob({
       log(`Completed job ${jobId} -> ${done.status} (${reelHash.bytes} bytes)`);
       safeRemoveDir(jobRoot);
       return done;
-    } catch (err) {
+    } catch (rawErr) {
+      // Preserve explicit remote job abort action (cancel vs pause/abort) when lower-level
+      // subprocess handlers throw generic WorkerInterruptedError or AbortError.
+      let err = rawErr;
+      if (
+        signal?.aborted
+        && !(rawErr instanceof WorkerJobAbortedError)
+        && (signal.reason instanceof WorkerJobAbortedError || signal.reason?.isRemoteJobAbort)
+      ) {
+        err = abortErrorFromSignal(signal, rawErr?.message || 'Job aborted remotely');
+      }
       const cls = classifyWorkerError(err);
 
       if (cls.kind === 'cancelled') {

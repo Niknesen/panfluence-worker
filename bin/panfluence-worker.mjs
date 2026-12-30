@@ -286,7 +286,7 @@ async function main() {
 
   try {
     await runner.run();
-    if (runner.updateRestartRequested) {
+    if (runner.updateRestartRequested || runner.restartRequested) {
       process.exitCode = AUTO_UPDATE_EXIT_CODE;
     }
   } catch (err) {
