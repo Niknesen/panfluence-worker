@@ -426,11 +426,20 @@ function isPrivateIp(ip) {
     return false;
   }
   if (v === 6) {
-    const low = ip.toLowerCase();
-    if (low === '::1' || low === '::') return true;
-    if (low.startsWith('::ffff:')) return isPrivateIp(low.slice(7));
-    // ULA fc00::/7, link-local fe80::/10, multicast ff00::/8, NAT64 64:ff9b::/96 & 64:ff9b:1::/48, discard 100::/64, doc 2001:db8::/32
-    if (/^(?:fc|fd|fe[89ab]|ff|64:ff9b:|100::|2001:db8:)/i.test(low)) return true;
+    const low = ip.toLowerCase().split('%')[0];
+    if (low.startsWith('::ffff:')) {
+      const mapped = low.slice(7);
+      if (net.isIP(mapped) === 4) return isPrivateIp(mapped);
+      return true;
+    }
+    // Expand first two 16-bit groups strictly; allow ONLY Global Unicast 2000::/3 excluding 2001:db8::/32 (doc), 2001:0::/32 (Teredo), 2002::/16 (6to4)
+    const parts = low.split(':');
+    if (!parts[0]) return true; // rejects ::, ::1, ::/96 IPv4-compatible
+    const g0 = parseInt(parts[0], 16);
+    const g1 = parts[1] ? parseInt(parts[1], 16) : 0;
+    if (!Number.isFinite(g0) || g0 < 0x2000 || g0 > 0x3fff) return true;
+    if (g0 === 0x2002) return true; // 6to4
+    if (g0 === 0x2001 && (g1 === 0x0db8 || g1 === 0x0000)) return true; // documentation & Teredo
     return false;
   }
   return true;
@@ -464,7 +473,8 @@ async function resolvePinnedPublicHttps(rawUrl) {
       throw new Error(\`Host \${host} resolves to non-public IP \${a.address}\`);
     }
   }
-  return { parsed, host, ip: addrs[0].address, family: addrs[0].family || (net.isIP(addrs[0].address) || 4) };
+  const picked = addrs.find((a) => a.family === 4 || net.isIP(a.address) === 4) || addrs[0];
+  return { parsed, host, ip: picked.address, family: picked.family || net.isIP(picked.address) || 4 };
 }
 
 function pinnedHttpsGetOnce({ parsed, host, ip, family }, { maxBytes, timeoutMs, headers }) {
@@ -482,10 +492,12 @@ function pinnedHttpsGetOnce({ parsed, host, ip, family }, { maxBytes, timeoutMs,
       port: 443,
       path: \`\${parsed.pathname || '/'}\${parsed.search || ''}\`,
       method: 'GET',
-      servername: host,
-      lookup: (_h, _opts, cb) => cb(null, ip, family),
+      ...(net.isIP(host) ? {} : { servername: host }),
+      lookup: (_h, opts, cb) => (opts && opts.all
+        ? cb(null, [{ address: ip, family }])
+        : cb(null, ip, family)),
       headers: {
-        Host: host,
+        Host: parsed.host,
         'User-Agent': UA,
         'Accept-Encoding': 'identity',
         ...headers,

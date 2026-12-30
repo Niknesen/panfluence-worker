@@ -6,7 +6,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, 
 import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
+import https from 'node:https';
 import { WORKER_VERSION } from '../src/cli.mjs';
+import { collectHostInfo } from '../src/platform.mjs';
 import {
   buildPreviewHelperScript,
   buildV2DirectorPrompt,
@@ -542,6 +544,82 @@ describe('F614 v1.0.8 FULL ULTRA Capabilities & P0 Style-Ref Isolation', () => {
       const prevScript = buildPreviewHelperScript({ threeVendorDir: threeDir, blockedPaths: staged.blockedStyleRefPaths });
       assert.equal(prevScript.includes('xstack=inputs=6:'), false);
       assert.ok(prevScript.includes('three.core.js'));
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('R3 regressions: Node 22 pinned https.request lookup handles {all:true}, IPv6 allowlist blocks ::127.0.0.1/2002::/2001::, and Windows skips WindowsApps python stub', async () => {
+    const tmp = makeTmpDir('pf-f614-r3-');
+    try {
+      const workDir = path.join(tmp, 'work');
+      stageDirectorWorkspace({
+        bundle: { brief: { title: 'R3' } },
+        workDir,
+        runtime: { ffmpegPath: 'ffmpeg', playwrightRef: 'playwright' },
+      });
+      const fetchSrc = readFileSync(path.join(workDir, 'fetch_media.mjs'), 'utf8');
+      assert.ok(fetchSrc.includes('opts && opts.all'));
+      assert.ok(fetchSrc.includes('net.isIP(host) ? {} : { servername: host }'));
+
+      // Exercise the exact Node 22 https.request + custom lookup({ all: true }) contract on real Node 22 runtime
+      const seenOpts = [];
+      await new Promise((resolve) => {
+        const req = https.request({
+          hostname: 'example.test',
+          port: 443,
+          path: '/',
+          method: 'GET',
+          servername: 'example.test',
+          lookup: (_h, opts, cb) => {
+            seenOpts.push(opts);
+            return opts && opts.all
+              ? cb(null, [{ address: '127.0.0.1', family: 4 }])
+              : cb(null, '127.0.0.1', 4);
+          },
+          timeout: 500,
+        }, () => resolve());
+        req.on('error', (err) => {
+          // Must fail at TCP connect (ECONNREFUSED), NEVER ERR_INVALID_IP_ADDRESS!
+          assert.notEqual(err.code, 'ERR_INVALID_IP_ADDRESS', `lookup broke Node 22 autoSelectFamily: ${err.message}`);
+          resolve();
+        });
+        req.end();
+      });
+      assert.ok(seenOpts.length >= 1);
+
+      // Verify IPv6 private/reserved blocking in fetch_media.mjs (::127.0.0.1, 2002::1, 2001::1)
+      for (const badUrl of [
+        'https://[::127.0.0.1]/a.jpg',
+        'https://[2002:c000:0204::1]/a.jpg',
+        'https://[2001::1]/a.jpg',
+        'https://[64:ff9b::127.0.0.1]/a.jpg',
+      ]) {
+        const r = spawnSync(process.execPath, ['fetch_media.mjs', '--type=image', `--url=${badUrl}`, '--out=assets/fetched/x.jpg'], { cwd: workDir, encoding: 'utf8' });
+        assert.notEqual(r.status, 0, `Expected ${badUrl} to be blocked`);
+      }
+
+      // WindowsApps stub on line 1, real C:\Python312\python.exe on line 2 -> selects line 2!
+      const info = await collectHostInfo({
+        home: path.join(tmp, 'home'),
+        platform: 'win32',
+        execFileFn: async (cmd, args) => {
+          if (cmd === 'where.exe' && args[0] === 'python') {
+            return {
+              stdout: 'C:\\Users\\Nick\\AppData\\Local\\Microsoft\\WindowsApps\\python.exe\r\nC:\\Python312\\python.exe\r\n',
+              stderr: '',
+            };
+          }
+          if (cmd === 'where.exe' && args[0] === 'python3') {
+            return {
+              stdout: 'C:\\Users\\Nick\\AppData\\Local\\Microsoft\\WindowsApps\\python3.exe\r\n',
+              stderr: '',
+            };
+          }
+          throw new Error('not found');
+        },
+      });
+      assert.equal(info.python3_path, 'C:\\Python312\\python.exe');
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

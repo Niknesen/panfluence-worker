@@ -87,6 +87,7 @@ export async function detectCommand(name, {
   platform = process.platform,
   execFileFn = execFileAsync,
   timeoutMs = 5000,
+  filterCandidate = null,
 } = {}) {
   if (!/^[A-Za-z0-9._-]+$/.test(name)) {
     return null;
@@ -95,7 +96,10 @@ export async function detectCommand(name, {
   const locator = isWin ? 'where.exe' : 'which';
   try {
     const { stdout } = await execFileFn(locator, [name], { timeout: timeoutMs, windowsHide: true });
-    const lines = String(stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    let lines = String(stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    if (typeof filterCandidate === 'function') {
+      lines = lines.filter(filterCandidate);
+    }
     if (!lines.length) return null;
     return isWin ? selectWindowsCandidate(lines) : lines[0];
   } catch {
@@ -519,19 +523,18 @@ export async function collectHostInfo({
   execFileFn = execFileAsync,
   probeAuth = false,
 } = {}) {
+  // On Windows 10/11, %LOCALAPPDATA%\Microsoft\WindowsApps\python*.exe are non-functional MS Store stubs.
+  // Filter them BEFORE selectWindowsCandidate so a real C:\Python312\python.exe on line 2 is selected!
+  const notWinStorePyStub = (p) => !(platform === 'win32' && /[\\/]microsoft[\\/]windowsapps[\\/]python3?(?:\.exe)?$/i.test(String(p || '')));
   const [claudePath, codexPath, gpuInfo, blenderPath, python3Cand, pythonCand] = await Promise.all([
     detectCommand('claude', { platform, execFileFn }),
     detectCommand('codex', { platform, execFileFn }),
     detectGpu({ platform, cpusFn, execFileFn }),
     detectBlender({ platform, execFileFn }),
-    detectCommand('python3', { platform, execFileFn }),
-    platform === 'win32' ? detectCommand('python', { platform, execFileFn }) : Promise.resolve(null),
+    detectCommand('python3', { platform, execFileFn, filterCandidate: notWinStorePyStub }),
+    platform === 'win32' ? detectCommand('python', { platform, execFileFn, filterCandidate: notWinStorePyStub }) : Promise.resolve(null),
   ]);
-  // On Windows 10/11, %LOCALAPPDATA%\Microsoft\WindowsApps\python3.exe is a non-functional MS Store alias stub.
-  const isWinStorePyStub = (p) => platform === 'win32' && /[\\/]microsoft[\\/]windowsapps[\\/]python3?(?:\.exe)?$/i.test(String(p || ''));
-  const cleanPy3 = python3Cand && !isWinStorePyStub(python3Cand) ? python3Cand : null;
-  const cleanPy = pythonCand && !isWinStorePyStub(pythonCand) ? pythonCand : null;
-  const python3Path = platform === 'win32' ? (cleanPy || cleanPy3 || null) : (cleanPy3 || cleanPy || null);
+  const python3Path = platform === 'win32' ? (pythonCand || python3Cand || null) : (python3Cand || pythonCand || null);
   const [claudeVersion, codexVersion, blenderVersion, pyPkgs, claudeAuth, codexAuth] = await Promise.all([
     probeCommandVersion(claudePath, { platform, execFileFn }),
     probeCommandVersion(codexPath, { platform, execFileFn }),
