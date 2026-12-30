@@ -134,8 +134,8 @@ export const chromium = {
 describe('F625 v1.1.4: Universal GPU + HW Encoders + Multi-Lane Capture + Proxy/Seek Fixes + Autopilot Hooks', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.4', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.5');
-    assert.equal(WORKER_VERSION, '1.1.5');
+    assert.equal(pkg.version, '1.1.6');
+    assert.equal(WORKER_VERSION, '1.1.6');
   });
 
   it('buildChromiumLaunchArgs, buildChromiumLaunchOptions, and launchRenderBrowser enable native Metal/D3D11 GPU with automatic software fallback', async () => {
@@ -441,7 +441,8 @@ describe('F625 v1.1.4: Universal GPU + HW Encoders + Multi-Lane Capture + Proxy/
     assert.equal(computeRenderLanes({ totalFrames: 900, cpuCount: 2, totalMemBytes: 16 * GIB, freeMemBytes: 8 * GIB }), 1);
     assert.equal(computeRenderLanes({ totalFrames: 900, cpuCount: 8, totalMemBytes: 16 * GIB, freeMemBytes: 1.5 * GIB }), 1);
     assert.equal(computeRenderLanes({ totalFrames: 900, cpuCount: 8, totalMemBytes: 16 * GIB, freeMemBytes: 3 * GIB }), 2);
-    assert.equal(computeRenderLanes({ totalFrames: 900, cpuCount: 8, totalMemBytes: 16 * GIB, freeMemBytes: 6 * GIB }), 3);
+    assert.equal(computeRenderLanes({ totalFrames: 900, cpuCount: 8, totalMemBytes: 16 * GIB, freeMemBytes: 6 * GIB }), 2);
+    assert.equal(computeRenderLanes({ totalFrames: 900, cpuCount: 8, totalMemBytes: 24 * GIB, freeMemBytes: 6 * GIB }), 3);
     assert.equal(computeRenderLanes({ totalFrames: 900, cpuCount: 12, totalMemBytes: 32 * GIB, freeMemBytes: 16 * GIB }), 4);
     assert.equal(computeRenderLanes({ totalFrames: 60, override: 3 }), 3);
     assert.equal(computeRenderLanes({ totalFrames: 60, override: 99 }), 4);

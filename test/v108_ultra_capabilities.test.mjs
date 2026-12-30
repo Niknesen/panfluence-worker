@@ -56,7 +56,7 @@ function makeTinyWavBuffer(durationSec = 0.25) {
 
 describe('F614 v1.0.8 FULL ULTRA Capabilities & P0 Style-Ref Isolation', () => {
   it('bumps WORKER_VERSION to 1.0.8', () => {
-    assert.equal(WORKER_VERSION, '1.1.5');
+    assert.equal(WORKER_VERSION, '1.1.6');
   });
 
   it('P0 Mechanical Fix: stages template references strictly in _style_ref/ (NEVER assets/), blocks HTTP 403 including symlinks, and rejects leaked HTML pre-render', async () => {

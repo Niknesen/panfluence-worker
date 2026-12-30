@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './checkpoint.mjs';
 import { detectCommand, spawnTool, terminateProcessTree, WorkerInterruptedError } from './platform.mjs';
@@ -576,11 +576,59 @@ export async function buildWordsManifest({
   return { wordsPath, manifest };
 }
 
+/**
+ * Plan evenly-spaced sample timestamps across [0, durationS) for fast input-seek contact sheets.
+ */
+export function planContactSheetTimestamps(durationS, count = 6) {
+  const safeCount = Math.max(1, Math.round(Number(count) || 6));
+  const safeDur = Math.max(0.5, Number(durationS) || 3.0);
+  const maxT = Math.max(0, safeDur - 0.05);
+  const out = [];
+  for (let i = 0; i < safeCount; i += 1) {
+    const raw = ((i + 0.5) / safeCount) * safeDur;
+    const clamped = Math.max(0, Math.min(maxT, raw));
+    out.push(Number(clamped.toFixed(3)));
+  }
+  return out;
+}
+
+/**
+ * Build fast input-seek FFmpeg args (-ss <t> -noaccurate_seek BEFORE -i) so extracting
+ * a single thumbnail frame from a 5-minute 4K .mov completes in milliseconds instead of decoding the full file.
+ */
+export function buildSourceContactSheetFrameArgs(videoPath, frameOutPath, {
+  timestampS = 0,
+  tileWidth = 360,
+  threads = computeFfmpegThreads(),
+  skipSeek = false,
+} = {}) {
+  const safeTs = Math.max(0, Number(timestampS) || 0).toFixed(3);
+  const safeWidth = Math.max(64, Math.round(Number(tileWidth) || 360));
+  const safeThreads = String(Math.max(1, Number(threads) || 1));
+  return [
+    '-nostdin',
+    '-y',
+    '-protocol_whitelist', 'file',
+    ...(skipSeek ? [] : ['-ss', safeTs, '-noaccurate_seek']),
+    '-i', videoPath,
+    '-an', '-sn', '-dn',
+    '-vf', `scale=${safeWidth}:-2:flags=lanczos`,
+    '-frames:v', '1',
+    '-q:v', '4',
+    '-threads', safeThreads,
+    frameOutPath,
+  ];
+}
+
 export async function extractSourceContactSheet(videoPath, outPath, {
   ffmpegPath,
   durationS = 0,
   platform = process.platform,
   signal = null,
+  count = 6,
+  tileWidth = 360,
+  perFrameTimeoutMs = 15_000,
+  totalTimeoutMs = 45_000,
 } = {}) {
   if (signal?.aborted) {
     throw new WorkerInterruptedError('Contact sheet extraction aborted by worker shutdown');
@@ -597,24 +645,102 @@ export async function extractSourceContactSheet(videoPath, outPath, {
     }
   }
   const safeDur = Math.max(0.5, dur || 3.0);
-  const fpsExpr = Math.max(0.05, 6 / safeDur);
-  mkdirSync(path.dirname(outPath), { recursive: true });
-  const threads = String(computeFfmpegThreads());
-  const res = await runToolCapture(
-    ffmpegPath,
-    [
-      '-y',
-      '-i', videoPath,
-      '-vf', `fps=${fpsExpr.toFixed(4)},scale=360:-2:flags=lanczos,tile=3x2`,
-      '-frames:v', '1',
-      '-q:v', '4',
-      '-threads', threads,
-      outPath,
-    ],
-    { timeoutMs: 60_000, platform, polite: true, signal },
-  );
-  if (res.code === 0 && existsSync(outPath)) {
-    return outPath;
+  const timestamps = planContactSheetTimestamps(safeDur, count);
+  const outDir = path.dirname(outPath);
+  mkdirSync(outDir, { recursive: true });
+  const threads = computeFfmpegThreads();
+  const tmpDir = mkdtempSync(path.join(outDir, '.source_contact-'));
+  const deadline = Date.now() + Math.max(5_000, Number(totalTimeoutMs) || 45_000);
+
+  try {
+    const captured = [];
+    for (let i = 0; i < timestamps.length; i += 1) {
+      if (signal?.aborted) {
+        throw new WorkerInterruptedError('Contact sheet extraction aborted by worker shutdown');
+      }
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 500) break;
+      const framePath = path.join(tmpDir, `frame_${String(captured.length).padStart(2, '0')}.jpg`);
+      const frameArgs = buildSourceContactSheetFrameArgs(videoPath, framePath, {
+        timestampS: timestamps[i],
+        tileWidth,
+        threads,
+      });
+      try {
+        const res = await runToolCapture(
+          ffmpegPath,
+          frameArgs,
+          { timeoutMs: Math.min(perFrameTimeoutMs, remainingMs), platform, polite: true, signal },
+        );
+        if (res.code === 0 && existsSync(framePath) && statSync(framePath).size > 0) {
+          captured.push(framePath);
+        } else {
+          try { rmSync(framePath, { force: true }); } catch {}
+        }
+      } catch (err) {
+        try { rmSync(framePath, { force: true }); } catch {}
+        if (isInterruptErr(err, signal)) throw err;
+      }
+    }
+
+    if (captured.length === 0) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs > 500) {
+        const fallbackPath = path.join(tmpDir, 'frame_00.jpg');
+        try {
+          const res = await runToolCapture(
+            ffmpegPath,
+            buildSourceContactSheetFrameArgs(videoPath, fallbackPath, {
+              tileWidth,
+              threads,
+              skipSeek: true,
+            }),
+            { timeoutMs: Math.min(perFrameTimeoutMs, remainingMs), platform, polite: true, signal },
+          );
+          if (res.code === 0 && existsSync(fallbackPath) && statSync(fallbackPath).size > 0) {
+            captured.push(fallbackPath);
+          } else {
+            try { rmSync(fallbackPath, { force: true }); } catch {}
+          }
+        } catch (err) {
+          try { rmSync(fallbackPath, { force: true }); } catch {}
+          if (isInterruptErr(err, signal)) throw err;
+        }
+      }
+    }
+
+    if (captured.length === 0) return null;
+    if (captured.length === 1) {
+      renameSync(captured[0], outPath);
+      return existsSync(outPath) ? outPath : null;
+    }
+
+    const cols = Math.min(3, captured.length);
+    const rows = Math.ceil(captured.length / cols);
+    const tmpSheetPath = path.join(tmpDir, 'sheet.jpg');
+    const remainingMs = Math.max(2_000, deadline - Date.now());
+    const tileRes = await runToolCapture(
+      ffmpegPath,
+      [
+        '-nostdin',
+        '-y',
+        '-protocol_whitelist', 'file',
+        '-start_number', '0',
+        '-i', path.join(tmpDir, 'frame_%02d.jpg'),
+        '-vf', `tile=${cols}x${rows}`,
+        '-frames:v', '1',
+        '-q:v', '4',
+        '-threads', String(Math.max(1, Number(threads) || 1)),
+        tmpSheetPath,
+      ],
+      { timeoutMs: Math.min(15_000, remainingMs), platform, polite: true, signal },
+    );
+    if (tileRes.code === 0 && existsSync(tmpSheetPath) && statSync(tmpSheetPath).size > 0) {
+      renameSync(tmpSheetPath, outPath);
+      return existsSync(outPath) ? outPath : null;
+    }
+    return null;
+  } finally {
+    try { rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }
-  return null;
 }

@@ -792,7 +792,7 @@ async function main() {
       ffArgs.push(
         '-vf', 'scale=trunc(min(1080\\\\,iw)/2)*2:-2:flags=lanczos,format=yuv420p',
         '-c:v', 'libx264', '-preset', 'fast', '-tune', 'fastdecode', '-crf', '20',
-        '-g', '15', '-keyint_min', '15', '-bf', '0', '-pix_fmt', 'yuv420p',
+        '-g', '15', '-keyint_min', '15', '-sc_threshold', '0', '-bf', '0', '-pix_fmt', 'yuv420p',
         '-movflags', '+faststart', '-an', '-f', 'mp4', tmpOut,
       );
       const enc = runFfmpeg(ffArgs);
@@ -1279,7 +1279,7 @@ function main() {
         '-nostdin', '-y', '-framerate', String(args.fps), '-i', pattern,
         ...(isWebm
           ? ['-c:v', 'libvpx-vp9', '-pix_fmt', args.transparent ? 'yuva420p' : 'yuv420p', '-b:v', '2M']
-          : ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '15', '-movflags', '+faststart']),
+          : ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '15', '-keyint_min', '15', '-sc_threshold', '0', '-bf', '0', '-movflags', '+faststart']),
         '-an', dest.full,
       ];
       const enc = runBinSync(FFMPEG_PATH, ffArgs, { timeout: 120_000 });

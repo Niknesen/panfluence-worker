@@ -50,7 +50,7 @@ export class QualityGateError extends Error {
 }
 
 export const ACCEPTED_OUTPUT_PIX_FMTS = Object.freeze(['yuv420p', 'yuvj420p']);
-export const DEFAULT_FRAME_TIMEOUT_MS = 30_000;
+export const DEFAULT_FRAME_TIMEOUT_MS = 60_000;
 export const DEFAULT_WARMUP_FRAME_TIMEOUT_MS = 60_000;
 export const DEFAULT_VIDEO_SEEK_TIMEOUT_MS = 250;
 export const MAX_CONSECUTIVE_VIDEO_SEEK_TIMEOUTS = 3;
@@ -228,11 +228,27 @@ export function hasAlphaPixelFormat(pixFmt, { alphaMode = null } = {}) {
 }
 
 /**
+ * Returns true when a file path or basename already uses a proxy stem
+ * (e.g. assets/IMG_3345_proxy.mp4, clip-proxy.mp4, clip.proxy.mp4).
+ */
+export function isExistingProxyFilename(filePath) {
+  if (!filePath) return false;
+  const posixRel = String(filePath).replace(/\\/g, '/');
+  const base = path.posix.basename(posixRel);
+  const ext = path.posix.extname(base);
+  const stem = ext ? base.slice(0, base.length - ext.length) : base;
+  return /^.+?(?:[._-]proxy)$/i.test(stem);
+}
+
+/**
  * Decide whether a local video asset needs a fast-seeking Stage 4 render proxy
  * (1080p max, zero B-frames, short GOP <= 15, standard yuv420p, compatible codec).
+ * Already-created *_proxy.mp4 files that are browser-ready (<=1080p, matching codec/container,
+ * yuv420p, <= targetFps) are never wastefully re-transcoded into a proxy of a proxy.
  */
 export function shouldTranscodeForFastSeek(probe, {
   ext = '',
+  relPath = '',
   maxShortSide = 1080,
   maxLongSide = 1920,
   maxGopFrames = 15,
@@ -266,10 +282,20 @@ export function shouldTranscodeForFastSeek(probe, {
   if (probe.pixFmt && probe.pixFmt !== 'yuv420p') {
     return { needed: true, reason: 'pix_fmt' };
   }
+  const isHighFps = Boolean(probe.fps && targetFps && Number(probe.fps) > Number(targetFps) + 1.5);
+  if (
+    isExistingProxyFilename(relPath)
+    && !isHighFps
+    && probe.videoCodec === targetCodec
+    && w > 0
+    && h > 0
+  ) {
+    return { needed: false, reason: 'already_proxy' };
+  }
   if (Number(probe.hasBFrames) > 0) {
     return { needed: true, reason: 'b_frames' };
   }
-  if (probe.fps && targetFps && Number(probe.fps) > Number(targetFps) + 1.5) {
+  if (isHighFps) {
     return { needed: true, reason: 'high_fps' };
   }
   if (probe.gopFrames === null || probe.gopFrames === undefined || Number(probe.gopFrames) > maxGopFrames) {
@@ -1326,12 +1352,13 @@ export async function prepareFastSeekVideoProxies({
   let proxyDir = null;
   const proxyMap = new Map();
   if (!workDir || !existsSync(workDir) || !ffmpegPath) {
-    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0, videoEncoder: videoEncoder || 'libx264', hwEncoderFailed: false };
+    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0, candidateVideoCount: 0, videoEncoder: videoEncoder || 'libx264', hwEncoderFailed: false };
   }
   const resolvedProxyOutDir = outDir ? path.resolve(outDir) : outDir;
   const candidates = collectCandidateVideos(workDir, { htmlPath, allowedRoots, blockedPaths, platform });
-  if (candidates.length === 0) {
-    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0, videoEncoder: videoEncoder || 'libx264', hwEncoderFailed: false };
+  const candidateVideoCount = candidates.length;
+  if (candidateVideoCount === 0) {
+    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0, candidateVideoCount: 0, videoEncoder: videoEncoder || 'libx264', hwEncoderFailed: false };
   }
 
   let transcodedCount = 0;
@@ -1344,6 +1371,14 @@ export async function prepareFastSeekVideoProxies({
     let probe;
     try {
       probe = await probeMedia(cand.real, { ffmpegPath, ffprobePath, platform, signal });
+      const earlyDecision = isExistingProxyFilename(cand.rel)
+        ? shouldTranscodeForFastSeek(probe, { ext: cand.ext, relPath: cand.rel, targetCodec, targetFps })
+        : null;
+      if (earlyDecision && !earlyDecision.needed) {
+        log(`Skipping fast-seek proxy re-transcode for ${cand.rel} (reason=${earlyDecision.reason}).`);
+        skippedCount += 1;
+        continue;
+      }
       if (probe.hasVideo && !hasAlphaPixelFormat(probe.pixFmt, { alphaMode: probe.alphaMode })) {
         probe.gopFrames = await probeVideoMaxGop(cand.real, { ffmpegPath, ffprobePath, platform, signal });
       }
@@ -1354,6 +1389,7 @@ export async function prepareFastSeekVideoProxies({
     }
     const decision = shouldTranscodeForFastSeek(probe, {
       ext: cand.ext,
+      relPath: cand.rel,
       targetCodec,
       targetFps,
     });
@@ -1365,7 +1401,7 @@ export async function prepareFastSeekVideoProxies({
   }
 
   if (toTranscode.length === 0) {
-    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount, videoEncoder: videoEncoder || 'libx264', hwEncoderFailed: false };
+    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount, candidateVideoCount, videoEncoder: videoEncoder || 'libx264', hwEncoderFailed: false };
   }
 
   let activeHwEncoder = 'libx264';
@@ -1541,6 +1577,7 @@ export async function prepareFastSeekVideoProxies({
     proxyMap,
     transcodedCount,
     skippedCount,
+    candidateVideoCount,
     videoEncoder: hwEncoderFailed ? 'libx264' : activeHwEncoder,
     hwEncoderFailed,
   };
@@ -2157,11 +2194,15 @@ export function resolveCompositionDuration({
 }
 
 /**
- * Compute safe parallel Stage 4 capture lane count scaled by CPU cores, total RAM, and free RAM:
- *  - <= 8 GB RAM or <= 2 CPU cores or < 2 GB free RAM -> 1 lane
- *  - 12-16 GB RAM (or 4-7 cores)                      -> 2 lanes
- *  - >= 16 GB RAM + >= 8 cores + >= 4 GB free RAM     -> 3 lanes
- *  - >= 24 GB RAM + >= 10 cores + >= 8 GB free RAM    -> 4 lanes
+ * Compute safe parallel Stage 4 capture lane count scaled by CPU cores, total RAM, free RAM,
+ * video asset presence, and total frame count to prevent unified-memory swap thrashing:
+ *  - < 11.5 GiB RAM, <= 2 CPU cores, or < 2 GiB free RAM -> 1 lane
+ *  - <= 18 GiB unified-memory laptops (e.g. 16GB/18GB Apple Silicon & 16GB Windows):
+ *      * NEVER exceed 2 lanes (even when macOS purgeable cache inflates availableBytes)
+ *      * Cap to 1 lane when totalFrames > 1800 OR (hasVideoAssets && totalFrames > 900)
+ *  - >= 24 GiB RAM:
+ *      * 2 lanes for long video reels (hasVideoAssets && totalFrames > 900)
+ *      * 3-4 lanes for short reels and 3D/non-video reels (scaled by CPU + free RAM)
  *  - Short clips (< minFramesForMultiLane, default 120 frames) -> 1 lane
  */
 export function computeRenderLanes({
@@ -2169,6 +2210,8 @@ export function computeRenderLanes({
   cpuCount = os.cpus().length,
   totalMemBytes = os.totalmem(),
   freeMemBytes = os.freemem(),
+  hasVideoAssets = false,
+  candidateVideoCount = 0,
   override = null,
   minFramesForMultiLane = MIN_FRAMES_FOR_MULTI_LANE,
 } = {}) {
@@ -2187,17 +2230,24 @@ export function computeRenderLanes({
   const freeGb = (freeMemBytes !== null && freeMemBytes !== undefined && Number.isFinite(Number(freeMemBytes)))
     ? Number(freeMemBytes) / (1024 ** 3)
     : null;
+  const hasVideo = Boolean(hasVideoAssets) || (Number(candidateVideoCount) > 0);
 
-  if (cpus <= 2 || ramGb <= 8.5) return 1;
+  if (cpus <= 2 || ramGb < 11.5) return 1;
   if (freeGb !== null && freeGb < 2.0) return 1;
 
   let lanes = 2;
-  if (ramGb >= 23.5 && cpus >= 10 && (freeGb === null || freeGb >= 8.0)) {
+  if (ramGb <= 18.5) {
+    lanes = (safeFrames > 1800 || (hasVideo && safeFrames > 900)) ? 1 : 2;
+  } else if (ramGb >= 23.5 && cpus >= 10 && (freeGb === null || freeGb >= 8.0)) {
     lanes = 4;
-  } else if (ramGb >= 15.5 && cpus >= 8 && (freeGb === null || freeGb >= 4.0)) {
+  } else if (cpus >= 8 && (freeGb === null || freeGb >= 4.0)) {
     lanes = 3;
-  } else if (ramGb < 11.5) {
-    lanes = 1;
+  } else {
+    lanes = 2;
+  }
+
+  if (ramGb > 18.5 && hasVideo && safeFrames > 900) {
+    lanes = Math.min(lanes, 2);
   }
 
   const maxUseful = Math.max(1, Math.floor(safeFrames / 30));
@@ -2365,12 +2415,93 @@ async function inspectLoadedRenderPage(page, { signal = null } = {}) {
           break;
         }
       }
-      return { webglRenderer, hasDeterministicSeek, pageDurationS };
+      const videoElementCount = document.querySelectorAll('video').length;
+      return { webglRenderer, hasDeterministicSeek, pageDurationS, videoElementCount };
     }),
     10_000,
     'inspect page capabilities',
     { signal },
   );
+}
+
+function isFatalCaptureError(err, signal = null) {
+  if (signal?.aborted || err instanceof WorkerInterruptedError || err?.interrupted || err?.name === 'AbortError') {
+    return true;
+  }
+  const msg = String(err?.message || '');
+  return /Target page, context or browser has been closed|Browser has been closed|Session closed|Connection closed/i.test(msg);
+}
+
+function isFrameWatchdogTimeoutError(err) {
+  return /Stage 4 render watchdog timeout/i.test(String(err?.message || ''));
+}
+
+/**
+ * Capture a single deterministic frame via CDP Page.captureScreenshot (or Playwright page.screenshot fallback)
+ * with 1 immediate in-place retry on transient GC/GPU stalls or unsupported optimizeForSpeed CDP params,
+ * so a single transient frame hiccup never throws away hundreds of already-rendered frames.
+ */
+export async function captureFrameWithRetry({
+  cdp = null,
+  page = null,
+  stepTimeoutMs = DEFAULT_FRAME_TIMEOUT_MS,
+  frameIndex = 0,
+  totalFrames = 1,
+  cdpUseOptimizeForSpeed = true,
+  laneSignal = null,
+  getEarlyError = null,
+  log = () => {},
+} = {}) {
+  const frameNum = frameIndex + 1;
+  const doCapture = async (useOptSpeed) => {
+    if (cdp) {
+      const captureParams = useOptSpeed
+        ? { format: 'jpeg', quality: 92, fromSurface: true, optimizeForSpeed: true }
+        : { format: 'jpeg', quality: 92, fromSurface: true };
+      const res = await withFrameTimeout(
+        cdp.send('Page.captureScreenshot', captureParams),
+        stepTimeoutMs,
+        `frame ${frameNum}/${totalFrames} captureScreenshot`,
+        { signal: laneSignal },
+      );
+      if (!res || typeof res.data !== 'string' || res.data.length === 0) {
+        throw new Error(`Empty captureScreenshot response at frame ${frameNum}/${totalFrames}`);
+      }
+      return Buffer.from(res.data, 'base64');
+    }
+    const buf = await withFrameTimeout(
+      page.screenshot({ type: 'jpeg', quality: 92 }),
+      stepTimeoutMs,
+      `frame ${frameNum}/${totalFrames} page.screenshot`,
+      { signal: laneSignal },
+    );
+    if (!buf || buf.length === 0) {
+      throw new Error(`Empty page.screenshot response at frame ${frameNum}/${totalFrames}`);
+    }
+    return buf;
+  };
+
+  let nextOptSpeed = Boolean(cdpUseOptimizeForSpeed);
+  try {
+    const frameBuf = await doCapture(nextOptSpeed);
+    return { frameBuf, cdpUseOptimizeForSpeed: nextOptSpeed, retried: false };
+  } catch (firstErr) {
+    if (isFatalCaptureError(firstErr, laneSignal)) {
+      throw firstErr;
+    }
+    const earlyErr = typeof getEarlyError === 'function' ? getEarlyError() : null;
+    if (earlyErr) {
+      throw earlyErr;
+    }
+    // Only disable optimizeForSpeed on non-timeout CDP errors (e.g. Chromium build rejecting that CDP param);
+    // keep optimizeForSpeed enabled across a pure transient GPU/GC stall timeout.
+    if (cdp && nextOptSpeed && !isFrameWatchdogTimeoutError(firstErr)) {
+      nextOptSpeed = false;
+    }
+    log(`Stage 4 frame ${frameNum}/${totalFrames} ${cdp ? 'captureScreenshot' : 'page.screenshot'} transient error (${firstErr?.message?.slice(0, 140) || firstErr}); retrying once in-place.`);
+    const frameBuf = await doCapture(nextOptSpeed);
+    return { frameBuf, cdpUseOptimizeForSpeed: nextOptSpeed, retried: true };
+  }
 }
 
 async function stopFfmpegChildCleanly(childToStop, { platform = process.platform, removePath = null } = {}) {
@@ -2530,6 +2661,7 @@ export async function renderV2Timeline({
       : await probeHardwareVideoEncoder(runtime.ffmpegPath, { platform, signal, log });
     let activeVideoEncoder = probedEnc.encoder;
 
+    let proxyCandidateVideoCount = 0;
     if (enableFastSeekProxies) {
       const h264Supported = await primaryPage.evaluate(() => {
         try {
@@ -2577,6 +2709,7 @@ export async function renderV2Timeline({
         videoProxyMap.set(k, v);
       }
       proxiesPrepared = proxyRes.transcodedCount;
+      proxyCandidateVideoCount = Number(proxyRes.candidateVideoCount) || 0;
       if (h264Supported && proxyRes.hwEncoderFailed && activeVideoEncoder !== 'libx264') {
         activeVideoEncoder = 'libx264';
       }
@@ -2618,11 +2751,15 @@ export async function renderV2Timeline({
         // fall back to os.freemem() inside computeRenderLanes
       }
     }
+    const candidateVideoCount = Math.max(proxyCandidateVideoCount, Number(pageMeta.videoElementCount) || 0);
+    const hasVideoAssets = candidateVideoCount > 0;
     const requestedLanes = computeRenderLanes({
       totalFrames,
       ...(cpuCount !== undefined ? { cpuCount } : {}),
       ...(totalMemBytes !== undefined ? { totalMemBytes } : {}),
       ...(effectiveFreeMemBytes !== undefined ? { freeMemBytes: effectiveFreeMemBytes } : {}),
+      hasVideoAssets,
+      candidateVideoCount,
       override: lanes,
     });
     effectiveLanes = pageMeta.hasDeterministicSeek ? requestedLanes : 1;
@@ -2634,7 +2771,7 @@ export async function renderV2Timeline({
       Math.min(totalFrames - 1, Math.max(1, Math.round(durationS * 0.65 * targetFps))),
     ]);
 
-    log(`Stage 4 GPU renderer: ${webglRenderer} (launchMode=${gpuMode}, encoder=${activeVideoEncoder}, lanes=${effectiveLanes})`);
+    log(`Stage 4 GPU renderer: ${webglRenderer} (launchMode=${gpuMode}, encoder=${activeVideoEncoder}, lanes=${effectiveLanes}, videos=${candidateVideoCount})`);
     if (typeof onStage === 'function') {
       try {
         onStage('gpu_info', {
@@ -2754,41 +2891,19 @@ export async function renderV2Timeline({
           );
           if (ffEarlyError) throw ffEarlyError;
 
-          let frameBuf;
-          if (cdp) {
-            const captureParams = cdpUseOptimizeForSpeed
-              ? { format: 'jpeg', quality: 92, fromSurface: true, optimizeForSpeed: true }
-              : { format: 'jpeg', quality: 92, fromSurface: true };
-            try {
-              const res = await withFrameTimeout(
-                cdp.send('Page.captureScreenshot', captureParams),
-                stepTimeoutMs,
-                `frame ${f + 1}/${totalFrames} captureScreenshot`,
-                { signal: laneSignal },
-              );
-              frameBuf = Buffer.from(res.data, 'base64');
-            } catch (cdpErr) {
-              if (cdpErr instanceof WorkerInterruptedError || laneSignal?.aborted || !cdpUseOptimizeForSpeed) {
-                throw cdpErr;
-              }
-              // Retry once without optimizeForSpeed in case a Chromium build rejects that optional CDP parameter
-              cdpUseOptimizeForSpeed = false;
-              const res = await withFrameTimeout(
-                cdp.send('Page.captureScreenshot', { format: 'jpeg', quality: 92, fromSurface: true }),
-                stepTimeoutMs,
-                `frame ${f + 1}/${totalFrames} captureScreenshot`,
-                { signal: laneSignal },
-              );
-              frameBuf = Buffer.from(res.data, 'base64');
-            }
-          } else {
-            frameBuf = await withFrameTimeout(
-              page.screenshot({ type: 'jpeg', quality: 92 }),
-              stepTimeoutMs,
-              `frame ${f + 1}/${totalFrames} page.screenshot`,
-              { signal: laneSignal },
-            );
-          }
+          const cap = await captureFrameWithRetry({
+            cdp,
+            page,
+            stepTimeoutMs,
+            frameIndex: f,
+            totalFrames,
+            cdpUseOptimizeForSpeed,
+            laneSignal,
+            getEarlyError: () => ffEarlyError,
+            log,
+          });
+          cdpUseOptimizeForSpeed = cap.cdpUseOptimizeForSpeed;
+          const frameBuf = cap.frameBuf;
 
           if (posterCandidates.has(f) && frameBuf.length > bestPosterScore) {
             bestPosterScore = frameBuf.length;

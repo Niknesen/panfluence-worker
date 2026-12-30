@@ -51,8 +51,8 @@ function makeTestVideo(outPath, { width = 320, height = 180, durationS = 1.0, fp
 describe('F628 v1.1.5: Bounded GCS Upload Timeout + Dynamic Long-4K Proxy Budget + VideoToolbox RateControl Probe', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.5', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.5');
-    assert.equal(WORKER_VERSION, '1.1.5');
+    assert.equal(pkg.version, '1.1.6');
+    assert.equal(WORKER_VERSION, '1.1.6');
   });
 
   it('computeUploadTimeoutMs scales gently with file size within [120s, 600s]', () => {
@@ -395,8 +395,11 @@ describe('F628 v1.1.5: Bounded GCS Upload Timeout + Dynamic Long-4K Proxy Budget
         ffmpegPath: 'ffmpeg',
         videoEncoder: 'libx264',
       });
-      assert.equal(prep.transcodedCount, 1, 'must transcode ONLY 1 file, never both IMG_3345.mov and IMG_3345_proxy.mp4');
-      assert.equal(prep.proxyMap.has(proxyMp4), true);
+      // v1.1.6: dedupe keeps only IMG_3345_proxy.mp4 AND skips re-transcoding already-browser-ready *_proxy.mp4 (0 proxies of proxies)
+      assert.equal(prep.transcodedCount, 0, 'already-browser-ready IMG_3345_proxy.mp4 must be skipped without re-transcoding');
+      assert.equal(prep.skippedCount, 1);
+      assert.equal(prep.candidateVideoCount, 1);
+      assert.equal(prep.proxyMap.has(proxyMp4), false);
       assert.equal(prep.proxyMap.has(rawMov), false);
       if (prep.proxyDir) rmSync(prep.proxyDir, { recursive: true, force: true });
 
