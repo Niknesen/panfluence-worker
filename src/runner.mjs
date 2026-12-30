@@ -5,7 +5,7 @@ import {
   isLeaseExpiredError,
   WorkerApiError,
 } from './client.mjs';
-import { executeJob, isResumableJobError } from './pipeline.mjs';
+import { executeJob, isResumableJobError, WorkerInterruptedError } from './pipeline.mjs';
 import { heartbeatFilePath, panfluenceHome, pidFilePath } from './platform.mjs';
 import {
   canStartRenderSlot,
@@ -295,7 +295,7 @@ export class WorkerRunner {
 
   _ensureLeaseHeartbeat() {
     if (this._heartbeatTimer) return;
-    const intervalMs = Math.max(5_000, Math.floor(this.leaseTtlS * 1000 / 3));
+    const intervalMs = Math.min(this.backoffHeartbeatChunkMs, Math.max(5_000, Math.floor(this.leaseTtlS * 1000 / 3)));
     this._heartbeatTimer = setInterval(() => {
       if (this._activeJobs.size === 0) return;
       for (const entry of this._activeJobs.values()) {
@@ -328,29 +328,45 @@ export class WorkerRunner {
     return Boolean(entry && entry.delayUntil > now);
   }
 
-  _nextDeterministicBackoffUntil(now = Date.now()) {
-    let earliest = 0;
-    for (const entry of this._deterministicBackoffByJob.values()) {
-      if (entry.delayUntil > now && (earliest === 0 || entry.delayUntil < earliest)) {
-        earliest = entry.delayUntil;
-      }
+  _abortableWaitUntil(untilMs) {
+    const waitMs = untilMs - Date.now();
+    if (waitMs <= 0) return Promise.resolve();
+    const signal = this._abortController.signal;
+    if (signal.aborted) {
+      return Promise.reject(new WorkerInterruptedError('Worker shutdown aborted deterministic backoff wait'));
     }
-    return earliest;
+    return new Promise((resolve, reject) => {
+      let timer = null;
+      const onAbort = () => {
+        if (timer) clearTimeout(timer);
+        reject(new WorkerInterruptedError('Worker shutdown aborted deterministic backoff wait'));
+      };
+      timer = setTimeout(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      }, waitMs);
+      if (typeof timer.unref === 'function') timer.unref();
+      signal.addEventListener('abort', onAbort, { once: true });
+    });
   }
 
-  async _sleepWithHeartbeats(untilMs, claim = null) {
-    let lastHeartbeatAt = Date.now();
+  async _sleepWithHeartbeats(untilMs) {
+    const hbIntervalMs = Math.min(this.backoffHeartbeatChunkMs, Math.max(5_000, Math.floor((this.leaseTtlS * 1000) / 3)));
+    let nextHeartbeatAt = Date.now() + hbIntervalMs;
     while (!this.stopping && !this._fatalErr) {
-      const remaining = untilMs - Date.now();
-      if (remaining <= 0) break;
-      const chunk = Math.min(remaining, this.backoffHeartbeatChunkMs);
-      await this._sleep(chunk);
-      if (this.stopping || this._fatalErr) break;
       const now = Date.now();
-      if (untilMs > now && now - lastHeartbeatAt >= this.backoffHeartbeatChunkMs && (claim || this._activeJobs.size === 0)) {
-        lastHeartbeatAt = now;
-        const mem = await this.readMemoryPressureFn().catch(() => null);
-        await this._sendHeartbeat(claim, { retry: false, memoryPressure: mem }).catch(() => {});
+      const remaining = untilMs - now;
+      if (remaining <= 0) break;
+      const untilHb = Math.max(1, nextHeartbeatAt - now);
+      await this._sleep(Math.min(remaining, untilHb));
+      if (this.stopping || this._fatalErr) break;
+      const after = Date.now();
+      if (untilMs > after && after >= nextHeartbeatAt - 50) {
+        nextHeartbeatAt = after + hbIntervalMs;
+        if (this._activeJobs.size === 0) {
+          const mem = await this.readMemoryPressureFn().catch(() => null);
+          await this._sendHeartbeat(null, { retry: false, memoryPressure: mem }).catch(() => {});
+        }
       }
     }
   }
@@ -376,6 +392,12 @@ export class WorkerRunner {
 
     const runPromise = (async () => {
       try {
+        const detEntry = this._deterministicBackoffByJob.get(claim.job_id);
+        if (detEntry && detEntry.delayUntil > Date.now()) {
+          const waitS = Math.max(1, Math.round((detEntry.delayUntil - Date.now()) / 1000));
+          this.log(`Job ${claim.job_id} cooling down ${waitS}s after repeated deterministic QualityGateError (lease heartbeat active).`);
+          await this._abortableWaitUntil(detEntry.delayUntil);
+        }
         await this.executeJobFn({
           client: this.client,
           claim,
@@ -428,6 +450,9 @@ export class WorkerRunner {
             this._resumableDelayUntil = Date.now() + this._resumableBackoffMs;
           }
         } else {
+          // Terminal non-recoverable failure (e.g., HTTP 422 policy_rejected): clean up per-job resume/backoff state.
+          this._pendingResumeJobIds.delete(claim.job_id);
+          this._deterministicBackoffByJob.delete(claim.job_id);
           // R2 fix #1: In daemon mode, never overwrite or null a sibling job's fatal auth error.
           if (this.once) {
             if (!this._fatalErr) this._fatalErr = jobErr;
@@ -478,13 +503,6 @@ export class WorkerRunner {
             await this._sleepWithHeartbeats(this._resumableDelayUntil);
             if (this.stopping || this._fatalErr) break;
           }
-          if (this._activeJobs.size === 0 && !this._pickPreferredJobId()) {
-            const detUntil = this._nextDeterministicBackoffUntil();
-            if (detUntil > Date.now()) {
-              await this._sleepWithHeartbeats(detUntil);
-              if (this.stopping || this._fatalErr) break;
-            }
-          }
 
           const mem = await this.readMemoryPressureFn().catch(() => null);
           const slot = canStartRenderSlot({
@@ -532,11 +550,6 @@ export class WorkerRunner {
             continue;
           }
 
-          const claimedDet = this._deterministicBackoffByJob.get(claim.job_id);
-          if (claimedDet && claimedDet.delayUntil > Date.now()) {
-            await this._sleepWithHeartbeats(claimedDet.delayUntil, claim);
-            if (this.stopping || this._fatalErr) break;
-          }
           backoffMs = this.pollMs;
           const jobPromise = this._launchClaim(claim);
           if (this.once) {

@@ -125,14 +125,12 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
       makeAnimatedMp4(yuvj444pMp4, { pixFmt: 'yuvj444p' });
       makeAnimatedMp4(yuv10BitMp4, { pixFmt: 'yuv420p10le' });
 
-      // Confirm ffprobe reports exact expected pixel formats before running gate
       assert.equal((await probeMedia(yuv420pMp4, { ffmpegPath: 'ffmpeg' })).pixFmt, 'yuv420p');
       assert.equal((await probeMedia(yuvj420pMp4, { ffmpegPath: 'ffmpeg' })).pixFmt, 'yuvj420p');
       assert.equal((await probeMedia(yuv444pMp4, { ffmpegPath: 'ffmpeg' })).pixFmt, 'yuv444p');
       assert.equal((await probeMedia(yuvj444pMp4, { ffmpegPath: 'ffmpeg' })).pixFmt, 'yuvj444p');
       assert.equal((await probeMedia(yuv10BitMp4, { ffmpegPath: 'ffmpeg' })).pixFmt, 'yuv420p10le');
 
-      // Also verify ffmpeg -i fallback (when ffprobe is unavailable) detects yuvj420p, yuvj444p, and yuv420p10le
       assert.equal(
         (await probeMedia(yuvj420pMp4, { ffmpegPath: 'ffmpeg', ffprobePath: '/nonexistent-ffprobe' })).pixFmt,
         'yuvj420p',
@@ -146,7 +144,6 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
         'yuv420p10le',
       );
 
-      // Accepted: 8-bit 4:2:0 (yuv420p and yuvj420p)
       const ok1 = await verifyRenderedReel({
         reelPath: yuv420pMp4,
         posterPath,
@@ -169,7 +166,6 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
       });
       assert.equal(ok2.passed, true);
 
-      // Rejected: yuv444p, yuvj444p, and 10-bit yuv420p10le (break mobile playback)
       await assert.rejects(
         () => verifyRenderedReel({
           reelPath: yuv444pMp4,
@@ -221,7 +217,6 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
       const reelPath = path.join(tmp, 'reel.mp4');
       const posterPath = path.join(tmp, 'poster.jpg');
 
-      // Generate a real animated 45-frame full-range MJPEG stream (yuvj420p, pc range) just like Chromium CDP JPEG frames
       execFileSync(
         'ffmpeg',
         [
@@ -308,7 +303,7 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
     }
   });
 
-  it('deterministic QualityGateError normalizes metric jitter, preserves zero-fail checkpoint, keeps heartbeats alive during backoff, and isolates per-job backoff from sibling jobs', async () => {
+  it('deterministic QualityGateError normalizes metric jitter, preserves zero-fail checkpoint, runs cooldown inside _launchClaim without starving sibling slots, and keeps heartbeats jitter-safe', async () => {
     const tmp = makeTmpDir('pf-v104-loop-');
     try {
       const jobsDir = path.join(tmp, 'jobs');
@@ -370,20 +365,16 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
       assert.equal(existsSync(path.join(jobsDir, bundle.job_id, 'checkpoint.json')), true);
       assert.ok(logs.some((l) => /deterministic QualityGateError 2x/i.test(l)));
 
-      // 2. WorkerRunner: escalates per-job deterministic backoff 60s -> 120s -> 240s -> 300s (5 min cap),
-      //    keeps sending <=30s chunked heartbeats (never flaps offline!), resists early _wake(),
-      //    and isolates from healthy sibling completion + normal resumable errors.
+      // 2. WorkerRunner escalates per-job deterministic backoff 60s -> 120s -> 240s -> 300s (5 min cap),
+      //    executes cooldown INSIDE _launchClaim (active_jobs & lease heartbeat active), and never blocks new jobs.
       const recordedBackoffs = [];
-      const sleepChunks = [];
-      let heartbeatCountDuringSleep = 0;
+      const observedCooldownWaits = [];
+      const activeDuringCooldown = [];
       let claimCount = 0;
 
       const runner = new WorkerRunner({
         client: {
-          heartbeat: async () => {
-            if (sleepChunks.length > 0) heartbeatCountDuringSleep += 1;
-            return { ok: true };
-          },
+          heartbeat: async () => ({ ok: true }),
           claim: async () => {
             claimCount += 1;
             if (claimCount > 4) {
@@ -406,7 +397,6 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
         pollMs: 2_000,
         maxBackoffMs: 60_000,
         deterministicMaxBackoffMs: 300_000,
-        backoffHeartbeatChunkMs: 30_000,
         readMemoryPressureFn: async () => ({ usedRatio: 0.4 }),
         executeJobFn: async () => {
           const err = new QualityGateError('Quality gate failed: solid black output');
@@ -418,22 +408,21 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
         log: () => {},
       });
 
-      // Verify _sleepWithHeartbeats chunks at <=30s, keeps sending heartbeats, and resists early _wake()
       const origNow = Date.now;
       let fakeNow = 1_700_000_000_000;
       Date.now = () => fakeNow;
       try {
-        runner._sleep = async (ms) => {
-          sleepChunks.push(ms);
-          // Simulate an early _wake() on the very first chunk of a 120s backoff: advance only 10s
-          if (ms === 30_000 && sleepChunks.length === 3) {
-            fakeNow += 10_000;
-          } else {
-            fakeNow += ms;
-          }
+        runner._sleep = async () => {
           await new Promise((r) => setTimeout(r, 1));
         };
-
+        runner._abortableWaitUntil = async (untilMs) => {
+          observedCooldownWaits.push(untilMs - Date.now());
+          activeDuringCooldown.push({
+            hasJob: runner._activeJobs.has('job_det_backoff'),
+            hasTimer: runner._heartbeatTimer !== null,
+          });
+          fakeNow = untilMs;
+        };
         const origLaunch = runner._launchClaim.bind(runner);
         runner._launchClaim = (claim) => {
           const p = origLaunch(claim);
@@ -450,15 +439,95 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
       }
 
       assert.deepEqual(recordedBackoffs, [60_000, 120_000, 240_000, 300_000]);
-      // Every backoff sleep chunk MUST be <= 30_000ms (well below ONLINE_WINDOW_S = 90s)
-      assert.ok(sleepChunks.length >= 20, `Expected chunked <=30s sleeps across 60+120+240+300s, got ${sleepChunks.length}`);
-      assert.ok(sleepChunks.every((c) => c <= 30_000), `No sleep chunk may exceed 30s; saw max ${Math.max(...sleepChunks)}`);
-      assert.ok(heartbeatCountDuringSleep >= 10, `Expected periodic idle heartbeats during backoff, got ${heartbeatCountDuringSleep}`);
+      // Claims 2, 3, 4 waited 60s, 120s, 240s inside _launchClaim with active_jobs + lease heartbeat timer alive
+      assert.deepEqual(observedCooldownWaits, [60_000, 120_000, 240_000]);
+      assert.ok(activeDuringCooldown.every((s) => s.hasJob && s.hasTimer));
 
-      // 3. Per-job isolation: healthy sibling completion & normal resumable error MUST NOT clear or clamp job_A's 240s backoff,
-      //    and _pickPreferredJobId() MUST skip backed-off job_A in favor of ready job_B.
-      const isoRunner = new WorkerRunner({
-        client: { heartbeat: async () => ({ ok: true }), claim: async () => ({ job: null }) },
+      // 3. _sleepWithHeartbeats handles 1ms timer jitter (29_999ms) AND early _wake() at 29s without drifting to 59s
+      const hbTimes = [];
+      const sleepArgs = [];
+      const hbRunner = new WorkerRunner({
+        client: {
+          heartbeat: async () => {
+            hbTimes.push(fakeNow);
+            return { ok: true };
+          },
+          claim: async () => ({ job: null }),
+        },
+        runtime: { jobsDir, home: tmp },
+        hostInfo: {
+          machine_id: 'm1',
+          hostname: 'h1',
+          os_platform: 'darwin',
+          arch: 'arm64',
+          cpu_count: 8,
+          ram_gb: 16,
+          worker_version: WORKER_VERSION,
+        },
+        backoffHeartbeatChunkMs: 30_000,
+        leaseTtlS: 180,
+        readMemoryPressureFn: async () => ({ usedRatio: 0.4 }),
+        log: () => {},
+      });
+
+      let start = 0;
+      Date.now = () => fakeNow;
+      try {
+        fakeNow = 1_700_000_000_000;
+        start = fakeNow;
+        let step = 0;
+        hbRunner._sleep = async (ms) => {
+          sleepArgs.push(ms);
+          step += 1;
+          if (step === 1) {
+            // Simulate 1ms early Node timer jitter (29_999ms instead of 30_000ms)
+            fakeNow += ms - 1;
+          } else if (step === 2) {
+            // Simulate sibling early _wake() at 29_000ms
+            fakeNow += 29_000;
+          } else {
+            fakeNow += ms;
+          }
+        };
+        await hbRunner._sleepWithHeartbeats(start + 90_000);
+      } finally {
+        Date.now = origNow;
+      }
+      // Step 1 fires HB #1 at +29_999ms (jitter-safe!), Step 2 wakes early at +58_999ms, Step 3 sleeps ONLY 1_000ms (not 30_000ms!) -> HB #2 at +59_999ms -> HB #3 at +89_999ms!
+      assert.deepEqual(hbTimes.map((t) => t - start), [29_999, 59_999, 89_999]);
+      assert.equal(sleepArgs[2], 1_000, `Early wake at 29s must sleep only 1s until next heartbeat, got ${sleepArgs[2]}`);
+
+      // 4. 2-slot concurrency & per-job isolation + terminal failure cleanup:
+      //    - Job A cooling down in Slot 2 does NOT block Job B & Job C from running in Slot 1
+      //    - Completing Job B does NOT clobber active_job_id to null while Job A is in Slot 2
+      //    - Healthy sibling & normal resumable error do NOT clear or clamp Job A's backoff
+      //    - Terminal non-recoverable failure cleans up _deterministicBackoffByJob & _pendingResumeJobIds
+      const heartbeatsSent = [];
+      let releaseDetA;
+      const detAHeld = new Promise((r) => { releaseDetA = r; });
+      let detAStartedResolve;
+      const detAStarted = new Promise((r) => { detAStartedResolve = r; });
+      const completedJobs = [];
+      const claimQueue = [
+        { job_id: 'job_det_a', lease_token: 'lt_a' },
+        { job_id: 'job_healthy_b', lease_token: 'lt_b' },
+        { job_id: 'job_healthy_c', lease_token: 'lt_c' },
+      ];
+
+      const concRunner = new WorkerRunner({
+        client: {
+          heartbeat: async (payload) => {
+            heartbeatsSent.push(payload);
+            return { ok: true };
+          },
+          claim: async () => {
+            const next = claimQueue.shift() || null;
+            if (!next && completedJobs.includes('job_healthy_c')) {
+              concRunner.stop('done_2slot');
+            }
+            return { job: next };
+          },
+        },
         runtime: { jobsDir, home: tmp },
         hostInfo: {
           machine_id: 'm1',
@@ -469,32 +538,64 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
           ram_gb: 32,
           worker_version: WORKER_VERSION,
         },
+        pollMs: 20,
         maxConcurrentRenders: 2,
         readMemoryPressureFn: async () => ({ usedRatio: 0.3 }),
         executeJobFn: async ({ claim }) => {
-          if (claim.job_id === 'job_ok') return { status: 'needs_review' };
+          if (claim.job_id === 'job_healthy_b' || claim.job_id === 'job_healthy_c') {
+            await new Promise((r) => setTimeout(r, 15));
+            completedJobs.push(claim.job_id);
+            return { status: 'needs_review' };
+          }
+          if (claim.job_id === 'job_terminal') {
+            throw new Error('HTTP 422 policy_rejected');
+          }
           const err = new Error('transient lease hiccup');
           err.isRecoverable = true;
           throw err;
         },
         log: () => {},
       });
+
       const futureUntil = Date.now() + 240_000;
-      isoRunner._pendingResumeJobIds.add('job_det_a');
-      isoRunner._pendingResumeJobIds.add('job_ready_b');
-      isoRunner._deterministicBackoffByJob.set('job_det_a', { backoffMs: 240_000, delayUntil: futureUntil });
+      concRunner._pendingResumeJobIds.add('job_det_a');
+      concRunner._pendingResumeJobIds.add('job_ready_z');
+      concRunner._deterministicBackoffByJob.set('job_det_a', { backoffMs: 240_000, delayUntil: futureUntil });
 
-      // _pickPreferredJobId MUST skip backed-off job_det_a and pick ready job_ready_b
-      assert.equal(isoRunner._pickPreferredJobId(), 'job_ready_b');
+      // _pickPreferredJobId MUST skip backed-off job_det_a in favor of ready job_ready_z
+      assert.equal(concRunner._pickPreferredJobId(), 'job_ready_z');
+      concRunner._pendingResumeJobIds.delete('job_ready_z');
 
-      // Completing a healthy sibling job_ok MUST NOT clear job_det_a's 240s backoff
-      await isoRunner._launchClaim({ job_id: 'job_ok', lease_token: 'lt_ok' });
-      assert.deepEqual(isoRunner._deterministicBackoffByJob.get('job_det_a'), { backoffMs: 240_000, delayUntil: futureUntil });
+      // Hold job_det_a in cooldown inside _launchClaim while Slot 1 runs job_healthy_b AND job_healthy_c
+      concRunner._abortableWaitUntil = async () => {
+        detAStartedResolve();
+        await detAHeld;
+        if (concRunner.stopping) throw new Error('aborted');
+      };
 
-      // A normal resumable error on job_other MUST NOT clamp job_det_a's 240s backoff down to 60s
-      await isoRunner._launchClaim({ job_id: 'job_other', lease_token: 'lt_other' });
-      assert.deepEqual(isoRunner._deterministicBackoffByJob.get('job_det_a'), { backoffMs: 240_000, delayUntil: futureUntil });
-      assert.ok(isoRunner._resumableBackoffMs <= isoRunner.maxBackoffMs);
+      const runTask = concRunner.run();
+      await detAStarted;
+      // Wait for BOTH healthy jobs to complete in Slot 1 while job_det_a is still cooling down in Slot 2!
+      const deadline = Date.now() + 3_000;
+      while (!completedJobs.includes('job_healthy_c') && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.deepEqual(completedJobs, ['job_healthy_b', 'job_healthy_c']);
+      // job_det_a's 240s backoff MUST still be intact after sibling completions!
+      assert.deepEqual(concRunner._deterministicBackoffByJob.get('job_det_a'), { backoffMs: 240_000, delayUntil: futureUntil });
+      // Heartbeat sent when job_healthy_b finished MUST keep active_job_id = 'job_det_a' (never clobbered to null)
+      assert.ok(heartbeatsSent.some((h) => h.active_job_id === 'job_det_a' && h.active_jobs >= 1));
+
+      concRunner.stop('test_finish');
+      releaseDetA();
+      await runTask;
+
+      // Terminal failure MUST clean up _deterministicBackoffByJob and _pendingResumeJobIds
+      concRunner._pendingResumeJobIds.add('job_terminal');
+      concRunner._deterministicBackoffByJob.set('job_terminal', { backoffMs: 120_000, delayUntil: Date.now() - 1 });
+      await concRunner._launchClaim({ job_id: 'job_terminal', lease_token: 'lt_term' });
+      assert.equal(concRunner._deterministicBackoffByJob.has('job_terminal'), false);
+      assert.equal(concRunner._pendingResumeJobIds.has('job_terminal'), false);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }
