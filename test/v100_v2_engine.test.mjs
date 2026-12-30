@@ -308,7 +308,7 @@ test('v1.0.0 Director workspace staging, agentic Claude<->Codex fallback, mix_ma
     assert.ok(!cliCalls[1].args.includes('--full-auto'), 'Must not pass deprecated --full-auto to codex exec');
     assert.ok(cliCalls[1].args.includes('approval_policy="never"'));
     assert.ok(cliCalls[1].args.includes('sandbox_mode="workspace-write"'));
-    assert.ok(cliCalls[0].input.includes('assets/reference_contact.jpg'));
+    assert.ok(cliCalls[0].input.includes('_style_ref/reference_contact.jpg'));
     assert.ok(cliCalls[0].input.includes('window.__panfluenceSeek'));
     assert.ok(cliCalls[0].input.includes('node preview.mjs'));
     assert.equal(existsSync(path.join(workDir, 'preview.mjs')), true);

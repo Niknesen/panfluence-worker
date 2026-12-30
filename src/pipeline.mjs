@@ -484,6 +484,9 @@ export function buildSanitizedPackaging(aiPackaging, brief = {}) {
  */
 export async function runLocalAuthoring({
   bundle,
+  client = null,
+  jobId = null,
+  leaseToken = null,
   downloadedAssets = [],
   voiceResult = null,
   wordsManifest = null,
@@ -506,6 +509,9 @@ export async function runLocalAuthoring({
 }) {
   return await runV2Director({
     bundle,
+    client,
+    jobId,
+    leaseToken,
     downloadedAssets,
     voiceResult,
     wordsManifest,
@@ -542,6 +548,7 @@ export async function runLocalRender({
   htmlPath,
   workDir = null,
   inputsDir = null,
+  downloadedAssets = null,
   outDir,
   runtime,
   audioPath = null,
@@ -561,6 +568,7 @@ export async function runLocalRender({
     htmlPath,
     workDir,
     inputsDir,
+    downloadedAssets,
     outDir,
     runtime,
     audioPath,
@@ -926,6 +934,9 @@ export async function executeJob({
         }
         authored = await authorFn({
           bundle,
+          client,
+          jobId,
+          leaseToken,
           inputsDir,
           downloadedAssets,
           voiceResult,
@@ -1010,6 +1021,7 @@ export async function executeJob({
             htmlPath: authored.htmlPath,
             workDir,
             inputsDir,
+            downloadedAssets,
             outDir,
             runtime,
             audioPath: voiceResult?.audioPath || null,

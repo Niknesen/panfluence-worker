@@ -479,6 +479,36 @@ export function getOrCreateMachineId(home = panfluenceHome()) {
   return fresh;
 }
 
+export async function detectBlender({ platform = process.platform, execFileFn = execFileAsync } = {}) {
+  const fromPath = await detectCommand('blender', { platform, execFileFn });
+  if (fromPath) return fromPath;
+  if (platform === 'darwin') {
+    const macApp = '/Applications/Blender.app/Contents/MacOS/Blender';
+    if (existsSync(macApp)) return macApp;
+  }
+  return null;
+}
+
+export async function probePythonPackages(pythonPath, { platform = process.platform, execFileFn = execFileAsync, timeoutMs = 4000 } = {}) {
+  if (!pythonPath) return { has_pillow: false, has_rembg: false };
+  try {
+    const spec = buildSpawnSpec(
+      pythonPath,
+      ['-c', 'import importlib.util as u; print(int(bool(u.find_spec("PIL"))), int(bool(u.find_spec("rembg"))))'],
+      { platform },
+    );
+    const { stdout } = await execFileFn(spec.command, spec.args, {
+      timeout: timeoutMs,
+      windowsHide: spec.windowsHide,
+      windowsVerbatimArguments: spec.windowsVerbatimArguments,
+    });
+    const parts = String(stdout || '').trim().split(/\s+/);
+    return { has_pillow: parts[0] === '1', has_rembg: parts[1] === '1' };
+  } catch {
+    return { has_pillow: false, has_rembg: false };
+  }
+}
+
 export async function collectHostInfo({
   home = panfluenceHome(),
   platform = process.platform,
@@ -489,14 +519,20 @@ export async function collectHostInfo({
   execFileFn = execFileAsync,
   probeAuth = false,
 } = {}) {
-  const [claudePath, codexPath, gpuInfo] = await Promise.all([
+  const [claudePath, codexPath, gpuInfo, blenderPath, python3Cand, pythonCand] = await Promise.all([
     detectCommand('claude', { platform, execFileFn }),
     detectCommand('codex', { platform, execFileFn }),
     detectGpu({ platform, cpusFn, execFileFn }),
+    detectBlender({ platform, execFileFn }),
+    detectCommand('python3', { platform, execFileFn }),
+    platform === 'win32' ? detectCommand('python', { platform, execFileFn }) : Promise.resolve(null),
   ]);
-  const [claudeVersion, codexVersion, claudeAuth, codexAuth] = await Promise.all([
+  const python3Path = python3Cand || pythonCand || null;
+  const [claudeVersion, codexVersion, blenderVersion, pyPkgs, claudeAuth, codexAuth] = await Promise.all([
     probeCommandVersion(claudePath, { platform, execFileFn }),
     probeCommandVersion(codexPath, { platform, execFileFn }),
+    probeCommandVersion(blenderPath, { platform, execFileFn }),
+    probePythonPackages(python3Path, { platform, execFileFn }),
     probeAuth ? probeClaudeAuthStatus(claudePath, { platform, execFileFn }) : Promise.resolve(null),
     probeAuth ? probeCodexAuthStatus(codexPath, { platform, execFileFn }) : Promise.resolve(null),
   ]);
@@ -511,10 +547,17 @@ export async function collectHostInfo({
     gpu_info: gpuInfo,
     has_claude: Boolean(claudePath),
     has_codex: Boolean(codexPath),
+    has_blender: Boolean(blenderPath),
+    has_python3: Boolean(python3Path),
+    has_pillow: Boolean(pyPkgs.has_pillow),
+    has_rembg: Boolean(pyPkgs.has_rembg),
     claude_path: claudePath,
     codex_path: codexPath,
+    blender_path: blenderPath,
+    python3_path: python3Path,
     claude_version: claudeVersion,
     codex_version: codexVersion,
+    blender_version: blenderVersion,
     ...(claudeAuth ? { claude_auth_status: claudeAuth.status, claude_auth_issue: claudeAuth.status === 'ai_login' } : {}),
     ...(codexAuth ? { codex_auth_status: codexAuth.status, codex_auth_issue: codexAuth.status === 'ai_login' } : {}),
     worker_version: WORKER_VERSION,

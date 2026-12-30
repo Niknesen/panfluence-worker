@@ -194,6 +194,67 @@ export class LocalWorkerClient {
     });
   }
 
+  searchMedia({ kind = 'image', query = '', limit = 8 } = {}) {
+    const qs = new URLSearchParams({
+      kind: String(kind || 'image'),
+      q: String(query || ''),
+      limit: String(Math.max(1, Math.min(12, Number(limit) || 8))),
+    });
+    return withRetry(
+      () => this._json('GET', `/v1/local-worker/media/search?${qs.toString()}`),
+      { ...this.retry, maxAttempts: Math.min(2, this.retry.maxAttempts) },
+    );
+  }
+
+  async fetchSfxBytes(itemId) {
+    const clean = String(itemId || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{16}$/.test(clean)) {
+      throw new WorkerApiError('Invalid SFX id', { status: 400 });
+    }
+    const res = await this.fetchFn(`${this.apiUrl}/v1/local-worker/media/sfx/${clean}`, {
+      method: 'GET',
+      redirect: 'error',
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        'User-Agent': `panfluence-worker/${WORKER_VERSION}`,
+      },
+    });
+    if (!res.ok) {
+      throw new WorkerApiError(`SFX download failed (HTTP ${res.status})`, { status: res.status, fatal: res.status === 401 });
+    }
+    return {
+      buffer: Buffer.from(await res.arrayBuffer()),
+      contentType: String(res.headers.get('content-type') || 'audio/wav'),
+    };
+  }
+
+  async generateImage({ jobId, leaseToken, prompt, aspect = '9:16', size = 'fast', steps = 8, seed = null, matte = false }) {
+    const res = await this.fetchFn(`${this.apiUrl}/v1/local-worker/media/generate-image`, {
+      method: 'POST',
+      redirect: 'error',
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        'Content-Type': 'application/json',
+        'User-Agent': `panfluence-worker/${WORKER_VERSION}`,
+      },
+      body: JSON.stringify({
+        job_id: String(jobId),
+        lease_token: String(leaseToken),
+        prompt: String(prompt || ''),
+        aspect: String(aspect || '9:16'),
+        size: String(size || 'fast'),
+        steps: Math.max(4, Math.min(20, Number(steps) || 8)),
+        ...(seed !== null && seed !== undefined && Number.isFinite(Number(seed)) ? { seed: Number(seed) } : {}),
+        matte: Boolean(matte),
+      }),
+    });
+    if (!res.ok) {
+      const txt = await res.text().catch(() => '');
+      throw new WorkerApiError(txt || `Image generation failed (HTTP ${res.status})`, { status: res.status, fatal: res.status === 401 });
+    }
+    return Buffer.from(await res.arrayBuffer());
+  }
+
   _resolveDownloadRequest(signedUrl, leaseToken = null) {
     const raw = String(signedUrl || '').trim();
     if (!raw) throw new Error('Empty download URL');

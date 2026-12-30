@@ -3,6 +3,16 @@ import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpat
 import path from 'node:path';
 import { atomicWriteFile } from './checkpoint.mjs';
 import { isPathInsideRoot, safeJobPath } from './platform.mjs';
+import {
+  assertNoStyleRefLeak,
+  buildCutoutHelperScript,
+  buildFetchMediaHelperScript,
+  buildGenerateImageHelperScript,
+  buildRenderBlenderHelperScript,
+  findStyleRefLeak,
+  startDirectorMediaBridge,
+  STYLE_REF_DIR_NAME,
+} from './tools.mjs';
 
 function cleanLine(val) {
   return String(val || '').replace(/[\r\n\x00]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -33,6 +43,8 @@ export function buildPreviewHelperScript({
   ffmpegPath = 'ffmpeg',
   chromiumExecutablePath = null,
   inputsDir = null,
+  threeVendorDir = null,
+  blockedPaths = [],
   width = 1080,
   height = 1920,
   durationS = 10,
@@ -41,6 +53,8 @@ export function buildPreviewHelperScript({
   const ffPathJson = JSON.stringify(ffmpegPath || 'ffmpeg');
   const execPathJson = JSON.stringify(chromiumExecutablePath || '');
   const inputsDirJson = JSON.stringify(inputsDir ? path.resolve(inputsDir) : '');
+  const threeDirJson = JSON.stringify(threeVendorDir ? path.resolve(threeVendorDir) : '');
+  const blockedPathsJson = JSON.stringify((Array.isArray(blockedPaths) ? blockedPaths : []).filter(Boolean).map((p) => path.resolve(p)));
   return `#!/usr/bin/env node
 import { createReadStream, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
@@ -57,6 +71,16 @@ if (INPUTS_CANDIDATE && existsSync(INPUTS_CANDIDATE)) {
     const r = realpathSync(INPUTS_CANDIDATE);
     if (!ALLOWED_REALS.includes(r)) ALLOWED_REALS.push(r);
   } catch {}
+}
+const THREE_VENDOR_CAND = ${threeDirJson};
+const THREE_VENDOR_REAL = THREE_VENDOR_CAND && existsSync(THREE_VENDOR_CAND) ? realpathSync(THREE_VENDOR_CAND) : '';
+const BLOCKED_REALS = [];
+{
+  const srDir = path.join(WORK_REAL, '_style_ref');
+  if (existsSync(srDir)) { try { BLOCKED_REALS.push(realpathSync(srDir)); } catch {} }
+  for (const bp of ${blockedPathsJson}) {
+    try { if (existsSync(bp)) { const cr = realpathSync(bp); if (!BLOCKED_REALS.includes(cr)) BLOCKED_REALS.push(cr); } } catch {}
+  }
 }
 const PLAYWRIGHT_REF = ${pwRefJson};
 const FFMPEG_PATH = ${ffPathJson};
@@ -133,11 +157,56 @@ if (!existsSync(htmlPath)) {
   process.exit(1);
 }
 
+function isStyleRefBlocked(relPath, realPath) {
+  const segs = String(relPath || '').replace(/\\\\/g, '/').replace(/^\\/+/, '').split('/').filter(Boolean);
+  if (segs.some((s) => s.toLowerCase() === '_style_ref')) return true;
+  const base = (segs[segs.length - 1] || '').toLowerCase();
+  if (/^(?:template_preview|reference_contact|template_poster)(?:\\.[a-z0-9]+)?$/i.test(base)) return true;
+  if (realPath && BLOCKED_REALS.some((b) => isInsideRoot(realPath, b))) return true;
+  return false;
+}
+
 const server = http.createServer((req, res) => {
   try {
     const reqPath = decodeURIComponent((req.url || '/').split('?')[0]);
+    // Reserved offline Three.js r170 namespace (/vendor/three/...)
+    if (reqPath === '/vendor/three' || reqPath.startsWith('/vendor/three/')) {
+      if (!THREE_VENDOR_REAL || reqPath === '/vendor/three' || reqPath === '/vendor/three/' || reqPath.endsWith('/')) {
+        res.writeHead(404); res.end('Not found'); return;
+      }
+      const vrel = reqPath.slice('/vendor/three/'.length);
+      const vparts = vrel.split('/');
+      if (!vrel || vrel.includes('\\0') || vrel.includes('\\\\') || vparts.some((s) => !s || s === '.' || s === '..')) {
+        res.writeHead(403); res.end('Forbidden'); return;
+      }
+      const vext = path.extname(vparts[vparts.length - 1]).toLowerCase();
+      if (vext !== '.js' && vext !== '.mjs') { res.writeHead(404); res.end('Not found'); return; }
+      const cands = vrel === 'three.module.js'
+        ? [path.join(THREE_VENDOR_REAL, 'build', 'three.module.js'), path.join(THREE_VENDOR_REAL, 'three.module.js')]
+        : (vparts[0] === 'addons' && vparts.length >= 2
+          ? [path.join(THREE_VENDOR_REAL, 'examples', 'jsm', ...vparts.slice(1)), path.join(THREE_VENDOR_REAL, 'addons', ...vparts.slice(1))]
+          : []);
+      let served = null;
+      for (const c of cands) {
+        if (!isInsideRoot(c, THREE_VENDOR_REAL) || !existsSync(c)) continue;
+        const r = realpathSync(c);
+        if (!isInsideRoot(r, THREE_VENDOR_REAL)) { res.writeHead(403); res.end('Forbidden'); return; }
+        if (statSync(r).isFile()) { served = r; break; }
+      }
+      if (!served) { res.writeHead(404); res.end('Not found'); return; }
+      const vst = statSync(served);
+      res.writeHead(200, { 'Content-Type': 'application/javascript; charset=utf-8', 'Content-Length': String(vst.size), 'Cache-Control': 'no-store' });
+      createReadStream(served).pipe(res);
+      return;
+    }
+
     const rel = reqPath === '/' ? 'index.html' : reqPath.replace(/^\\/+/, '');
     if (rel.includes('\\0') || rel.split(/[\\\\/]/).some((s) => s === '..')) {
+      res.writeHead(403);
+      res.end('Forbidden');
+      return;
+    }
+    if (isStyleRefBlocked(rel, null)) {
       res.writeHead(403);
       res.end('Forbidden');
       return;
@@ -154,7 +223,7 @@ const server = http.createServer((req, res) => {
       return;
     }
     const real = realpathSync(logical);
-    if (!ALLOWED_REALS.some((rootDir) => isInsideRoot(real, rootDir))) {
+    if (!ALLOWED_REALS.some((rootDir) => isInsideRoot(real, rootDir)) || isStyleRefBlocked(rel, real)) {
       res.writeHead(403);
       res.end('Forbidden');
       return;
@@ -250,14 +319,23 @@ try {
     })));
   });
 
-  const times = [
+  let customTimes = [];
+  for (let ai = 2; ai < process.argv.length; ai += 1) {
+    const arg = process.argv[ai];
+    const rawList = arg.startsWith('--at=') ? arg.slice(5) : (arg === '--at' ? (process.argv[ai + 1] || '') : '');
+    if (rawList) {
+      customTimes = rawList.split(',').map((x) => Number(x.trim())).filter((n) => Number.isFinite(n) && n >= 0).slice(0, 12);
+      break;
+    }
+  }
+  const times = (customTimes.length > 0 ? customTimes : [
     Math.min(0.5, durationS * 0.1),
     durationS * 0.2,
     durationS * 0.4,
     durationS * 0.6,
     durationS * 0.8,
     Math.max(0, durationS * 0.95),
-  ].map((t) => Math.round(Math.max(0, Math.min(durationS, t)) * 1000) / 1000);
+  ]).map((t) => Math.round(Math.max(0, Math.min(durationS, t)) * 1000) / 1000);
 
   const framePaths = [];
   const sizes = [];
@@ -363,10 +441,16 @@ export function stageDirectorWorkspace({
   workDir,
   inputsDir = null,
   runtime = null,
+  hostInfo = null,
+  bridge = null,
 }) {
   mkdirSync(workDir, { recursive: true });
   const assetsDir = path.join(workDir, 'assets');
+  const styleRefDir = path.join(workDir, STYLE_REF_DIR_NAME);
   mkdirSync(assetsDir, { recursive: true });
+  mkdirSync(path.join(assetsDir, 'fetched'), { recursive: true });
+  mkdirSync(path.join(assetsDir, 'cutouts'), { recursive: true });
+  mkdirSync(path.join(workDir, 'art'), { recursive: true });
 
   const profile = bundle?.render_profile || { width: 1080, height: 1920, fps: 30 };
   const width = Number(profile.width) || 1080;
@@ -386,11 +470,29 @@ export function stageDirectorWorkspace({
     fonts: [],
     user_assets: [],
   };
+  const blockedStyleRefPaths = [];
 
   for (const a of (downloadedAssets || [])) {
     if (!a?.localPath || !existsSync(a.localPath)) continue;
     if (a.kind === 'server_voice') continue;
     const relName = String(a.name || path.basename(a.localPath)).replace(/\\/g, '/');
+    // P0 Mechanical Isolation: template style reference files live in _style_ref/ (read-only for Director, NEVER served over HTTP or embedded in index.html!)
+    if (a.kind === 'template_contact' || a.kind === 'template_poster' || a.kind === 'template_preview') {
+      mkdirSync(styleRefDir, { recursive: true });
+      const refBase = a.kind === 'template_contact'
+        ? `reference_contact${path.extname(a.localPath) || '.jpg'}`
+        : a.kind === 'template_poster'
+          ? `template_poster${path.extname(a.localPath) || '.jpg'}`
+          : `template_preview${path.extname(a.localPath) || '.mp4'}`;
+      const refDest = safeJobPath(styleRefDir, refBase);
+      linkOrCopyAsset(a.localPath, refDest);
+      blockedStyleRefPaths.push(a.localPath);
+      const relRef = `${STYLE_REF_DIR_NAME}/${refBase}`;
+      if (a.kind === 'template_contact') stagedAssets.reference_contact = relRef;
+      else if (a.kind === 'template_poster') stagedAssets.template_poster = relRef;
+      else if (a.kind === 'template_preview') stagedAssets.template_preview = relRef;
+      continue;
+    }
     const dest = safeJobPath(assetsDir, relName);
     linkOrCopyAsset(a.localPath, dest);
     const relFromWork = `assets/${relName}`;
@@ -401,12 +503,6 @@ export function stageDirectorWorkspace({
         height: a.height || null,
         duration_s: a.duration || null,
       };
-    } else if (a.kind === 'template_contact') {
-      stagedAssets.reference_contact = relFromWork;
-    } else if (a.kind === 'template_poster') {
-      stagedAssets.template_poster = relFromWork;
-    } else if (a.kind === 'template_preview') {
-      stagedAssets.template_preview = relFromWork;
     } else if (a.kind === 'music') {
       stagedAssets.music.push({
         file: relFromWork,
@@ -467,6 +563,12 @@ export function stageDirectorWorkspace({
     JSON.stringify(bundle?.template || {}, null, 2) + '\n',
   );
 
+  const resolvedInputsDir = inputsDir || path.join(path.dirname(path.resolve(workDir)), 'inputs');
+  const threeVendorDir = runtime?.threeVendorDir
+    || (runtime?.runtimeDir && existsSync(path.join(runtime.runtimeDir, 'node_modules', 'three'))
+      ? path.join(runtime.runtimeDir, 'node_modules', 'three')
+      : null);
+
   if (runtime?.playwrightRef && runtime?.ffmpegPath) {
     atomicWriteFile(
       path.join(workDir, 'preview.mjs'),
@@ -474,10 +576,52 @@ export function stageDirectorWorkspace({
         playwrightRef: runtime.playwrightRef,
         ffmpegPath: runtime.ffmpegPath,
         chromiumExecutablePath: runtime.chromiumExecutablePath || null,
-        inputsDir: inputsDir || path.join(path.dirname(path.resolve(workDir)), 'inputs'),
+        inputsDir: resolvedInputsDir,
+        threeVendorDir,
+        blockedPaths: blockedStyleRefPaths,
         width,
         height,
         durationS,
+      }),
+    );
+  }
+
+  // Stage F614 creative helper toolkit (strictly path-confined inside workDir)
+  atomicWriteFile(
+    path.join(workDir, 'fetch_media.mjs'),
+    buildFetchMediaHelperScript({
+      bridgeUrl: bridge?.url || '',
+      bridgeToken: bridge?.token || '',
+      ffmpegPath: runtime?.ffmpegPath || 'ffmpeg',
+    }),
+  );
+  atomicWriteFile(
+    path.join(workDir, 'cutout.mjs'),
+    buildCutoutHelperScript({
+      ffmpegPath: runtime?.ffmpegPath || 'ffmpeg',
+      python3Path: hostInfo?.python3_path || '',
+      inputsDir: resolvedInputsDir,
+    }),
+  );
+
+  const hasGenerateImage = Boolean(bundle?.capabilities?.generate_image && bridge?.url && bridge?.token);
+  if (hasGenerateImage) {
+    atomicWriteFile(
+      path.join(workDir, 'generate_image.mjs'),
+      buildGenerateImageHelperScript({
+        bridgeUrl: bridge.url,
+        bridgeToken: bridge.token,
+      }),
+    );
+  }
+
+  const hasBlender = Boolean(hostInfo?.blender_path);
+  if (hasBlender) {
+    atomicWriteFile(
+      path.join(workDir, 'render_blender.mjs'),
+      buildRenderBlenderHelperScript({
+        blenderPath: hostInfo.blender_path,
+        ffmpegPath: runtime?.ffmpegPath || 'ffmpeg',
       }),
     );
   }
@@ -489,6 +633,16 @@ export function stageDirectorWorkspace({
     durationS,
     isEditMode,
     stagedAssets,
+    blockedStyleRefPaths,
+    tools: {
+      three: Boolean(threeVendorDir),
+      fetch_media: true,
+      cutout: true,
+      generate_image: hasGenerateImage,
+      blender: hasBlender,
+      python3: Boolean(hostInfo?.python3_path),
+      pillow: Boolean(hostInfo?.has_pillow),
+    },
   };
 }
 
@@ -521,10 +675,13 @@ export function buildV2DirectorPrompt({
   ];
 
   if (stagedAssets.reference_contact) {
-    lines.push(`- \`${stagedAssets.reference_contact}\`: template visual reference contact sheet — INSPECT THIS IMAGE FIRST so your typography, layout, color grade, and motion match the template.`);
+    lines.push(`- \`${stagedAssets.reference_contact}\`: read-only template visual reference contact sheet (inspect via Read; blocked from HTTP/index.html).`);
   }
   if (stagedAssets.template_poster) {
-    lines.push(`- \`${stagedAssets.template_poster}\`: template cover reference.`);
+    lines.push(`- \`${stagedAssets.template_poster}\`: read-only template cover reference (inspect via Read; blocked from HTTP/index.html).`);
+  }
+  if (stagedAssets.template_preview) {
+    lines.push(`- \`${stagedAssets.template_preview}\`: read-only template pacing reference (inspect via ffprobe; blocked from HTTP/index.html).`);
   }
   if (stagedAssets.source) {
     lines.push(`- \`${stagedAssets.source.file}\`: user's source footage (use via <video muted playsinline preload="auto" src="${stagedAssets.source.file}"> synced inside window.__panfluenceSeek(t)).`);
@@ -558,8 +715,17 @@ export function buildV2DirectorPrompt({
     '3. `packaging.json`:',
     '   - Platform-adapted social marketing metadata: `{"title":"<=90 chars scroll-stopping hook","text":"punchy caption grounded in reel content, Hero profile, and user wishes","hashtags":["#tag1","#tag2"]}` (NEVER include internal instructions or "// template" suffixes).',
     '',
+    '',
+    'Local creative & media tools (available in this directory):',
+    '- Media & SFX fetcher: `node fetch_media.mjs --type=video|image|sfx --query="..." --out=assets/fetched/<name>` (or `--search --type=... --query="..."` to browse stock video/image/Panfluence SFX library; `--trim=6` for video clips).',
+    '- Subject cutout (transparent RGBA PNG): `node cutout.mjs --in=assets/... --out=assets/cutouts/<name>.png [--mode=auto|rembg|edge|white|dark|chroma]`.',
+    ...(staged?.tools?.three ? ['- Offline Three.js r170: `/vendor/three/three.module.js` & `/vendor/three/addons/...` (importmap `{"imports":{"three":"/vendor/three/three.module.js","three/addons/":"/vendor/three/addons/"}}`).'] : []),
+    '- Custom graphics & video processing: WebGL/GLSL shaders, HTML5 Canvas, SVG, `ffmpeg` / `ffprobe`, and local generator scripts in `art/` (`node art/<script>.mjs`' + (staged?.tools?.python3 ? ', `python3 art/<script>.py`' : '') + ').',
+    ...(staged?.tools?.generate_image ? ['- Bespoke image plate generator: `node generate_image.mjs --prompt="..." --out=assets/generated/<name>.png [--aspect=9:16] [--size=lean|fast|hd] [--steps=8] [--matte]`.'] : []),
+    ...(staged?.tools?.blender ? ['- Local Blender 3D renderer: `node render_blender.mjs --scene=art/<scene>.py --out=assets/3d/<name>.png [--mode=still|clip] [--frames=30] [--transparent]`.'] : []),
+    '',
     'Visual self-check (mandatory when `preview.mjs` is present):',
-    '- Run `node preview.mjs` to render 6 timestamped frames and generate `preview_sheet.jpg`.',
+    '- Run `node preview.mjs` (or `node preview.mjs --at 0.5,2.0,4.5`) to render timestamped frames and generate `preview_sheet.jpg`.',
     '- Inspect `preview_sheet.jpg` to verify composition, contrast, legibility, safe margins, motion across frames, and zero runtime errors. Iterate on `index.html` if anything looks off before finishing.',
     '',
     `Topic / Hook: ${cleanHintTitle}`,
@@ -868,7 +1034,9 @@ function isValidHtmlFile(filePath) {
   if (!filePath || !existsSync(filePath)) return false;
   try {
     const raw = readFileSync(filePath, 'utf8');
-    return raw.length >= 32 && /<html[\s>]/i.test(raw) && /<\/html\s*>/i.test(raw);
+    if (raw.length < 32 || !/<html[\s>]/i.test(raw) || !/<\/html\s*>/i.test(raw)) return false;
+    if (findStyleRefLeak(raw)) return false;
+    return true;
   } catch {
     return false;
   }
@@ -1141,6 +1309,9 @@ function hasPreviewOutputs(workDir) {
 
 export async function runV2Director({
   bundle,
+  client = null,
+  jobId = null,
+  leaseToken = null,
   downloadedAssets = [],
   voiceResult = null,
   wordsManifest = null,
@@ -1170,16 +1341,39 @@ export async function runV2Director({
   sanitizeSocialTitleFn,
   log = () => {},
 }) {
-  const staged = stageDirectorWorkspace({
-    bundle,
-    downloadedAssets,
-    voiceResult,
-    wordsManifest,
-    sourceContactPath,
-    workDir,
-    inputsDir,
-    runtime,
-  });
+  let mediaBridge = null;
+  if (!dryRun && client) {
+    try {
+      mediaBridge = await startDirectorMediaBridge({ client, jobId, leaseToken });
+    } catch (err) {
+      log(`Media bridge startup warning: ${err?.message || String(err)}`);
+    }
+  }
+  const closeMediaBridge = async () => {
+    if (mediaBridge) {
+      const b = mediaBridge;
+      mediaBridge = null;
+      try { await b.close(); } catch {}
+    }
+  };
+  let staged;
+  try {
+    staged = stageDirectorWorkspace({
+      bundle,
+      downloadedAssets,
+      voiceResult,
+      wordsManifest,
+      sourceContactPath,
+      workDir,
+      inputsDir,
+      runtime,
+      hostInfo,
+      bridge: mediaBridge,
+    });
+  } catch (err) {
+    await closeMediaBridge();
+    throw err;
+  }
 
   const htmlPath = path.join(workDir, 'index.html');
   const pkgPath = path.join(workDir, 'packaging.json');
@@ -1214,6 +1408,7 @@ export async function runV2Director({
   }
 
   if (baseProviders.length === 0) {
+    await closeMediaBridge();
     throw new WorkerPauseError('ai_login', PAUSED_MESSAGES.ai_login, {
       diagnostic: 'Neither Claude Code nor Codex CLI is installed or detected in PATH.',
     });
@@ -1252,7 +1447,23 @@ export async function runV2Director({
     'Verify `index.html` closes with `</html>` and `packaging.json` is valid JSON before finishing.',
   ].join('\n');
 
-  const claudeAllowedTools = 'Read,Write,Edit,Glob,Grep,Bash(node preview.mjs),Bash(node ./preview.mjs),Bash(ls *),Bash(cat *),Bash(ffprobe *)';
+  const allowedToolItems = [
+    'Read', 'Write', 'Edit', 'Glob', 'Grep',
+    'Bash(node preview.mjs)', 'Bash(node preview.mjs *)',
+    'Bash(node ./preview.mjs)', 'Bash(node ./preview.mjs *)',
+    'Bash(node fetch_media.mjs *)', 'Bash(node ./fetch_media.mjs *)',
+    'Bash(node cutout.mjs *)', 'Bash(node ./cutout.mjs *)',
+    ...(staged?.tools?.generate_image ? ['Bash(node generate_image.mjs *)', 'Bash(node ./generate_image.mjs *)'] : []),
+    ...(staged?.tools?.blender ? ['Bash(node render_blender.mjs *)', 'Bash(node ./render_blender.mjs *)'] : []),
+    'Bash(node art/*)', 'Bash(node ./art/*)',
+    ...(hostInfo?.has_python3 || hostInfo?.python3_path
+      ? ['Bash(python3 art/*)', 'Bash(python3 ./art/*)', ...(platform === 'win32' ? ['Bash(python art/*)', 'Bash(python ./art/*)'] : [])]
+      : []),
+    'Bash(ffmpeg *)', 'Bash(ffprobe *)',
+    'Bash(mkdir -p assets/*)', 'Bash(mkdir -p art*)',
+    'Bash(ls *)', 'Bash(cat *)',
+  ];
+  const claudeAllowedTools = allowedToolItems.join(',');
   const claudeBaseFlags = [
     '--print',
     '--tools', 'Bash,Read,Write,Edit,Glob,Grep',
@@ -1554,6 +1765,7 @@ export async function runV2Director({
     }
   } finally {
     if (pollTimer) clearInterval(pollTimer);
+    await closeMediaBridge();
   }
 
   if (!authoredBy || !isValidHtmlFile(htmlPath)) {
@@ -1590,6 +1802,7 @@ export async function runV2Director({
   }
 
   const rawHtml = readFileSync(htmlPath, 'utf8');
+  assertNoStyleRefLeak(rawHtml);
   const { html: cleanHtml, packaging: embeddedPkg } = extractAndStripPackagingFn(rawHtml);
   if (cleanHtml !== rawHtml) {
     atomicWriteFile(htmlPath, cleanHtml);

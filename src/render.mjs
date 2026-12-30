@@ -5,6 +5,12 @@ import { pathToFileURL } from 'node:url';
 import { isPathInsideRoot, spawnTool, terminateProcessTree, WorkerInterruptedError } from './platform.mjs';
 import { applyPolitePriority, computeFfmpegThreads } from './resources.mjs';
 import { probeMedia } from './transcribe.mjs';
+import {
+  assertNoStyleRefLeak,
+  isStyleRefBlockedRequest,
+  resolveVendorThreeRequest,
+  STYLE_REF_DIR_NAME,
+} from './tools.mjs';
 
 const MIME_TYPES = Object.freeze({
   '.html': 'text/html; charset=utf-8',
@@ -87,7 +93,13 @@ function cleanLine(val) {
  * (required for frame-accurate <video> seeking and zero file:// CORS errors in Chromium).
  * Confines logical requests strictly to `workDir` and resolved symlinks strictly to `allowedRoot`.
  */
-export async function startLocalAssetServer(workDir, { allowedRoot = null, allowedRoots = null, platform = process.platform } = {}) {
+export async function startLocalAssetServer(workDir, {
+  allowedRoot = null,
+  allowedRoots = null,
+  threeVendorDir = null,
+  blockedPaths = null,
+  platform = process.platform,
+} = {}) {
   const workReal = realpathSync(workDir);
   const canonicalRoots = [workReal];
   const rawRoots = Array.isArray(allowedRoots)
@@ -102,12 +114,49 @@ export async function startLocalAssetServer(workDir, { allowedRoot = null, allow
       }
     } catch {}
   }
+  const blockedReals = [];
+  const styleRefDir = path.join(workReal, STYLE_REF_DIR_NAME);
+  if (existsSync(styleRefDir)) {
+    try { blockedReals.push(realpathSync(styleRefDir)); } catch {}
+  }
+  for (const bp of (Array.isArray(blockedPaths) ? blockedPaths : [])) {
+    if (!bp) continue;
+    try {
+      if (existsSync(bp)) {
+        const cr = realpathSync(bp);
+        if (!blockedReals.includes(cr)) blockedReals.push(cr);
+      }
+    } catch {}
+  }
 
   const server = http.createServer((req, res) => {
     try {
       const urlPath = decodeURIComponent((req.url || '/').split('?')[0]);
+      // Reserved offline Three.js r170 namespace (/vendor/three/...) — never falls through to workspace decoys
+      const vendorRes = resolveVendorThreeRequest(urlPath, threeVendorDir, platform);
+      if (vendorRes.handled) {
+        if (vendorRes.status !== 200) {
+          res.writeHead(vendorRes.status);
+          res.end(vendorRes.status === 403 ? 'Forbidden' : 'Not Found');
+          return;
+        }
+        const vst = statSync(vendorRes.filePath);
+        res.writeHead(200, {
+          'Content-Type': vendorRes.contentType,
+          'Content-Length': String(vst.size),
+          'Cache-Control': 'no-store',
+        });
+        createReadStream(vendorRes.filePath).pipe(res);
+        return;
+      }
+
       const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
       if (rel.includes('\0') || rel.split(/[\\/]/).some((s) => s === '..')) {
+        res.writeHead(403);
+        res.end('Forbidden');
+        return;
+      }
+      if (isStyleRefBlockedRequest(rel, null, blockedReals, platform)) {
         res.writeHead(403);
         res.end('Forbidden');
         return;
@@ -125,6 +174,11 @@ export async function startLocalAssetServer(workDir, { allowedRoot = null, allow
       }
       const real = realpathSync(logical);
       if (!canonicalRoots.some((rootDir) => isPathInsideRoot(real, rootDir, platform))) {
+        res.writeHead(403);
+        res.end('Forbidden');
+        return;
+      }
+      if (isStyleRefBlockedRequest(rel, real, blockedReals, platform)) {
         res.writeHead(403);
         res.end('Forbidden');
         return;
@@ -707,6 +761,9 @@ export async function renderV2Timeline({
   htmlPath,
   workDir = null,
   inputsDir = null,
+  downloadedAssets = null,
+  threeVendorDir = null,
+  blockedPaths = null,
   outDir,
   runtime,
   audioPath = null,
@@ -727,6 +784,12 @@ export async function renderV2Timeline({
   }
   if (!htmlPath || !existsSync(htmlPath)) {
     throw new Error(`Cannot render missing composition HTML: ${htmlPath}`);
+  }
+  // P0 Mechanical Gate: reject any index.html that references template style-reference files before Chromium launches
+  try {
+    assertNoStyleRefLeak(readFileSync(htmlPath, 'utf8'));
+  } catch (err) {
+    throw new QualityGateError(err.message, { code: 'STYLE_REF_LEAK' });
   }
   mkdirSync(outDir, { recursive: true });
 
@@ -754,7 +817,21 @@ export async function renderV2Timeline({
   const allowedDirs = [serveRoot];
   const candidateInputs = inputsDir || path.join(path.dirname(path.resolve(serveRoot)), 'inputs');
   if (candidateInputs && existsSync(candidateInputs)) allowedDirs.push(candidateInputs);
-  const server = await startLocalAssetServer(serveRoot, { allowedRoots: allowedDirs, platform });
+  const effectiveThreeVendor = threeVendorDir
+    || runtime?.threeVendorDir
+    || (runtime?.runtimeDir ? path.join(runtime.runtimeDir, 'node_modules', 'three') : null);
+  const styleBlocked = [...(Array.isArray(blockedPaths) ? blockedPaths : [])];
+  for (const a of (Array.isArray(downloadedAssets) ? downloadedAssets : [])) {
+    if (a?.localPath && ['template_contact', 'template_poster', 'template_preview'].includes(a.kind)) {
+      styleBlocked.push(a.localPath);
+    }
+  }
+  const server = await startLocalAssetServer(serveRoot, {
+    allowedRoots: allowedDirs,
+    threeVendorDir: effectiveThreeVendor,
+    blockedPaths: styleBlocked,
+    platform,
+  });
 
   const videoOnlyPath = path.join(outDir, '.video_only.mp4');
   const masterAudioPath = path.join(outDir, '.master_audio.wav');

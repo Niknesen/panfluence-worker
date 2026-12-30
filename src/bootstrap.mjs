@@ -57,6 +57,24 @@ async function tryImportPlaywright(rtDir) {
   }
 }
 
+export function tryLocateThreeVendor(rtDir) {
+  const candidates = [
+    path.join(rtDir, 'node_modules', 'three'),
+  ];
+  for (const dir of candidates) {
+    if (existsSync(path.join(dir, 'build', 'three.module.js')) || existsSync(path.join(dir, 'three.module.js'))) {
+      return dir;
+    }
+  }
+  try {
+    const req = createRequire(import.meta.url);
+    const pkgPath = req.resolve('three/package.json');
+    const pkgDir = path.dirname(pkgPath);
+    if (existsSync(path.join(pkgDir, 'build', 'three.module.js'))) return pkgDir;
+  } catch {}
+  return null;
+}
+
 async function tryImportKokoro(rtDir) {
   const candidates = [
     path.join(rtDir, 'node_modules', 'kokoro-js', 'dist', 'kokoro.js'),
@@ -98,6 +116,7 @@ export async function ensureRuntime({
   }
   let playwrightRef = await tryImportPlaywright(rtDir);
   let kokoroRef = await tryImportKokoro(rtDir);
+  let threeVendorDir = tryLocateThreeVendor(rtDir);
 
   if (autoInstall && (!ffmpegPath || !playwrightRef)) {
     const npmCmd = await detectCommand('npm', { platform, execFileFn });
@@ -152,6 +171,24 @@ export async function ensureRuntime({
     }
   }
 
+  if (autoInstall && !threeVendorDir) {
+    const npmCmd = await detectCommand('npm', { platform, execFileFn });
+    if (npmCmd) {
+      try {
+        log(`Installing offline Three.js r170 (three@0.170.0) into ${rtDir}...`);
+        const tSpec = buildSpawnSpec(npmCmd, ['install', '--no-audit', '--no-fund', '--prefix', rtDir, 'three@0.170.0'], { platform });
+        await execFileFn(tSpec.command, tSpec.args, {
+          timeout: 180_000,
+          windowsHide: tSpec.windowsHide,
+          windowsVerbatimArguments: tSpec.windowsVerbatimArguments,
+        });
+        threeVendorDir = tryLocateThreeVendor(rtDir);
+      } catch (err) {
+        log(`Optional offline three@0.170.0 install skipped (${err.message}).`);
+      }
+    }
+  }
+
   return {
     home,
     runtimeDir: rtDir,
@@ -160,5 +197,6 @@ export async function ensureRuntime({
     ffmpegPath,
     playwrightRef,
     kokoroRef,
+    threeVendorDir,
   };
 }

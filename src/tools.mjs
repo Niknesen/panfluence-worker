@@ -1,0 +1,1190 @@
+import { randomBytes } from 'node:crypto';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import { isPathInsideRoot } from './platform.mjs';
+
+export const STYLE_REF_DIR_NAME = '_style_ref';
+
+const STYLE_REF_LEAK_RE = /(?:^|[^a-z0-9_-])(?:_style_ref|template_preview|reference_contact|template_poster)(?:[^a-z0-9_-]|$)/i;
+
+/**
+ * Deterministic pre-render static gate: reject any HTML that references template style-reference files
+ * (_style_ref, template_preview, reference_contact, template_poster) so original template footage
+ * can NEVER leak into a customer's rendered reel.
+ */
+export function findStyleRefLeak(html) {
+  const raw = String(html || '');
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw.replace(/%(?![0-9a-fA-F]{2})/g, '%25'));
+  } catch {
+    decoded = raw;
+  }
+  const candidates = [raw, decoded];
+  for (const text of candidates) {
+    const m = text.match(STYLE_REF_LEAK_RE);
+    if (m) {
+      return m[0].trim();
+    }
+  }
+  return null;
+}
+
+export function assertNoStyleRefLeak(html) {
+  const hit = findStyleRefLeak(html);
+  if (hit) {
+    const err = new Error(
+      `Style reference leak blocked: index.html referenced '${hit}'. Template reference files in _style_ref/ are read-only visual guides and must NEVER be embedded in the output reel.`,
+    );
+    err.code = 'STYLE_REF_LEAK';
+    err.isStyleRefLeak = true;
+    throw err;
+  }
+}
+
+/**
+ * Returns true if an HTTP request path or resolved real filesystem path attempts to access
+ * read-only template style references (_style_ref/ or known template reference source files).
+ */
+export function isStyleRefBlockedRequest(relPath, realPath = null, blockedRealPaths = [], platform = process.platform) {
+  const normRel = String(relPath || '').replace(/\\/g, '/').replace(/^\/+/, '');
+  const segs = normRel.split('/').filter(Boolean);
+  if (segs.some((s) => s.toLowerCase() === STYLE_REF_DIR_NAME)) {
+    return true;
+  }
+  const base = (segs[segs.length - 1] || '').toLowerCase();
+  if (/^(?:template_preview|reference_contact|template_poster)(?:\.[a-z0-9]+)?$/i.test(base)) {
+    return true;
+  }
+  if (realPath && Array.isArray(blockedRealPaths) && blockedRealPaths.length > 0) {
+    for (const blocked of blockedRealPaths) {
+      if (blocked && isPathInsideRoot(realPath, blocked, platform)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolve offline Three.js r170 assets served under reserved namespace `/vendor/three/...`:
+ *   /vendor/three/three.module.js       -> <threeVendorDir>/build/three.module.js (or <threeVendorDir>/three.module.js)
+ *   /vendor/three/addons/<subpath>.js   -> <threeVendorDir>/examples/jsm/<subpath>.js (or <threeVendorDir>/addons/<subpath>.js)
+ * Strictly blocks traversal, non-JS extensions, workspace decoy files, and symlinks escaping threeVendorDir.
+ */
+export function resolveVendorThreeRequest(urlPath, threeVendorDir, platform = process.platform) {
+  const raw = String(urlPath || '');
+  if (raw !== '/vendor/three' && !raw.startsWith('/vendor/three/')) {
+    return { handled: false };
+  }
+  if (!threeVendorDir || !existsSync(threeVendorDir)) {
+    return { handled: true, status: 404 };
+  }
+  if (raw === '/vendor/three' || raw === '/vendor/three/' || raw.endsWith('/')) {
+    return { handled: true, status: 404 };
+  }
+  const rel = raw.slice('/vendor/three/'.length);
+  if (!rel || rel.includes('\0') || rel.includes('\\')) {
+    return { handled: true, status: 403 };
+  }
+  const parts = rel.split('/');
+  if (parts.some((s) => !s || s === '.' || s === '..')) {
+    return { handled: true, status: 403 };
+  }
+  const ext = path.extname(parts[parts.length - 1]).toLowerCase();
+  if (ext !== '.js' && ext !== '.mjs') {
+    return { handled: true, status: 404 };
+  }
+
+  let vendorReal;
+  try {
+    vendorReal = realpathSync(threeVendorDir);
+  } catch {
+    return { handled: true, status: 404 };
+  }
+
+  const candidates = [];
+  if (rel === 'three.module.js') {
+    candidates.push(path.join(vendorReal, 'build', 'three.module.js'));
+    candidates.push(path.join(vendorReal, 'three.module.js'));
+  } else if (parts[0] === 'addons' && parts.length >= 2) {
+    const sub = parts.slice(1);
+    candidates.push(path.join(vendorReal, 'examples', 'jsm', ...sub));
+    candidates.push(path.join(vendorReal, 'addons', ...sub));
+  } else {
+    return { handled: true, status: 404 };
+  }
+
+  for (const cand of candidates) {
+    if (!isPathInsideRoot(cand, vendorReal, platform)) continue;
+    if (!existsSync(cand)) continue;
+    try {
+      const real = realpathSync(cand);
+      if (!isPathInsideRoot(real, vendorReal, platform)) {
+        return { handled: true, status: 403 };
+      }
+      const st = statSync(real);
+      if (!st.isFile()) continue;
+      return { handled: true, status: 200, filePath: real, contentType: 'application/javascript; charset=utf-8' };
+    } catch {
+      continue;
+    }
+  }
+  return { handled: true, status: 404 };
+}
+
+/**
+ * Ephemeral loopback-only (127.0.0.1:0) media bridge active ONLY during Stage 3 authoring.
+ * Keeps the real pflw_ worker token strictly in parent Node memory (NEVER written to workDir or subprocess env).
+ */
+export async function startDirectorMediaBridge({ client = null, jobId = null, leaseToken = null } = {}) {
+  const token = randomBytes(24).toString('hex');
+
+  const readJsonBody = (req, maxBytes = 65_536) => new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(Object.assign(new Error('Body too large'), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      try {
+        const txt = Buffer.concat(chunks).toString('utf8');
+        resolve(txt ? JSON.parse(txt) : {});
+      } catch {
+        reject(Object.assign(new Error('Invalid JSON'), { status: 400 }));
+      }
+    });
+    req.on('error', reject);
+  });
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      const hdr = String(req.headers['x-panfluence-bridge-token'] || '');
+      if (hdr !== token) {
+        res.writeHead(401, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Unauthorized bridge request' }));
+        return;
+      }
+      const parsed = new URL(req.url || '/', 'http://127.0.0.1');
+      if (req.method === 'GET' && parsed.pathname === '/media/search') {
+        if (!client || typeof client.searchMedia !== 'function') {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Media search proxy unavailable' }));
+          return;
+        }
+        const kind = parsed.searchParams.get('kind') || 'image';
+        const q = parsed.searchParams.get('q') || '';
+        const limit = Number(parsed.searchParams.get('limit') || 8) || 8;
+        const data = await client.searchMedia({ kind, query: q, limit });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(data));
+        return;
+      }
+      if (req.method === 'GET' && parsed.pathname.startsWith('/media/sfx/')) {
+        const itemId = parsed.pathname.slice('/media/sfx/'.length);
+        if (!/^[0-9a-f]{16}$/i.test(itemId)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid SFX id' }));
+          return;
+        }
+        if (!client || typeof client.fetchSfxBytes !== 'function') {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'SFX proxy unavailable' }));
+          return;
+        }
+        const { buffer, contentType } = await client.fetchSfxBytes(itemId.toLowerCase());
+        res.writeHead(200, {
+          'Content-Type': contentType || 'audio/wav',
+          'Content-Length': String(buffer.length),
+          'Cache-Control': 'no-store',
+        });
+        res.end(buffer);
+        return;
+      }
+      if (req.method === 'POST' && parsed.pathname === '/media/generate-image') {
+        if (!client || typeof client.generateImage !== 'function' || !jobId || !leaseToken) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Image generator proxy unavailable' }));
+          return;
+        }
+        const body = await readJsonBody(req);
+        const pngBuf = await client.generateImage({
+          jobId,
+          leaseToken,
+          prompt: String(body.prompt || ''),
+          aspect: body.aspect || '9:16',
+          size: body.size || 'fast',
+          steps: Number(body.steps || 8),
+          seed: body.seed !== undefined && body.seed !== null ? Number(body.seed) : null,
+          matte: Boolean(body.matte),
+        });
+        res.writeHead(200, {
+          'Content-Type': 'image/png',
+          'Content-Length': String(pngBuf.length),
+          'Cache-Control': 'no-store',
+        });
+        res.end(pngBuf);
+        return;
+      }
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found' }));
+    } catch (err) {
+      const status = Number(err?.status) >= 400 && Number(err?.status) < 600 ? Number(err.status) : 502;
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: String(err?.message || 'Bridge error').slice(0, 300) }));
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const addr = server.address();
+  return {
+    port: addr.port,
+    url: `http://127.0.0.1:${addr.port}`,
+    token,
+    close: () => new Promise((resolve) => server.close(() => resolve())),
+  };
+}
+
+/**
+ * Generates `workDir/fetch_media.mjs`:
+ * Sandbox-confined real stock/archival video, image & SFX search + download + normalization helper.
+ */
+export function buildFetchMediaHelperScript({
+  bridgeUrl = '',
+  bridgeToken = '',
+  ffmpegPath = 'ffmpeg',
+  ffprobePath = '',
+} = {}) {
+  const bridgeUrlJson = JSON.stringify(String(bridgeUrl || ''));
+  const bridgeTokenJson = JSON.stringify(String(bridgeToken || ''));
+  const ffmpegJson = JSON.stringify(String(ffmpegPath || 'ffmpeg'));
+  const ffprobeJson = JSON.stringify(String(ffprobePath || ''));
+
+  return `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import dns from 'node:dns/promises';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import net from 'node:net';
+import path from 'node:path';
+
+const WORK_REAL = realpathSync(process.cwd());
+const BRIDGE_URL = ${bridgeUrlJson};
+const BRIDGE_TOKEN = ${bridgeTokenJson};
+const FFMPEG_PATH = ${ffmpegJson};
+const FFPROBE_PATH = ${ffprobeJson} || (FFMPEG_PATH.endsWith('ffmpeg') ? FFMPEG_PATH.replace(/ffmpeg$/, 'ffprobe') : 'ffprobe');
+const IS_WIN = process.platform === 'win32';
+const UA = 'PanfluenceWorkerMedia/1.0 (+https://panfluence.com)';
+
+const PROTECTED_TOP = new Set([
+  '_style_ref', 'preview.mjs', 'fetch_media.mjs', 'cutout.mjs',
+  'generate_image.mjs', 'render_blender.mjs', 'brief.json', 'template_spec.json', 'words.json',
+]);
+
+function isInsideRoot(targetPath, rootPath) {
+  const norm = (v) => (IS_WIN ? String(v).toLowerCase() : String(v));
+  const t = norm(path.resolve(targetPath));
+  const r = norm(path.resolve(rootPath));
+  const prefix = r.endsWith(path.sep) ? r : r + path.sep;
+  return t === r || t.startsWith(prefix);
+}
+
+function safeWorkOutPath(relInput) {
+  const raw = String(relInput || '').trim();
+  if (!raw) throw new Error('Missing --out path');
+  if (/[\\x00-\\x1f]/.test(raw) || raw.includes(':') || raw.startsWith('/') || raw.startsWith('\\\\')) {
+    throw new Error(\`Unsafe output path refused: \${raw}\`);
+  }
+  const parts = raw.replace(/\\\\/g, '/').split('/');
+  if (parts.some((s) => !s || s === '.' || s === '..')) {
+    throw new Error(\`Path traversal refused: \${raw}\`);
+  }
+  if (PROTECTED_TOP.has(parts[0].toLowerCase())) {
+    throw new Error(\`Writing into protected path '\${parts[0]}' is refused\`);
+  }
+  const full = path.resolve(WORK_REAL, ...parts);
+  if (!isInsideRoot(full, WORK_REAL)) {
+    throw new Error(\`Output path escapes job directory: \${raw}\`);
+  }
+  // Ensure existing parent chain contains no symlink escaping WORK_REAL
+  let cur = WORK_REAL;
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    cur = path.join(cur, parts[i]);
+    if (existsSync(cur)) {
+      const r = realpathSync(cur);
+      if (!isInsideRoot(r, WORK_REAL)) throw new Error(\`Symlink escape refused: \${raw}\`);
+    }
+  }
+  if (existsSync(full)) {
+    const lst = lstatSync(full);
+    if (lst.isSymbolicLink()) throw new Error(\`Refusing to overwrite symlink: \${raw}\`);
+  }
+  return { full, rel: parts.join('/') };
+}
+
+function isPrivateIp(ip) {
+  const v = net.isIP(ip);
+  if (v === 4) {
+    const [a, b] = ip.split('.').map(Number);
+    if (a === 10 || a === 127 || a === 0) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a >= 224) return true;
+    return false;
+  }
+  if (v === 6) {
+    const low = ip.toLowerCase();
+    if (low === '::1' || low === '::') return true;
+    if (low.startsWith('fc') || low.startsWith('fd') || low.startsWith('fe8') || low.startsWith('fe9') || low.startsWith('fea') || low.startsWith('feb')) return true;
+    if (low.startsWith('::ffff:')) return isPrivateIp(low.slice(7));
+    return false;
+  }
+  return true;
+}
+
+async function assertPublicHttpsUrl(rawUrl) {
+  const parsed = new URL(String(rawUrl || ''));
+  if (parsed.protocol !== 'https:') {
+    throw new Error(\`Only https:// external URLs are permitted (got \${parsed.protocol})\`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('URLs with embedded credentials are refused');
+  }
+  if (parsed.port && parsed.port !== '443') {
+    throw new Error(\`Non-443 HTTPS port refused: \${parsed.port}\`);
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!host || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal')) {
+    throw new Error(\`Local/internal host refused: \${host}\`);
+  }
+  if (net.isIP(host)) {
+    if (isPrivateIp(host)) throw new Error(\`Private IP refused: \${host}\`);
+    return parsed;
+  }
+  const addrs = await dns.lookup(host, { all: true });
+  if (!addrs || addrs.length === 0) throw new Error(\`DNS resolution failed for \${host}\`);
+  for (const a of addrs) {
+    if (isPrivateIp(a.address)) {
+      throw new Error(\`Host \${host} resolves to non-public IP \${a.address}\`);
+    }
+  }
+  return parsed;
+}
+
+async function fetchPublicBytes(rawUrl, { maxBytes = 25 * 1024 * 1024, timeoutMs = 45_000, headers = {} } = {}) {
+  let cur = String(rawUrl || '');
+  for (let hop = 0; hop <= 5; hop += 1) {
+    await assertPublicHttpsUrl(cur);
+    const res = await fetch(cur, {
+      method: 'GET',
+      redirect: 'manual',
+      headers: { 'User-Agent': UA, ...headers },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) throw new Error(\`Redirect \${res.status} without Location\`);
+      cur = new URL(loc, cur).href;
+      continue;
+    }
+    if (!res.ok) {
+      throw new Error(\`HTTP \${res.status} fetching \${cur}\`);
+    }
+    const cl = Number(res.headers.get('content-length') || 0);
+    if (cl > maxBytes) throw new Error(\`Remote file too large (\${cl} > \${maxBytes} bytes)\`);
+    const chunks = [];
+    let total = 0;
+    if (res.body) {
+      for await (const chunk of res.body) {
+        total += chunk.length;
+        if (total > maxBytes) throw new Error(\`Downloaded bytes exceeded cap (\${maxBytes})\`);
+        chunks.push(chunk);
+      }
+    } else {
+      const ab = await res.arrayBuffer();
+      if (ab.byteLength > maxBytes) throw new Error(\`Downloaded bytes exceeded cap (\${maxBytes})\`);
+      chunks.push(Buffer.from(ab));
+    }
+    return {
+      buffer: Buffer.concat(chunks),
+      contentType: String(res.headers.get('content-type') || ''),
+      finalUrl: cur,
+    };
+  }
+  throw new Error('Too many redirects');
+}
+
+async function fetchBridge(relPath) {
+  if (!BRIDGE_URL || !BRIDGE_TOKEN) return null;
+  const res = await fetch(\`\${BRIDGE_URL}\${relPath}\`, {
+    method: 'GET',
+    headers: { 'X-Panfluence-Bridge-Token': BRIDGE_TOKEN },
+    signal: AbortSignal.timeout(25_000),
+  });
+  return res;
+}
+
+async function fallbackSearchWikimedia(kind, query, limit) {
+  const searchQ = kind === 'video' ? \`\${query} filetype:video\` : \`\${query} filetype:bitmap\`;
+  const params = new URLSearchParams({
+    action: 'query', format: 'json', generator: 'search', gsrnamespace: '6',
+    gsrsearch: searchQ, gsrlimit: String(Math.min(20, Math.max(limit * 3, 12))),
+    prop: 'imageinfo', iiprop: 'url|size|mime|extmetadata', iiurlwidth: '640',
+  });
+  try {
+    const { buffer } = await fetchPublicBytes(\`https://commons.wikimedia.org/w/api.php?\${params}\`, {
+      maxBytes: 4 * 1024 * 1024, timeoutMs: 15_000, headers: { Accept: 'application/json' },
+    });
+    const doc = JSON.parse(buffer.toString('utf8'));
+    const pages = doc?.query?.pages || {};
+    const out = [];
+    for (const pg of Object.values(pages)) {
+      const info = pg?.imageinfo?.[0];
+      if (!info?.url || !info.url.startsWith('https://upload.wikimedia.org/')) continue;
+      const lic = String(info?.extmetadata?.LicenseShortName?.value || '');
+      if (/(?:^|[^a-z])(nc|nd|non-?commercial|copyrighted)/i.test(lic)) continue;
+      if (!/(public domain|cc0|cc-by|cc by|pdm|pd-)/i.test(lic)) continue;
+      const mime = String(info.mime || '').toLowerCase();
+      if (kind === 'video' && !mime.startsWith('video/')) continue;
+      if (kind === 'image' && (!mime.startsWith('image/') || /svg|gif/.test(mime) || Number(info.width || 0) < 640)) continue;
+      out.push({
+        id: \`wm_\${pg.pageid}\`,
+        source: 'wikimedia_direct',
+        kind,
+        title: String(pg.title || '').replace(/^File:/, '').replace(/\\.[^.]+$/, '').replace(/_/g, ' ').slice(0, 140),
+        width: Number(info.width || 0) || null,
+        height: Number(info.height || 0) || null,
+        duration_s: Number(info.duration || 0) || null,
+        license: lic.toLowerCase(),
+        url: info.url,
+        thumb_url: info.thumburl || (kind === 'image' ? info.url : null),
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function fallbackSearchOpenverse(kind, query, limit) {
+  const endpoint = kind === 'sfx' ? 'https://api.openverse.org/v1/audio/' : 'https://api.openverse.org/v1/images/';
+  const params = new URLSearchParams({
+    q: query, mature: 'false', license: 'cc0,pdm,by,by-sa', page_size: '20',
+    ...(kind === 'image' ? { category: 'photograph' } : {}),
+  });
+  try {
+    const { buffer } = await fetchPublicBytes(\`\${endpoint}?\${params}\`, {
+      maxBytes: 4 * 1024 * 1024, timeoutMs: 15_000, headers: { Accept: 'application/json' },
+    });
+    const doc = JSON.parse(buffer.toString('utf8'));
+    const out = [];
+    for (const row of (doc?.results || [])) {
+      if (!row?.url || !String(row.url).startsWith('https://')) continue;
+      if (kind === 'image' && (Number(row.width || 0) < 640 || /svg|gif/i.test(String(row.filetype || row.url)))) continue;
+      out.push({
+        id: \`ov_\${row.id}\`,
+        source: kind === 'sfx' ? 'openverse_audio_direct' : 'openverse_direct',
+        kind,
+        title: String(row.title || query).slice(0, 140),
+        width: Number(row.width || 0) || null,
+        height: Number(row.height || 0) || null,
+        duration_s: kind === 'sfx' && row.duration ? Math.round((Number(row.duration) / 1000) * 100) / 100 : null,
+        license: String(row.license || 'cc0').toLowerCase(),
+        url: row.url,
+        thumb_url: row.thumbnail || (kind === 'image' ? row.url : null),
+      });
+      if (out.length >= limit) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+async function searchAll(kind, query, limit) {
+  let results = [];
+  if (BRIDGE_URL && BRIDGE_TOKEN) {
+    try {
+      const qs = new URLSearchParams({ kind, q: query, limit: String(limit) });
+      const res = await fetchBridge(\`/media/search?\${qs}\`);
+      if (res && res.ok) {
+        const doc = await res.json();
+        if (Array.isArray(doc?.results)) results = doc.results;
+      }
+    } catch {}
+  }
+  if (results.length === 0) {
+    if (kind === 'image') {
+      const [ov, wm] = await Promise.all([
+        fallbackSearchOpenverse('image', query, limit),
+        fallbackSearchWikimedia('image', query, limit),
+      ]);
+      results = [...ov, ...wm].slice(0, limit);
+    } else if (kind === 'video') {
+      results = await fallbackSearchWikimedia('video', query, limit);
+    } else if (kind === 'sfx') {
+      results = await fallbackSearchOpenverse('sfx', query, limit);
+    }
+  }
+  return results.slice(0, limit);
+}
+
+function runFfmpeg(args) {
+  return spawnSync(FFMPEG_PATH, args, { encoding: 'utf8', windowsHide: true, timeout: 120_000 });
+}
+
+function probeMedia(filePath) {
+  const res = spawnSync(FFPROBE_PATH, [
+    '-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', filePath,
+  ], { encoding: 'utf8', windowsHide: true, timeout: 20_000 });
+  if (res.status !== 0) return null;
+  try {
+    return JSON.parse(res.stdout || '{}');
+  } catch {
+    return null;
+  }
+}
+
+function verifyImageMagic(buf) {
+  if (!buf || buf.length < 12) return null;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) return 'png';
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'jpg';
+  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') return 'webp';
+  return null;
+}
+
+function parseArgs(argv) {
+  const out = { search: false, type: 'image', query: '', out: '', url: '', sfxId: '', index: 1, limit: 8, trim: 0, start: 0 };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--search') { out.search = true; continue; }
+    const eq = a.indexOf('=');
+    const k = eq >= 0 ? a.slice(0, eq) : a;
+    const v = eq >= 0 ? a.slice(eq + 1) : (argv[i + 1] ?? '');
+    if (eq < 0 && a.startsWith('--')) i += 1;
+    if (k === '--type' || k === '--kind') out.type = String(v).toLowerCase();
+    else if (k === '--query' || k === '-q') out.query = String(v);
+    else if (k === '--out' || k === '-o') out.out = String(v);
+    else if (k === '--url') out.url = String(v);
+    else if (k === '--sfx-id') out.sfxId = String(v);
+    else if (k === '--index') out.index = Math.max(1, Number(v) || 1);
+    else if (k === '--limit') out.limit = Math.max(1, Math.min(12, Number(v) || 8));
+    else if (k === '--trim' || k === '--duration') out.trim = Math.max(0, Number(v) || 0);
+    else if (k === '--start') out.start = Math.max(0, Number(v) || 0);
+  }
+  return out;
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (!['video', 'image', 'sfx'].includes(args.type)) {
+    throw new Error('--type must be video, image, or sfx');
+  }
+
+  if (args.search) {
+    if (!args.query.trim()) throw new Error('--query is required with --search');
+    const results = await searchAll(args.type, args.query.trim(), args.limit);
+    console.log(JSON.stringify({ ok: true, kind: args.type, query: args.query.trim(), count: results.length, results }, null, 2));
+    return;
+  }
+
+  if (!args.out) throw new Error('--out=assets/fetched/... is required unless --search is passed');
+  const dest = safeWorkOutPath(args.out);
+  mkdirSync(path.dirname(dest.full), { recursive: true });
+
+  let chosenUrl = args.url.trim();
+  let chosenItem = null;
+  if (args.sfxId) {
+    chosenUrl = \`/v1/local-worker/media/sfx/\${args.sfxId.trim().toLowerCase()}\`;
+  } else if (!chosenUrl) {
+    if (!args.query.trim()) throw new Error('Provide --query, --url, or --sfx-id');
+    const results = await searchAll(args.type, args.query.trim(), Math.max(args.limit, args.index));
+    if (results.length === 0) throw new Error(\`No \${args.type} results found for "\${args.query.trim()}"\`);
+    chosenItem = results[Math.min(args.index - 1, results.length - 1)];
+    chosenUrl = String(chosenItem.url || '').trim();
+  }
+
+  const maxCap = args.type === 'video' ? 100 * 1024 * 1024 : 25 * 1024 * 1024;
+  let downloaded;
+  if (chosenUrl.startsWith('/v1/local-worker/media/sfx/')) {
+    const id = chosenUrl.slice('/v1/local-worker/media/sfx/'.length);
+    const res = await fetchBridge(\`/media/sfx/\${encodeURIComponent(id)}\`);
+    if (!res || !res.ok) throw new Error(\`Failed to download Panfluence SFX \${id} (HTTP \${res?.status || 0})\`);
+    downloaded = { buffer: Buffer.from(await res.arrayBuffer()), contentType: res.headers.get('content-type') || 'audio/wav', finalUrl: chosenUrl };
+  } else {
+    downloaded = await fetchPublicBytes(chosenUrl, { maxBytes: maxCap });
+  }
+
+  const tmpRaw = path.join(path.dirname(dest.full), \`.\${path.basename(dest.full)}.\${process.pid}.raw\`);
+  const tmpOut = path.join(path.dirname(dest.full), \`.\${path.basename(dest.full)}.\${process.pid}.out\`);
+  try {
+    writeFileSync(tmpRaw, downloaded.buffer);
+    if (args.type === 'image') {
+      const fmt = verifyImageMagic(downloaded.buffer);
+      if (!fmt) throw new Error('Downloaded file is not a valid PNG/JPEG/WebP image');
+      renameSync(tmpRaw, dest.full);
+      const info = probeMedia(dest.full);
+      const vs = (info?.streams || []).find((s) => s.codec_type === 'video') || {};
+      console.log(JSON.stringify({
+        ok: true, type: 'image', out: dest.rel, format: fmt,
+        width: Number(vs.width || 0) || null, height: Number(vs.height || 0) || null,
+        bytes: statSync(dest.full).size, source: chosenItem?.source || 'url',
+        attribution: chosenItem?.attribution || '',
+      }, null, 2));
+      return;
+    }
+
+    if (args.type === 'video') {
+      const ffArgs = ['-nostdin', '-y', '-protocol_whitelist', 'file'];
+      if (args.start > 0) ffArgs.push('-ss', String(args.start));
+      ffArgs.push('-i', tmpRaw);
+      if (args.trim > 0) ffArgs.push('-t', String(Math.min(30, args.trim)));
+      ffArgs.push(
+        '-vf', 'scale=min(1080\\\\,iw):-2:flags=lanczos,format=yuv420p',
+        '-c:v', 'libx264', '-preset', 'fast', '-crf', '20',
+        '-g', '15', '-keyint_min', '15', '-pix_fmt', 'yuv420p',
+        '-movflags', '+faststart', '-an', '-f', 'mp4', tmpOut,
+      );
+      const enc = runFfmpeg(ffArgs);
+      if (enc.status !== 0 || !existsSync(tmpOut) || statSync(tmpOut).size < 1024) {
+        throw new Error(\`Video normalization failed: \${String(enc.stderr || '').slice(-300)}\`);
+      }
+      renameSync(tmpOut, dest.full);
+      const info = probeMedia(dest.full);
+      const vs = (info?.streams || []).find((s) => s.codec_type === 'video') || {};
+      console.log(JSON.stringify({
+        ok: true, type: 'video', out: dest.rel,
+        width: Number(vs.width || 0) || null, height: Number(vs.height || 0) || null,
+        duration_s: Number(info?.format?.duration || 0) || null,
+        bytes: statSync(dest.full).size, source: chosenItem?.source || 'url',
+        attribution: chosenItem?.attribution || '',
+      }, null, 2));
+      return;
+    }
+
+    // sfx
+    const ext = path.extname(dest.full).toLowerCase();
+    const isWav = ext === '.wav';
+    const ffArgs = ['-nostdin', '-y', '-protocol_whitelist', 'file', '-i', tmpRaw];
+    if (args.trim > 0) ffArgs.push('-t', String(Math.min(20, args.trim)));
+    if (isWav) {
+      ffArgs.push('-vn', '-ac', '2', '-ar', '48000', '-c:a', 'pcm_s16le', '-f', 'wav', tmpOut);
+    } else {
+      ffArgs.push('-vn', '-ac', '2', '-ar', '48000', '-c:a', 'libmp3lame', '-b:a', '192k', '-f', 'mp3', tmpOut);
+    }
+    const enc = runFfmpeg(ffArgs);
+    if (enc.status !== 0 || !existsSync(tmpOut) || statSync(tmpOut).size < 256) {
+      throw new Error(\`Audio normalization failed: \${String(enc.stderr || '').slice(-300)}\`);
+    }
+    renameSync(tmpOut, dest.full);
+    const info = probeMedia(dest.full);
+    console.log(JSON.stringify({
+      ok: true, type: 'sfx', out: dest.rel,
+      duration_s: Number(info?.format?.duration || 0) || null,
+      bytes: statSync(dest.full).size, source: chosenItem?.source || 'url',
+      attribution: chosenItem?.attribution || '',
+    }, null, 2));
+  } finally {
+    try { rmSync(tmpRaw, { force: true }); } catch {}
+    try { rmSync(tmpOut, { force: true }); } catch {}
+  }
+}
+
+main().catch((err) => {
+  console.error(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+  process.exit(1);
+});
+`;
+}
+
+/**
+ * Generates `workDir/cutout.mjs`:
+ * Local zero-cost background removal / alpha cutout (rembg -> Pillow/numpy flood-fill -> FFmpeg colorkey).
+ */
+export function buildCutoutHelperScript({
+  ffmpegPath = 'ffmpeg',
+  python3Path = '',
+  inputsDir = '',
+} = {}) {
+  const ffmpegJson = JSON.stringify(String(ffmpegPath || 'ffmpeg'));
+  const pythonJson = JSON.stringify(String(python3Path || ''));
+  const inputsJson = JSON.stringify(inputsDir ? path.resolve(inputsDir) : '');
+
+  return `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
+import path from 'node:path';
+
+const WORK_REAL = realpathSync(process.cwd());
+const INPUTS_CAND = ${inputsJson} || path.join(path.dirname(WORK_REAL), 'inputs');
+const ALLOWED_IN_ROOTS = [WORK_REAL];
+if (INPUTS_CAND && existsSync(INPUTS_CAND)) {
+  try {
+    const r = realpathSync(INPUTS_CAND);
+    if (!ALLOWED_IN_ROOTS.includes(r)) ALLOWED_IN_ROOTS.push(r);
+  } catch {}
+}
+const FFMPEG_PATH = ${ffmpegJson};
+const PYTHON_PATH = ${pythonJson};
+const IS_WIN = process.platform === 'win32';
+
+function isInsideRoot(targetPath, rootPath) {
+  const norm = (v) => (IS_WIN ? String(v).toLowerCase() : String(v));
+  const t = norm(path.resolve(targetPath));
+  const r = norm(path.resolve(rootPath));
+  const prefix = r.endsWith(path.sep) ? r : r + path.sep;
+  return t === r || t.startsWith(prefix);
+}
+
+function safeInPath(relInput) {
+  const raw = String(relInput || '').trim();
+  if (!raw || /[\\x00-\\x1f]/.test(raw) || raw.includes(':') || raw.startsWith('/') || raw.startsWith('\\\\')) {
+    throw new Error(\`Unsafe input path refused: \${raw}\`);
+  }
+  const parts = raw.replace(/\\\\/g, '/').split('/');
+  if (parts.some((s) => !s || s === '.' || s === '..')) throw new Error(\`Path traversal refused: \${raw}\`);
+  if (parts[0].toLowerCase() === '_style_ref' || /(?:template_preview|reference_contact|template_poster)/i.test(raw)) {
+    throw new Error('Cannot cut out template style-reference files');
+  }
+  const logical = path.resolve(WORK_REAL, ...parts);
+  if (!isInsideRoot(logical, WORK_REAL) || !existsSync(logical)) {
+    throw new Error(\`Input image not found: \${raw}\`);
+  }
+  const real = realpathSync(logical);
+  if (!ALLOWED_IN_ROOTS.some((root) => isInsideRoot(real, root))) {
+    throw new Error(\`Input symlink escapes job workspace: \${raw}\`);
+  }
+  return real;
+}
+
+function safeOutPng(relOut) {
+  const raw = String(relOut || '').trim();
+  if (!raw || /[\\x00-\\x1f]/.test(raw) || raw.includes(':') || raw.startsWith('/') || raw.startsWith('\\\\')) {
+    throw new Error(\`Unsafe output path refused: \${raw}\`);
+  }
+  const parts = raw.replace(/\\\\/g, '/').split('/');
+  if (parts.some((s) => !s || s === '.' || s === '..')) throw new Error(\`Path traversal refused: \${raw}\`);
+  if (parts[0].toLowerCase() === '_style_ref') throw new Error('Cannot write into _style_ref');
+  if (!raw.toLowerCase().endsWith('.png')) throw new Error('--out must end with .png');
+  const full = path.resolve(WORK_REAL, ...parts);
+  if (!isInsideRoot(full, WORK_REAL)) throw new Error(\`Output escapes workDir: \${raw}\`);
+  if (existsSync(full) && lstatSync(full).isSymbolicLink()) throw new Error('Refusing to overwrite symlink');
+  return { full, rel: parts.join('/') };
+}
+
+function parsePngInfo(filePath) {
+  const buf = readFileSync(filePath);
+  if (buf.length < 26 || buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) {
+    throw new Error('Output is not a valid PNG file');
+  }
+  const width = buf.readUInt32BE(16);
+  const height = buf.readUInt32BE(20);
+  const colorType = buf[25];
+  if (colorType !== 6 && colorType !== 4) {
+    throw new Error(\`Output PNG does not have an alpha channel (colorType=\${colorType})\`);
+  }
+  return { width, height, colorType, bytes: buf.length };
+}
+
+const PY_CUTOUT_CODE = \`
+import json, sys
+from collections import deque
+in_p, out_p, mode, thresh_s, feather_s, chroma_hex = sys.argv[1:7]
+thresh = max(4.0, min(140.0, float(thresh_s)))
+feather = max(0, min(12, int(feather_s)))
+
+if mode in ('auto', 'rembg'):
+    try:
+        from rembg import remove
+        from PIL import Image
+        import numpy as np
+        im = Image.open(in_p).convert('RGBA')
+        res = remove(im).convert('RGBA')
+        arr = np.array(res)
+        tp = round(float((arr[:, :, 3] < 20).mean()) * 100.0, 2)
+        res.save(out_p, 'PNG')
+        print(json.dumps({'ok': True, 'method': 'rembg', 'width': res.width, 'height': res.height, 'transparent_pct': tp}))
+        sys.exit(0)
+    except Exception:
+        if mode == 'rembg':
+            raise
+
+from PIL import Image, ImageFilter
+import numpy as np
+
+im = Image.open(in_p).convert('RGBA')
+arr = np.array(im, dtype=np.float32)
+h, w, _ = arr.shape
+rgb = arr[:, :, :3]
+
+if mode == 'white':
+    ref = np.array([255.0, 255.0, 255.0], dtype=np.float32)
+    dist = np.linalg.norm(rgb - ref, axis=2)
+    bg = dist <= thresh
+elif mode == 'dark':
+    ref = np.array([0.0, 0.0, 0.0], dtype=np.float32)
+    dist = np.linalg.norm(rgb - ref, axis=2)
+    bg = dist <= thresh
+elif mode == 'chroma' and len(chroma_hex.lstrip('#')) == 6:
+    hx = chroma_hex.lstrip('#')
+    ref = np.array([int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)], dtype=np.float32)
+    dist = np.linalg.norm(rgb - ref, axis=2)
+    bg = dist <= thresh
+else:
+    # Border-seeded flood-fill against perimeter background palette
+    border = np.concatenate([rgb[0, :, :], rgb[-1, :, :], rgb[:, 0, :], rgb[:, -1, :]], axis=0)
+    bg_ref = np.median(border, axis=0)
+    dist = np.linalg.norm(rgb - bg_ref, axis=2)
+    cand = dist <= thresh
+    bg = np.zeros((h, w), dtype=bool)
+    q = deque()
+    for x in range(w):
+        if cand[0, x] and not bg[0, x]:
+            bg[0, x] = True; q.append((0, x))
+        if cand[h - 1, x] and not bg[h - 1, x]:
+            bg[h - 1, x] = True; q.append((h - 1, x))
+    for y in range(h):
+        if cand[y, 0] and not bg[y, 0]:
+            bg[y, 0] = True; q.append((y, 0))
+        if cand[y, w - 1] and not bg[y, w - 1]:
+            bg[y, w - 1] = True; q.append((y, w - 1))
+    while q:
+        cy, cx = q.popleft()
+        for ny, nx in ((cy - 1, cx), (cy + 1, cx), (cy, cx - 1), (cy, cx + 1)):
+            if 0 <= ny < h and 0 <= nx < w and not bg[ny, nx] and cand[ny, nx]:
+                bg[ny, nx] = True
+                q.append((ny, nx))
+
+alpha = np.where(bg, 0, 255).astype(np.uint8)
+alpha_img = Image.fromarray(alpha, mode='L')
+if feather > 0:
+    alpha_img = alpha_img.filter(ImageFilter.GaussianBlur(radius=float(feather) * 0.65))
+a_arr = np.array(alpha_img, dtype=np.uint8)
+out_arr = np.array(im, dtype=np.uint8)
+out_arr[:, :, 3] = np.minimum(out_arr[:, :, 3], a_arr)
+Image.fromarray(out_arr, mode='RGBA').save(out_p, 'PNG')
+tp = round(float((out_arr[:, :, 3] < 20).mean()) * 100.0, 2)
+print(json.dumps({'ok': True, 'method': f'pillow_{mode}', 'width': w, 'height': h, 'transparent_pct': tp}))
+\`;
+
+function parseArgs(argv) {
+  const out = { in: '', out: '', mode: 'auto', threshold: 34, feather: 2, color: '#ffffff' };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    const eq = a.indexOf('=');
+    const k = eq >= 0 ? a.slice(0, eq) : a;
+    const v = eq >= 0 ? a.slice(eq + 1) : (argv[i + 1] ?? '');
+    if (eq < 0 && a.startsWith('--')) i += 1;
+    if (k === '--in' || k === '-i') out.in = String(v);
+    else if (k === '--out' || k === '-o') out.out = String(v);
+    else if (k === '--mode') out.mode = String(v).toLowerCase();
+    else if (k === '--threshold') out.threshold = Number(v) || 34;
+    else if (k === '--feather') out.feather = Number(v) || 2;
+    else if (k === '--color') out.color = String(v);
+  }
+  return out;
+}
+
+function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const inReal = safeInPath(args.in);
+  const dest = safeOutPng(args.out);
+  mkdirSync(path.dirname(dest.full), { recursive: true });
+
+  if (PYTHON_PATH) {
+    const py = spawnSync(PYTHON_PATH, [
+      '-c', PY_CUTOUT_CODE, inReal, dest.full, args.mode, String(args.threshold), String(args.feather), args.color,
+    ], { encoding: 'utf8', windowsHide: true, timeout: 90_000 });
+    if (py.status === 0 && existsSync(dest.full)) {
+      const info = parsePngInfo(dest.full);
+      let meta = {};
+      try { meta = JSON.parse(String(py.stdout || '').trim().split(/\\r?\\n/).pop() || '{}'); } catch {}
+      console.log(JSON.stringify({
+        ok: true, out: dest.rel, width: info.width, height: info.height, bytes: info.bytes,
+        transparent_pct: meta.transparent_pct ?? null, method: meta.method || 'pillow',
+      }, null, 2));
+      return;
+    }
+  }
+
+  // Fallback: pure FFmpeg colorkey RGBA PNG (works with zero Python installed)
+  const keyColor = args.mode === 'dark' ? '0x000000'
+    : args.mode === 'chroma' ? ('0x' + args.color.replace(/^#/, '').slice(0, 6))
+      : '0xFFFFFF';
+  const sim = Math.max(0.05, Math.min(0.6, args.threshold / 255));
+  const blend = Math.max(0.02, Math.min(0.25, args.feather * 0.04));
+  const ff = spawnSync(FFMPEG_PATH, [
+    '-nostdin', '-y', '-protocol_whitelist', 'file',
+    '-i', inReal,
+    '-vf', \`format=rgba,colorkey=\${keyColor}:\${sim.toFixed(3)}:\${blend.toFixed(3)}\`,
+    '-frames:v', '1', dest.full,
+  ], { encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+  if (ff.status !== 0 || !existsSync(dest.full)) {
+    throw new Error(\`Cutout failed: \${String(ff.stderr || '').slice(-300)}\`);
+  }
+  const info = parsePngInfo(dest.full);
+  console.log(JSON.stringify({
+    ok: true, out: dest.rel, width: info.width, height: info.height, bytes: info.bytes, method: 'ffmpeg_colorkey',
+  }, null, 2));
+}
+
+try {
+  main();
+} catch (err) {
+  console.error(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+  process.exit(1);
+}
+`;
+}
+
+/**
+ * Generates `workDir/generate_image.mjs` (staged ONLY when bundle.capabilities.generate_image === true).
+ */
+export function buildGenerateImageHelperScript({ bridgeUrl = '', bridgeToken = '' } = {}) {
+  const bridgeUrlJson = JSON.stringify(String(bridgeUrl || ''));
+  const bridgeTokenJson = JSON.stringify(String(bridgeToken || ''));
+
+  return `#!/usr/bin/env node
+import { existsSync, lstatSync, mkdirSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import path from 'node:path';
+
+const WORK_REAL = realpathSync(process.cwd());
+const BRIDGE_URL = ${bridgeUrlJson};
+const BRIDGE_TOKEN = ${bridgeTokenJson};
+const IS_WIN = process.platform === 'win32';
+
+function isInsideRoot(targetPath, rootPath) {
+  const norm = (v) => (IS_WIN ? String(v).toLowerCase() : String(v));
+  const t = norm(path.resolve(targetPath));
+  const r = norm(path.resolve(rootPath));
+  const prefix = r.endsWith(path.sep) ? r : r + path.sep;
+  return t === r || t.startsWith(prefix);
+}
+
+function safeOutPng(relOut) {
+  const raw = String(relOut || '').trim();
+  if (!raw || /[\\x00-\\x1f]/.test(raw) || raw.includes(':') || raw.startsWith('/') || raw.startsWith('\\\\')) {
+    throw new Error(\`Unsafe output path refused: \${raw}\`);
+  }
+  const parts = raw.replace(/\\\\/g, '/').split('/');
+  if (parts.some((s) => !s || s === '.' || s === '..')) throw new Error(\`Path traversal refused: \${raw}\`);
+  if (parts[0].toLowerCase() === '_style_ref') throw new Error('Cannot write into _style_ref');
+  if (!raw.toLowerCase().endsWith('.png')) throw new Error('--out must end with .png');
+  const full = path.resolve(WORK_REAL, ...parts);
+  if (!isInsideRoot(full, WORK_REAL)) throw new Error(\`Output escapes workDir: \${raw}\`);
+  if (existsSync(full) && lstatSync(full).isSymbolicLink()) throw new Error('Refusing to overwrite symlink');
+  return { full, rel: parts.join('/') };
+}
+
+function parseArgs(argv) {
+  const out = { prompt: '', out: '', aspect: '9:16', size: 'fast', steps: 8, seed: null, matte: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--matte') { out.matte = true; continue; }
+    const eq = a.indexOf('=');
+    const k = eq >= 0 ? a.slice(0, eq) : a;
+    const v = eq >= 0 ? a.slice(eq + 1) : (argv[i + 1] ?? '');
+    if (eq < 0 && a.startsWith('--')) i += 1;
+    if (k === '--prompt' || k === '-p') out.prompt = String(v);
+    else if (k === '--out' || k === '-o') out.out = String(v);
+    else if (k === '--aspect') out.aspect = String(v);
+    else if (k === '--size') out.size = String(v).toLowerCase();
+    else if (k === '--steps') out.steps = Number(v) || 8;
+    else if (k === '--seed') out.seed = Number(v);
+  }
+  return out;
+}
+
+async function main() {
+  const args = parseArgs(process.argv.slice(2));
+  if (!args.prompt.trim()) throw new Error('--prompt is required');
+  const dest = safeOutPng(args.out);
+  if (!BRIDGE_URL || !BRIDGE_TOKEN) throw new Error('Image generator bridge unavailable');
+
+  const res = await fetch(\`\${BRIDGE_URL}/media/generate-image\`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Panfluence-Bridge-Token': BRIDGE_TOKEN,
+    },
+    body: JSON.stringify({
+      prompt: args.prompt.trim(),
+      aspect: args.aspect,
+      size: args.size,
+      steps: args.steps,
+      ...(Number.isFinite(args.seed) ? { seed: args.seed } : {}),
+      matte: Boolean(args.matte),
+    }),
+    signal: AbortSignal.timeout(120_000),
+  });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    throw new Error(\`Image generation failed (HTTP \${res.status}): \${txt.slice(0, 200)}\`);
+  }
+  const buf = Buffer.from(await res.arrayBuffer());
+  if (buf.length < 24 || buf[0] !== 0x89 || buf[1] !== 0x50 || buf[2] !== 0x4e || buf[3] !== 0x47) {
+    throw new Error('Server returned invalid PNG bytes');
+  }
+  mkdirSync(path.dirname(dest.full), { recursive: true });
+  const tmp = \`\${dest.full}.\${process.pid}.tmp\`;
+  try {
+    writeFileSync(tmp, buf);
+    renameSync(tmp, dest.full);
+  } finally {
+    try { rmSync(tmp, { force: true }); } catch {}
+  }
+  console.log(JSON.stringify({ ok: true, out: dest.rel, bytes: buf.length, aspect: args.aspect, size: args.size, matte: args.matte }, null, 2));
+}
+
+main().catch((err) => {
+  console.error(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+  process.exit(1);
+});
+`;
+}
+
+/**
+ * Generates `workDir/render_blender.mjs` (staged when local Blender is detected on PATH/Applications).
+ */
+export function buildRenderBlenderHelperScript({ blenderPath = 'blender', ffmpegPath = 'ffmpeg' } = {}) {
+  const blenderJson = JSON.stringify(String(blenderPath || 'blender'));
+  const ffmpegJson = JSON.stringify(String(ffmpegPath || 'ffmpeg'));
+
+  return `#!/usr/bin/env node
+import { spawnSync } from 'node:child_process';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const WORK_REAL = realpathSync(process.cwd());
+const BLENDER_PATH = ${blenderJson};
+const FFMPEG_PATH = ${ffmpegJson};
+const IS_WIN = process.platform === 'win32';
+
+function isInsideRoot(targetPath, rootPath) {
+  const norm = (v) => (IS_WIN ? String(v).toLowerCase() : String(v));
+  const t = norm(path.resolve(targetPath));
+  const r = norm(path.resolve(rootPath));
+  const prefix = r.endsWith(path.sep) ? r : r + path.sep;
+  return t === r || t.startsWith(prefix);
+}
+
+function safeWorkPath(relInput, mustExist = false) {
+  const raw = String(relInput || '').trim();
+  if (!raw || /[\\x00-\\x1f]/.test(raw) || raw.includes(':') || raw.startsWith('/') || raw.startsWith('\\\\')) {
+    throw new Error(\`Unsafe path refused: \${raw}\`);
+  }
+  const parts = raw.replace(/\\\\/g, '/').split('/');
+  if (parts.some((s) => !s || s === '.' || s === '..')) throw new Error(\`Path traversal refused: \${raw}\`);
+  if (parts[0].toLowerCase() === '_style_ref') throw new Error('Cannot access _style_ref');
+  const full = path.resolve(WORK_REAL, ...parts);
+  if (!isInsideRoot(full, WORK_REAL)) throw new Error(\`Path escapes workDir: \${raw}\`);
+  if (mustExist) {
+    if (!existsSync(full)) throw new Error(\`Scene script not found: \${raw}\`);
+    const real = realpathSync(full);
+    if (!isInsideRoot(real, WORK_REAL)) throw new Error(\`Symlink escape refused: \${raw}\`);
+    return { full: real, rel: parts.join('/') };
+  }
+  if (existsSync(full) && lstatSync(full).isSymbolicLink()) throw new Error('Refusing to overwrite symlink');
+  return { full, rel: parts.join('/') };
+}
+
+function parseArgs(argv) {
+  const out = { scene: '', out: '', mode: 'still', width: 1080, height: 1920, frames: 30, fps: 30, samples: 16, transparent: false };
+  for (let i = 0; i < argv.length; i += 1) {
+    const a = argv[i];
+    if (a === '--transparent') { out.transparent = true; continue; }
+    const eq = a.indexOf('=');
+    const k = eq >= 0 ? a.slice(0, eq) : a;
+    const v = eq >= 0 ? a.slice(eq + 1) : (argv[i + 1] ?? '');
+    if (eq < 0 && a.startsWith('--')) i += 1;
+    if (k === '--scene') out.scene = String(v);
+    else if (k === '--out' || k === '-o') out.out = String(v);
+    else if (k === '--mode') out.mode = String(v).toLowerCase();
+    else if (k === '--width') out.width = Math.max(256, Math.min(2160, Number(v) || 1080));
+    else if (k === '--height') out.height = Math.max(256, Math.min(3840, Number(v) || 1920));
+    else if (k === '--frames') out.frames = Math.max(2, Math.min(300, Number(v) || 30));
+    else if (k === '--fps') out.fps = Math.max(12, Math.min(60, Number(v) || 30));
+    else if (k === '--samples') out.samples = Math.max(4, Math.min(128, Number(v) || 16));
+  }
+  return out;
+}
+
+function main() {
+  const args = parseArgs(process.argv.slice(2));
+  const scene = safeWorkPath(args.scene, true);
+  const dest = safeWorkPath(args.out, false);
+  mkdirSync(path.dirname(dest.full), { recursive: true });
+  const tmpDir = mkdtempSync(path.join(os.tmpdir(), 'pf-blender-'));
+  try {
+    const runnerPy = path.join(tmpDir, 'run.py');
+    const framesDir = path.join(tmpDir, 'frames');
+    mkdirSync(framesDir, { recursive: true });
+    const renderTarget = args.mode === 'clip' ? path.join(framesDir, 'frame_####.png') : dest.full;
+    const pySrc = [
+      'import bpy, runpy',
+      \`runpy.run_path(\${JSON.stringify(scene.full)}, run_name="__main__")\`,
+      'sc = bpy.context.scene',
+      \`sc.render.resolution_x = \${args.width}\`,
+      \`sc.render.resolution_y = \${args.height}\`,
+      'sc.render.resolution_percentage = 100',
+      \`sc.render.film_transparent = \${args.transparent ? 'True' : 'False'}\`,
+      'sc.render.image_settings.file_format = "PNG"',
+      \`sc.render.image_settings.color_mode = "\${args.transparent ? 'RGBA' : 'RGB'}"\`,
+      'if sc.render.engine == "CYCLES":',
+      \`    sc.cycles.samples = \${args.samples}\`,
+      \`sc.render.filepath = \${JSON.stringify(renderTarget)}\`,
+      ...(args.mode === 'clip'
+        ? [\`sc.frame_start = 1\`, \`sc.frame_end = \${args.frames}\`, \`sc.render.fps = \${args.fps}\`, 'bpy.ops.render.render(animation=True)']
+        : ['bpy.ops.render.render(write_still=True)']),
+    ].join('\\n') + '\\n';
+    writeFileSync(runnerPy, pySrc, 'utf8');
+
+    const res = spawnSync(BLENDER_PATH, ['--background', '--factory-startup', '--python', runnerPy], {
+      cwd: WORK_REAL, encoding: 'utf8', windowsHide: true, timeout: 240_000,
+    });
+    if (res.status !== 0) {
+      throw new Error(\`Blender failed (exit \${res.status}): \${String(res.stderr || res.stdout || '').slice(-400)}\`);
+    }
+    if (args.mode === 'clip') {
+      const pattern = path.join(framesDir, 'frame_%04d.png');
+      const isWebm = dest.full.toLowerCase().endsWith('.webm');
+      const ffArgs = [
+        '-nostdin', '-y', '-framerate', String(args.fps), '-i', pattern,
+        ...(isWebm
+          ? ['-c:v', 'libvpx-vp9', '-pix_fmt', args.transparent ? 'yuva420p' : 'yuv420p', '-b:v', '2M']
+          : ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '15', '-movflags', '+faststart']),
+        '-an', dest.full,
+      ];
+      const enc = spawnSync(FFMPEG_PATH, ffArgs, { encoding: 'utf8', windowsHide: true, timeout: 120_000 });
+      if (enc.status !== 0 || !existsSync(dest.full)) {
+        throw new Error(\`Blender clip encode failed: \${String(enc.stderr || '').slice(-300)}\`);
+      }
+    }
+    if (!existsSync(dest.full)) throw new Error('Blender produced no output file');
+    console.log(JSON.stringify({ ok: true, mode: args.mode, out: dest.rel, bytes: statSync(dest.full).size }, null, 2));
+  } finally {
+    try { rmSync(tmpDir, { recursive: true, force: true }); } catch {}
+  }
+}
+
+try {
+  main();
+} catch (err) {
+  console.error(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+  process.exit(1);
+}
+`;
+}
