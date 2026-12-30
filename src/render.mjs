@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isPathInsideRoot, linkAbortSignals, spawnTool, terminateProcessTree, WorkerInterruptedError } from './platform.mjs';
-import { applyPolitePriority, computeFfmpegThreads } from './resources.mjs';
+import { applyPolitePriority, computeFfmpegThreads, readMemoryPressure } from './resources.mjs';
 import { findFfprobePath, probeMedia } from './transcribe.mjs';
 import {
   assertNoStyleRefLeak,
@@ -67,6 +67,11 @@ const _hwEncoderCache = new Map();
 
 export function resetHardwareEncoderCache() {
   _hwEncoderCache.clear();
+}
+
+function downgradeHardwareEncoderCache(ffmpegPath, platform = process.platform) {
+  if (!ffmpegPath) return;
+  _hwEncoderCache.set(`${platform}|${ffmpegPath}`, { encoder: 'libx264', hardware: false });
 }
 
 /**
@@ -903,11 +908,28 @@ export function extractReferencedVideos(workDir, { htmlPath = null, platform = p
 
   const TEXT_EXTS = new Set(['.html', '.htm', '.js', '.mjs', '.json', '.css']);
   const SKIP_DIRS = new Set(['.git', 'node_modules', STYLE_REF_DIR_NAME, '.render_proxies', 'out']);
+  // Worker-staged workspace metadata & helper scripts list all staged assets (including unused B-roll/takes)
+  // and MUST NOT be treated as composition references.
+  const IGNORED_WORK_FILES = new Set([
+    'brief.json',
+    'template_spec.json',
+    'packaging.json',
+    'mix_manifest.json',
+    'words.json',
+    'preview.mjs',
+    'fetch_media.mjs',
+    'cutout.mjs',
+    'generate_image.mjs',
+    'render_blender.mjs',
+  ]);
   const MAX_SCAN_BYTES = 2 * 1024 * 1024;
   const filesToScan = new Set();
   try {
-    const entryReal = realpathSync(entryHtml);
-    if (isPathInsideRoot(entryReal, workReal, platform)) filesToScan.add(entryReal);
+    const entryLst = lstatSync(entryHtml);
+    if (!entryLst.isSymbolicLink() && entryLst.isFile() && entryLst.size <= MAX_SCAN_BYTES) {
+      const entryReal = realpathSync(entryHtml);
+      if (isPathInsideRoot(entryReal, workReal, platform)) filesToScan.add(entryReal);
+    }
   } catch {}
 
   const walkText = (dir, depth) => {
@@ -916,12 +938,14 @@ export function extractReferencedVideos(workDir, { htmlPath = null, platform = p
     try { entries = readdirSync(dir, { withFileTypes: true }); } catch { return; }
     for (const ent of entries) {
       if (!ent?.name || ent.name.startsWith('.')) continue;
+      if (ent.isSymbolicLink()) continue;
       if (ent.isDirectory() && SKIP_DIRS.has(ent.name)) continue;
+      if (depth === 0 && IGNORED_WORK_FILES.has(ent.name.toLowerCase())) continue;
       const full = path.join(dir, ent.name);
       let st;
       try { st = statSync(full); } catch { continue; }
       if (st.isDirectory()) {
-        if (!ent.isSymbolicLink()) walkText(full, depth + 1);
+        walkText(full, depth + 1);
         continue;
       }
       if (!st.isFile() || st.size > MAX_SCAN_BYTES) continue;
@@ -940,24 +964,47 @@ export function extractReferencedVideos(workDir, { htmlPath = null, platform = p
   let hasVideoElement = false;
   const caseFold = platform === 'darwin' || platform === 'win32';
   const normKey = (s) => (caseFold ? s.toLowerCase() : s);
-  const videoRefRe = /['"`(=,\s]([./a-zA-Z0-9_%:@+\-\\/]+?\.(?:mp4|mov|m4v|mkv|webm|avi))(?:[?#][^'"`\s)>]*)?/gi;
+  const VIDEO_EXT_GROUP = '(?:mp4|mov|m4v|mkv|webm|avi)';
+  const quotedLiteralRe = /"((?:\\.|[^"\\\r\n])*)"|'((?:\\.|[^'\\\r\n])*)'|`((?:\\.|[^`\\\r\n])*)`/g;
+  const videoPathMatchRe = new RegExp(`^([^\\r\\n]+?\\.${VIDEO_EXT_GROUP})(?:[?#][^\\r\\n]*)?$`, 'i');
+  const urlVideoRefRe = new RegExp(`\\burl\\(\\s*([^'"\`)\\r\\n]+?\\.${VIDEO_EXT_GROUP})(?:[?#][^\\)\\r\\n]*)?\\s*\\)`, 'gi');
+  const unquotedVideoRefRe = new RegExp(`(?:^|[\\s=(,])([./\\p{L}\\p{N}_%:@+\\-\\\\/]+?\\.${VIDEO_EXT_GROUP})(?:[?#][^\\s'"\`)>]*|(?=$|[\\s)'"\`,;>]))`, 'giu');
   const dynamicVideoRe = /<video\b|createElement\s*\(\s*['"]video['"]\s*\)|\bnew\s+Video\b/i;
+
+  const recordVideoRef = (raw) => {
+    if (!raw) return;
+    const trimmed = raw.trim();
+    if (!trimmed || /^https?:\/\//i.test(trimmed) || trimmed.includes('${')) return;
+    let decoded = trimmed;
+    try { decoded = decodeURIComponent(trimmed); } catch {}
+    const cleaned = decoded.replace(/\\/g, '/').replace(/^(\.\/|\/)+/, '');
+    if (!cleaned) return;
+    refs.add(normKey(cleaned));
+    basenames.add(normKey(path.posix.basename(cleaned)));
+  };
 
   for (const filePath of filesToScan) {
     let text;
     try { text = readFileSync(filePath, 'utf8'); } catch { continue; }
     if (dynamicVideoRe.test(text)) hasVideoElement = true;
-    videoRefRe.lastIndex = 0;
+    // 1. Parse quoted string literals sequentially so spaces, apostrophes, parentheses, and Unicode filenames are preserved
+    const withoutQuoted = text.replace(quotedLiteralRe, (full, dq, sq, bt) => {
+      const inner = (dq ?? sq ?? bt ?? '').trim();
+      const vm = inner ? videoPathMatchRe.exec(inner) : null;
+      if (!vm) return full;
+      recordVideoRef(vm[1]);
+      return ' ';
+    });
+    // 2. Parse unquoted CSS url(...) paths
+    const withoutUrls = withoutQuoted.replace(urlVideoRefRe, (_full, rawPath) => {
+      recordVideoRef(rawPath);
+      return ' ';
+    });
+    // 3. Parse remaining unquoted paths (e.g. unquoted HTML src=assets/clip.mp4)
+    unquotedVideoRefRe.lastIndex = 0;
     let m;
-    while ((m = videoRefRe.exec(text)) !== null) {
-      const raw = m[1];
-      if (!raw || /^https?:\/\//i.test(raw)) continue;
-      let decoded = raw;
-      try { decoded = decodeURIComponent(raw); } catch {}
-      const cleaned = decoded.replace(/\\/g, '/').replace(/^(\.\/|\/)+/, '');
-      if (!cleaned) continue;
-      refs.add(normKey(cleaned));
-      basenames.add(normKey(path.posix.basename(cleaned)));
+    while ((m = unquotedVideoRefRe.exec(withoutUrls)) !== null) {
+      recordVideoRef(m[1]);
     }
   }
 
@@ -1082,11 +1129,12 @@ export async function prepareFastSeekVideoProxies({
   let proxyDir = null;
   const proxyMap = new Map();
   if (!workDir || !existsSync(workDir) || !ffmpegPath) {
-    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0, videoEncoder: 'libx264' };
+    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0, videoEncoder: videoEncoder || 'libx264', hwEncoderFailed: false };
   }
+  const resolvedProxyOutDir = outDir ? path.resolve(outDir) : outDir;
   const candidates = collectCandidateVideos(workDir, { htmlPath, allowedRoots, blockedPaths, platform });
   if (candidates.length === 0) {
-    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0, videoEncoder: 'libx264' };
+    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0, videoEncoder: videoEncoder || 'libx264', hwEncoderFailed: false };
   }
 
   let transcodedCount = 0;
@@ -1120,7 +1168,7 @@ export async function prepareFastSeekVideoProxies({
   }
 
   if (toTranscode.length === 0) {
-    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount, videoEncoder: 'libx264' };
+    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount, videoEncoder: videoEncoder || 'libx264', hwEncoderFailed: false };
   }
 
   let activeHwEncoder = 'libx264';
@@ -1133,10 +1181,10 @@ export async function prepareFastSeekVideoProxies({
       activeHwEncoder = probed.encoder;
     }
   }
-  let hwEncoderFailed = activeHwEncoder === 'libx264';
+  let hwEncoderFailed = false;
 
-  mkdirSync(outDir, { recursive: true });
-  proxyDir = mkdtempSync(path.join(outDir, '.render_proxies-'));
+  mkdirSync(resolvedProxyOutDir, { recursive: true });
+  proxyDir = mkdtempSync(path.join(resolvedProxyOutDir, '.render_proxies-'));
   const outExt = targetCodec === 'vp8' ? '.webm' : '.mp4';
   const contentType = targetCodec === 'vp8' ? 'video/webm' : 'video/mp4';
   const effConcurrency = Math.max(1, Math.min(Math.round(Number(concurrency) || DEFAULT_PROXY_CONCURRENCY), toTranscode.length));
@@ -1211,13 +1259,20 @@ export async function prepareFastSeekVideoProxies({
           } catch (hwErr) {
             if (hwErr instanceof WorkerInterruptedError || signal?.aborted) throw hwErr;
             hwEncoderFailed = true;
+            downgradeHardwareEncoderCache(ffmpegPath, platform);
             try { rmSync(tmpPath, { force: true }); } catch {}
             log(`Fast-seek proxy ${activeHwEncoder} fallback to libx264 for ${cand.rel}: ${hwErr?.message?.slice(0, 120) || hwErr}`);
           }
         }
 
         if (!encoded) {
-          const swCapMs = Math.min(safeSwTimeoutMs, Math.max(1_000, prepDeadline - Date.now()));
+          const swRemainingMs = prepDeadline - Date.now();
+          if (swRemainingMs <= 1_000) {
+            log(`Fast-seek proxy total budget exhausted before libx264 fallback; using original for ${cand.rel}`);
+            skippedCount += 1;
+            continue;
+          }
+          const swCapMs = Math.min(safeSwTimeoutMs, swRemainingMs);
           const swArgs = buildFastSeekProxyArgs({
             inputPath: cand.real,
             outputPath: tmpPath,
@@ -1271,6 +1326,7 @@ export async function prepareFastSeekVideoProxies({
     transcodedCount,
     skippedCount,
     videoEncoder: hwEncoderFailed ? 'libx264' : activeHwEncoder,
+    hwEncoderFailed,
   };
 }
 
@@ -1403,7 +1459,11 @@ export async function seekPageToTime(page, timeSec, {
       v.addEventListener('error', onReady, { once: true });
       timer = setTimeout(() => finish(true), timeoutMs);
       if (setTarget !== null) {
-        v.currentTime = setTarget;
+        try {
+          v.currentTime = setTarget;
+        } catch {
+          finish(true);
+        }
       } else if (!v.seeking) {
         onSeeked();
       }
@@ -1872,9 +1932,9 @@ export function resolveCompositionDuration({
   const chosen = valid(explicitDurationS)
     || valid(pageDurationS)
     || valid(mixDurationS)
-    || valid(bundleDurationS)
     || valid(wordsDurationS)
     || valid(audioDurationS)
+    || valid(bundleDurationS)
     || valid(fallbackDurationS)
     || 5.0;
   return Math.max(1.0, Math.round(chosen * 1000) / 1000);
@@ -1963,11 +2023,20 @@ export async function concatLaneVideos({
   if (!Array.isArray(lanePaths) || lanePaths.length === 0) {
     throw new Error('Cannot concat empty lane video list');
   }
-  const listPath = path.join(cwd, 'concat.txt');
+  const resolvedCwd = path.resolve(cwd);
+  const listPath = path.join(resolvedCwd, 'concat.txt');
   const lines = lanePaths.map((lp) => {
-    const base = path.basename(lp);
-    if (!/^[a-zA-Z0-9_.-]+$/.test(base) || base.startsWith('.')) {
+    const resolvedLp = path.resolve(resolvedCwd, lp);
+    const base = path.basename(resolvedLp);
+    if (path.resolve(path.dirname(resolvedLp)) !== resolvedCwd || !/^[a-zA-Z0-9_.-]+$/.test(base) || base.startsWith('.')) {
       throw new Error(`Unsafe lane filename for concat: ${base}`);
+    }
+    let lst;
+    try { lst = lstatSync(resolvedLp); } catch {
+      throw new Error(`Missing lane video for concat: ${base}`);
+    }
+    if (lst.isSymbolicLink() || !lst.isFile()) {
+      throw new Error(`Unsafe lane file type for concat: ${base}`);
     }
     return `file '${base}'`;
   });
@@ -2139,6 +2208,7 @@ export async function renderV2Timeline({
   cpuCount = undefined,
   totalMemBytes = undefined,
   freeMemBytes = undefined,
+  readMemoryPressureFn = readMemoryPressure,
   videoEncoder = null,
   signal = null,
   onProgress = null,
@@ -2158,6 +2228,7 @@ export async function renderV2Timeline({
   } catch (err) {
     throw new QualityGateError(err.message, { code: 'STYLE_REF_LEAK' });
   }
+  outDir = path.resolve(outDir);
   mkdirSync(outDir, { recursive: true });
 
   const profile = bundle?.render_profile || {};
@@ -2290,7 +2361,7 @@ export async function renderV2Timeline({
         videoProxyMap.set(k, v);
       }
       proxiesPrepared = proxyRes.transcodedCount;
-      if (h264Supported && proxyRes.videoEncoder === 'libx264' && activeVideoEncoder !== 'libx264' && proxyRes.transcodedCount > 0) {
+      if (h264Supported && proxyRes.hwEncoderFailed && activeVideoEncoder !== 'libx264') {
         activeVideoEncoder = 'libx264';
       }
     }
@@ -2320,11 +2391,22 @@ export async function renderV2Timeline({
     });
     totalFrames = Math.max(targetFps, Math.ceil(durationS * targetFps));
 
+    let effectiveFreeMemBytes = freeMemBytes;
+    if (effectiveFreeMemBytes === undefined && typeof readMemoryPressureFn === 'function') {
+      try {
+        const memInfo = await readMemoryPressureFn({ platform });
+        if (memInfo && Number.isFinite(memInfo.availableBytes) && memInfo.availableBytes > 0) {
+          effectiveFreeMemBytes = memInfo.availableBytes;
+        }
+      } catch {
+        // fall back to os.freemem() inside computeRenderLanes
+      }
+    }
     const requestedLanes = computeRenderLanes({
       totalFrames,
       ...(cpuCount !== undefined ? { cpuCount } : {}),
       ...(totalMemBytes !== undefined ? { totalMemBytes } : {}),
-      ...(freeMemBytes !== undefined ? { freeMemBytes } : {}),
+      ...(effectiveFreeMemBytes !== undefined ? { freeMemBytes: effectiveFreeMemBytes } : {}),
       override: lanes,
     });
     effectiveLanes = pageMeta.hasDeterministicSeek ? requestedLanes : 1;
@@ -2364,6 +2446,7 @@ export async function renderV2Timeline({
       let ownContext = null;
       let page = reusePage;
       let context = reuseContext;
+      let cdp = null;
       let ffmpegChild = null;
       let bestPosterBuf = null;
       let bestPosterScore = -1;
@@ -2387,7 +2470,6 @@ export async function renderV2Timeline({
           });
         }
 
-        let cdp = null;
         try {
           cdp = await context.newCDPSession(page);
         } catch {
@@ -2505,10 +2587,15 @@ export async function renderV2Timeline({
         }
 
         ffmpegChild.stdin.end();
-        await withFrameTimeout(ffDone, 0, `ffmpeg finalize lane ${laneIndex}`, { signal: laneSignal });
+        await withFrameTimeout(ffDone, 120_000, `ffmpeg finalize lane ${laneIndex}`, { signal: laneSignal });
         ffmpegChild = null;
         return { laneIndex, bestPosterBuf, bestPosterScore, frames: laneFrameCount };
       } finally {
+        if (cdp) {
+          const sessionToDetach = cdp;
+          cdp = null;
+          try { await sessionToDetach.detach(); } catch {}
+        }
         if (ffmpegChild) {
           const childToStop = ffmpegChild;
           ffmpegChild = null;
@@ -2642,6 +2729,7 @@ export async function renderV2Timeline({
     } catch (encErr) {
       if (activeVideoEncoder !== 'libx264' && !signal?.aborted && isHardwareEncodeFailure(encErr)) {
         log(`Stage 4 hardware encoder ${activeVideoEncoder} failed; falling back to libx264: ${encErr?.message?.slice(0, 140) || encErr}`);
+        downgradeHardwareEncoderCache(runtime.ffmpegPath, platform);
         try { rmSync(videoOnlyPath, { force: true }); } catch {}
         finalEncoderUsed = 'libx264';
         if (typeof onStage === 'function') {

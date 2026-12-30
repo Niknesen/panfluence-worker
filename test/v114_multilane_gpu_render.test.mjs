@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { WORKER_VERSION } from '../src/cli.mjs';
+import { sanitizeMixManifest } from '../src/director.mjs';
 import {
   buildRenderTelemetry,
   isAllowedRemoteAction,
@@ -409,10 +410,19 @@ describe('F625 v1.1.4: Universal GPU + HW Encoders + Multi-Lane Capture + Proxy/
       }),
       36.2,
     );
+    // Generate-mode TTS voiceover (38.4s) MUST NOT be truncated by bundle.brief.duration_s target hint (30s)
+    assert.equal(
+      resolveCompositionDuration({
+        bundleDurationS: 30,
+        wordsDurationS: 38.4,
+        audioDurationS: 38.4,
+      }),
+      38.4,
+    );
+    // Silent/music-only motion graphics without words/audio falls back to bundleDurationS
     assert.equal(
       resolveCompositionDuration({
         bundleDurationS: 28,
-        wordsDurationS: 302.76,
       }),
       28,
     );
@@ -743,7 +753,324 @@ if (args.includes('pipe:0')) {
       assert.equal(acks[1].result.action, 'prune_cache');
       assert.equal(typeof acks[1].result.freed_mb, 'number');
       assert.equal(typeof acks[1].result.removed_count, 'number');
+
+      // Reject array/boolean/empty-string max_age_hours coercions
+      await runner._executeRemoteCommand({ id: 'cmd_prune_arr', action: 'prune_cache', params: { max_age_hours: [6] } });
+      assert.equal(acks[2].status, 'failed');
+      assert.equal(acks[2].result.error, 'invalid_max_age_hours');
+      await runner._executeRemoteCommand({ id: 'cmd_prune_empty', action: 'prune_cache', params: { max_age_hours: '   ' } });
+      assert.equal(acks[3].status, 'failed');
+      assert.equal(acks[3].result.error, 'invalid_max_age_hours');
     } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('R2 regressions: extractReferencedVideos ignores brief.json/helpers, preserves spaces/Unicode filenames, and bounds oversized entryHtml', () => {
+    const tmp = makeTmpDir('pf-v114-r2-refs-');
+    try {
+      const workDir = path.join(tmp, 'work');
+      const assetsDir = path.join(workDir, 'assets');
+      mkdirSync(assetsDir, { recursive: true });
+
+      // Real Stage 3 workspace has brief.json, template_spec.json, and helper scripts listing ALL staged videos
+      writeFileSync(path.join(workDir, 'brief.json'), JSON.stringify({
+        assets: {
+          source: 'assets/unused_source_5min.mov',
+          user_assets: ['assets/unused_broll_1.mp4', 'assets/Screen Recording (1).mov', 'assets/Мой клип 2026.mp4'],
+        },
+      }), 'utf8');
+      writeFileSync(path.join(workDir, 'template_spec.json'), JSON.stringify({ sample: 'assets/unused_tpl.mp4' }), 'utf8');
+      writeFileSync(path.join(workDir, 'preview.mjs'), 'const sample = "assets/unused_helper.mp4";', 'utf8');
+
+      // 1. Pure 3D/image reel MUST return mode=none despite brief.json listing 4 videos!
+      const htmlPath = path.join(workDir, 'index.html');
+      writeFileSync(htmlPath, '<!doctype html><html><body><canvas id="scene"></canvas></body></html>', 'utf8');
+      const pure3d = extractReferencedVideos(workDir, { htmlPath });
+      assert.equal(pure3d.mode, 'none');
+      assert.equal(pure3d.refs.size, 0);
+
+      // 2. Quoted paths with spaces, parentheses, apostrophes, and Cyrillic match intact (no trailing "1.mov" garbage)
+      writeFileSync(
+        htmlPath,
+        `<!doctype html><html><body>
+          <video poster="poster.jpg" src="assets/Screen Recording (1).mov?v=2"></video>
+          <video src="assets/Nick's Clip.mp4"></video>
+          <script>const u = 'assets/Мой клип 2026.mp4'; const ext = "https://cdn.example.com/remote.mp4";</script>
+        </body></html>`,
+        'utf8',
+      );
+      const spaced = extractReferencedVideos(workDir, { htmlPath });
+      assert.equal(spaced.mode, 'referenced');
+      assert.ok(spaced.refs.has('assets/Screen Recording (1).mov'));
+      assert.ok(spaced.refs.has("assets/Nick's Clip.mp4"));
+      assert.ok(spaced.refs.has('assets/Мой клип 2026.mp4'));
+      assert.equal(spaced.refs.has('1.mov'), false, 'must not produce split trailing garbage');
+      assert.equal(spaced.refs.has('assets/unused_source_5min.mov'), false, 'must ignore brief.json videos');
+      assert.equal(spaced.refs.has('assets/unused_helper.mp4'), false, 'must ignore preview.mjs videos');
+
+      // 3. Oversized entryHtml (> 2 MB) is NOT read unboundedly
+      const bigHtml = path.join(workDir, 'huge.html');
+      writeFileSync(bigHtml, '<!doctype html><html><body>' + 'a'.repeat(2 * 1024 * 1024 + 512) + '<video src="assets/big.mp4"></video></body></html>', 'utf8');
+      const over = extractReferencedVideos(workDir, { htmlPath: bigHtml });
+      assert.equal(over.refs.has('assets/big.mp4'), false);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('R2 regressions: sanitizeMixManifest preserves validated duration_s and clamps SFX against authored duration', () => {
+    const tmp = makeTmpDir('pf-v114-r2-mix-');
+    try {
+      const workDir = path.join(tmp, 'work');
+      mkdirSync(path.join(workDir, 'sfx'), { recursive: true });
+      writeFileSync(path.join(workDir, 'sfx', 'hit.wav'), Buffer.alloc(64));
+
+      const sanitized = sanitizeMixManifest(
+        {
+          duration_s: 36.25,
+          music: null,
+          sfx: [{ file: 'sfx/hit.wav', at_s: 32.0, volume_db: -10 }],
+        },
+        workDir,
+        {},
+        15.0,
+      );
+      assert.equal(sanitized.duration_s, 36.25);
+      assert.equal(sanitized.sfx[0].at_s, 32.0, 'SFX within authored duration_s must not be clamped to fallback durationS');
+
+      const invalid = sanitizeMixManifest({ duration_s: -5, music: null, sfx: [] }, workDir, {}, 15.0);
+      assert.equal(invalid.duration_s, undefined);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('R2 regressions: scrubTelemetryText scrubs Windows forward/escaped/UNC/file/POSIX paths while preserving https URLs, and buildRenderTelemetry rejects booleans', () => {
+    const scrubbed = scrubTelemetryText(
+      String.raw`Failed C:/Users/nick/.panfluence/jobs/abc C:\\Users\\nick\\Desktop\\v.mp4 D:\Clients\Acme\clip.mov file:///C:/Users/nick/a.mp4 \\fileserver\share\vid.mp4 /root/.ssh/id /Volumes/SSD/clip.mov /var/tmp/f.mp4 https://api.panfluence.com/v1`,
+      500,
+    );
+    assert.ok(!scrubbed.includes('nick'), `must scrub usernames: ${scrubbed}`);
+    assert.ok(!scrubbed.includes('Acme'), `must scrub non-system drives: ${scrubbed}`);
+    assert.ok(!scrubbed.includes('fileserver'), `must scrub UNC paths: ${scrubbed}`);
+    assert.ok(!scrubbed.includes('/root/') && !scrubbed.includes('/Volumes/') && !scrubbed.includes('/var/tmp/'));
+    assert.ok(scrubbed.includes('https://api.panfluence.com/v1'), `must preserve https URLs: ${scrubbed}`);
+
+    const tel = buildRenderTelemetry({
+      frame: true,
+      totalFrames: false,
+      msPerFrame: true,
+      lastFailedVersion: '1.1.4-' + 'a'.repeat(40),
+    });
+    assert.equal(tel.frame, null);
+    assert.equal(tel.total_frames, null);
+    assert.equal(tel.ms_per_frame, null);
+    assert.equal(tel.last_failed_version, null);
+  });
+
+  it('R2 regressions: pruneWorkerCache refuses jobsDir === home and preserves non-job directories', () => {
+    const tmp = makeTmpDir('pf-v114-r2-prune-');
+    try {
+      const home = path.join(tmp, 'home');
+      const runtimeDir = path.join(home, 'runtime');
+      const modelsDir = path.join(home, 'models');
+      const jobsDir = path.join(home, 'jobs');
+      const customNonJob = path.join(jobsDir, 'custom-not-a-job-id');
+      mkdirSync(runtimeDir, { recursive: true });
+      mkdirSync(modelsDir, { recursive: true });
+      mkdirSync(customNonJob, { recursive: true });
+      writeFileSync(path.join(runtimeDir, 'node'), 'bin');
+      writeFileSync(path.join(modelsDir, 'w.bin'), 'bin');
+      writeFileSync(path.join(customNonJob, 'keep.txt'), 'keep');
+
+      const oldTime = new Date(Date.now() - 24 * 3_600_000);
+      utimesSync(runtimeDir, oldTime, oldTime);
+      utimesSync(modelsDir, oldTime, oldTime);
+      utimesSync(customNonJob, oldTime, oldTime);
+
+      // Misconfigured jobsDir === home MUST NEVER wipe runtime/ or models/!
+      const resSame = pruneWorkerCache({ home, jobsDir: home, maxAgeHours: 6 });
+      assert.equal(resSame.removed_count, 0);
+      assert.equal(existsSync(runtimeDir), true);
+      assert.equal(existsSync(modelsDir), true);
+
+      // Valid jobsDir MUST NOT delete non-job-ID directories
+      const resJobs = pruneWorkerCache({ home, jobsDir, maxAgeHours: 6 });
+      assert.equal(resJobs.removed_count, 0);
+      assert.equal(existsSync(customNonJob), true);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('R2 regressions: WorkerRunner clears frame telemetry on failed/aborted render and isolates concurrent jobs', async () => {
+    const tmp = makeTmpDir('pf-v114-r2-runner-');
+    try {
+      const heartbeats = [];
+      const client = {
+        async heartbeat(payload) { heartbeats.push(payload); return { ok: true }; },
+        async releaseJob() { return { ok: true }; },
+      };
+      const runner = new WorkerRunner({
+        client,
+        home: tmp,
+        runtime: { jobsDir: path.join(tmp, 'jobs') },
+        hostInfo: { machine_id: 'm_r2', hostname: 'test', worker_version: WORKER_VERSION },
+        maxConcurrentJobs: 2,
+        executeJobFn: async ({ claim, onStateChange }) => {
+          onStateChange({ stage: 'rendering', frame: 120, total_frames: 300, ms_per_frame: 14.5, gpu_renderer: 'Apple M3', hw_encoder: 'h264_videotoolbox' });
+          // Verify sibling job in Stage 2 (authoring) does NOT inherit rendering job frame counters
+          const siblingClaim = { job_id: 'bbbb2222bbbb2222', lease_token: 'lt2' };
+          runner._activeJobs.set(siblingClaim.job_id, { claim: siblingClaim, stage: 'authoring' });
+          const sibPayload = runner._heartbeatPayload(siblingClaim);
+          assert.equal(sibPayload.render_telemetry.frame, null, 'non-rendering sibling must not inherit other job frame');
+          assert.equal(sibPayload.render_telemetry.total_frames, null);
+          const renderPayload = runner._heartbeatPayload(claim);
+          assert.equal(renderPayload.render_telemetry.frame, 120);
+          assert.equal(renderPayload.render_telemetry.total_frames, 300);
+          runner._activeJobs.delete(siblingClaim.job_id);
+          throw new Error('simulated Stage 4 failure');
+        },
+      });
+      await runner._launchClaim({ job_id: 'aaaa1111aaaa1111', lease_token: 'lt1' });
+      assert.ok(heartbeats.length >= 1);
+      const idleHb = heartbeats[heartbeats.length - 1];
+      assert.equal(idleHb.render_telemetry.frame, null, 'idle heartbeat after failed render must clear frame');
+      assert.equal(idleHb.render_telemetry.total_frames, null);
+      assert.equal(idleHb.render_telemetry.ms_per_frame, null);
+      assert.equal(idleHb.render_telemetry.gpu_renderer, 'Apple M3', 'hardware capability info persists');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('R2 regressions: concatLaneVideos rejects outside-cwd paths and symlinks, and HW proxy failure downgrades encoder cache', async () => {
+    const tmp = makeTmpDir('pf-v114-r2-concat-');
+    try {
+      const lanesDir = path.join(tmp, 'lanes');
+      const outside = path.join(tmp, 'outside');
+      mkdirSync(lanesDir, { recursive: true });
+      mkdirSync(outside, { recursive: true });
+      const outsideFile = path.join(outside, 'lane_0.mp4');
+      writeFileSync(outsideFile, 'fake');
+      const symLane = path.join(lanesDir, 'lane_0.mp4');
+      symlinkSync(outsideFile, symLane);
+
+      await assert.rejects(
+        () => concatLaneVideos({ lanePaths: [outsideFile], outputPath: path.join(tmp, 'out.mp4'), ffmpegPath: 'ffmpeg', cwd: lanesDir }),
+        /Unsafe lane filename/,
+      );
+      await assert.rejects(
+        () => concatLaneVideos({ lanePaths: [symLane], outputPath: path.join(tmp, 'out.mp4'), ffmpegPath: 'ffmpeg', cwd: lanesDir }),
+        /Unsafe lane file type/,
+      );
+
+      // Verify HW proxy runtime failure downgrades _hwEncoderCache so subsequent probe returns cached libx264
+      resetHardwareEncoderCache();
+      const workDir = path.join(tmp, 'work');
+      const assetsDir = path.join(workDir, 'assets');
+      const outDir = path.join(tmp, 'out');
+      mkdirSync(assetsDir, { recursive: true });
+      const vid = path.join(assetsDir, 'clip.mov');
+      makeTestVideo(vid, { durationS: 1.0 });
+      const htmlPath = path.join(workDir, 'index.html');
+      writeFileSync(htmlPath, '<!doctype html><html><body><video src="assets/clip.mov"></video></body></html>', 'utf8');
+
+      const prep = await prepareFastSeekVideoProxies({
+        workDir,
+        htmlPath,
+        outDir,
+        ffmpegPath: 'ffmpeg',
+        videoEncoder: 'h264_amf',
+        platform: 'win32',
+      });
+      assert.equal(prep.hwEncoderFailed, true);
+      assert.equal(prep.videoEncoder, 'libx264');
+      const cachedAfterFail = await probeHardwareVideoEncoder('ffmpeg', { platform: 'win32' });
+      assert.deepEqual(cachedAfterFail, { encoder: 'libx264', hardware: false, cached: true });
+      resetHardwareEncoderCache();
+      if (prep.proxyDir) rmSync(prep.proxyDir, { recursive: true, force: true });
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('R2 regressions: renderV2Timeline uses readMemoryPressureFn availableBytes (macOS multi-lane) and normalizes relative outDir', async () => {
+    const tmp = makeTmpDir('pf-v114-r2-mem-');
+    const origCwd = process.cwd();
+    try {
+      const workDir = path.join(tmp, 'work');
+      mkdirSync(workDir, { recursive: true });
+      const htmlPath = path.join(workDir, 'index.html');
+      writeFileSync(htmlPath, '<!doctype html><html><body><div id="app">hi</div></body></html>', 'utf8');
+
+      const sampleLaneMp4 = path.join(tmp, 'sample_lane.mp4');
+      execFileSync('ffmpeg', [
+        '-y', '-v', 'error',
+        '-f', 'lavfi', '-i', 'testsrc2=s=160x284:r=30:d=1',
+        '-frames:v', '30',
+        '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '19',
+        '-pix_fmt', 'yuv420p', '-color_range', 'tv', '-colorspace', 'bt709',
+        '-video_track_timescale', '90000', '-an', sampleLaneMp4,
+      ], { stdio: 'pipe' });
+
+      const ffmpegWrap = path.join(tmp, 'ffmpeg-wrap.mjs');
+      writeFileSync(ffmpegWrap, `#!/usr/bin/env node
+import { spawn } from 'node:child_process';
+import { copyFileSync } from 'node:fs';
+const args = process.argv.slice(2);
+if (args.includes('pipe:0')) {
+  const outFile = args[args.length - 1];
+  process.stdin.resume();
+  process.stdin.on('end', () => {
+    copyFileSync(${JSON.stringify(sampleLaneMp4)}, outFile);
+    process.exit(0);
+  });
+} else {
+  const child = spawn('ffmpeg', args, { stdio: 'inherit' });
+  child.on('exit', (code, sig) => process.exit(code ?? (sig ? 1 : 0)));
+}
+`, { mode: 0o755 });
+
+      const pwOk = path.join(tmp, 'pw_ok.mjs');
+      makeFakePlaywrightModule(pwOk, {});
+
+      let memCalledWith = null;
+      const stages = [];
+      process.chdir(tmp);
+      const result = await renderV2Timeline({
+        htmlPath,
+        workDir,
+        outDir: 'rel-out', // relative outDir must still work cleanly with concatLaneVideos!
+        runtime: {
+          ffmpegPath: ffmpegWrap,
+          playwrightRef: pwOk,
+        },
+        durationSeconds: 4.2,
+        width: 160,
+        height: 284,
+        fps: 30,
+        platform: 'darwin',
+        cpuCount: 10,
+        totalMemBytes: 24 * GIB,
+        // freeMemBytes intentionally omitted so renderV2Timeline awaits readMemoryPressureFn!
+        readMemoryPressureFn: async ({ platform }) => {
+          memCalledWith = platform;
+          return { totalBytes: 24 * GIB, availableBytes: 12 * GIB, usedBytes: 12 * GIB, usedRatio: 0.5, freeRatio: 0.5, source: 'memory_pressure' };
+        },
+        enableFastSeekProxies: false,
+        enableGpu: false,
+        videoEncoder: 'libx264',
+        onStage: (name, info) => stages.push({ name, info }),
+      });
+      assert.equal(memCalledWith, 'darwin');
+      const gpuStage = stages.find((s) => s.name === 'gpu_info');
+      assert.ok(gpuStage && gpuStage.info.lanes >= 3, `expected >= 3 lanes from readMemoryPressureFn, got ${gpuStage?.info?.lanes}`);
+      assert.equal(existsSync(result.reelPath), true);
+      assert.equal(path.isAbsolute(result.reelPath), true);
+    } finally {
+      process.chdir(origCwd);
       rmSync(tmp, { recursive: true, force: true });
     }
   });

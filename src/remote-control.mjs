@@ -280,9 +280,11 @@ export function scrubTelemetryText(raw, maxChars = MAX_TELEMETRY_ERROR_CHARS) {
   if (raw === null || raw === undefined) return null;
   let text = scrubDiagnosticsText(String(raw));
   if (!text) return null;
-  // Strip local home/filesystem paths (POSIX & Windows) so zero local usernames/paths leak
-  text = text.replace(/(?:\/Users\/|\/home\/|\/private\/var\/|\/tmp\/|\/var\/folders\/)[^\s"',;)]+/gi, '[PATH]');
-  text = text.replace(/[A-Za-z]:\\(?:Users|Windows|ProgramData|Temp)\\[^\s"',;)]+/gi, '[PATH]');
+  // Strip local home/filesystem paths (file:// URLs, POSIX, UNC, Windows backslash/forward-slash/escaped)
+  text = text.replace(/file:\/\/[^\s"',;)]+/gi, '[PATH]');
+  text = text.replace(/(?:\/Users\/|\/home\/|\/root\/|\/Volumes\/|\/private\/var\/|\/var\/tmp\/|\/tmp\/|\/var\/folders\/)[^\s"',;)]+/gi, '[PATH]');
+  text = text.replace(/(?<![A-Za-z0-9_])[A-Za-z]:(?:\\+|\/)[^\s"',;)]+/g, '[PATH]');
+  text = text.replace(/\\\\[^\s"',;)]+/g, '[PATH]');
   text = text.replace(/[\r\n\x00\t]+/g, ' ').replace(/\s+/g, ' ').trim();
   if (!text) return null;
   const cap = Math.max(16, Number(maxChars) || MAX_TELEMETRY_ERROR_CHARS);
@@ -331,20 +333,21 @@ export function buildRenderTelemetry({
   }
 
   const safeInt = (v) => {
-    if (v === null || v === undefined || v === '') return null;
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
     const n = Number(v);
     return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
   };
   const safeNum = (v) => {
-    if (v === null || v === undefined || v === '') return null;
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') return null;
     const n = Number(v);
     return Number.isFinite(n) && n >= 0 ? Math.round(n * 10) / 10 : null;
   };
   const safeEncoder = (typeof hwEncoder === 'string' && /^[a-z0-9_.-]{1,32}$/i.test(hwEncoder.trim()))
     ? hwEncoder.trim()
     : null;
-  const safeFailedVer = (typeof resolvedFailedVersion === 'string' && /^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?$/i.test(resolvedFailedVersion.trim()))
-    ? resolvedFailedVersion.trim()
+  const failedVerTrimmed = typeof resolvedFailedVersion === 'string' ? resolvedFailedVersion.trim() : '';
+  const safeFailedVer = (failedVerTrimmed.length > 0 && failedVerTrimmed.length <= 32 && /^v?[0-9]+\.[0-9]+\.[0-9]+(?:-[a-z0-9.-]+)?$/i.test(failedVerTrimmed))
+    ? failedVerTrimmed
     : null;
 
   return {
@@ -424,6 +427,14 @@ export function pruneWorkerCache({
   let freedBytes = 0;
   let removedCount = 0;
 
+  const normCmp = (p) => {
+    const resolved = path.resolve(p);
+    return platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const isStrictChild = (childReal, parentReal) => (
+    isPathInsideRoot(childReal, parentReal, platform)
+    && normCmp(childReal) !== normCmp(parentReal)
+  );
   const isTempDirName = (name) => typeof name === 'string' && (name.startsWith('.render_proxies-') || name.startsWith('.render_lanes-'));
 
   const tryRemoveConfinedDir = (dirPath, rootReal) => {
@@ -432,8 +443,7 @@ export function pruneWorkerCache({
     if (lst.isSymbolicLink() || !lst.isDirectory()) return;
     let real;
     try { real = realpathSync(dirPath); } catch { return; }
-    if (!isPathInsideRoot(real, homeReal, platform) || !isPathInsideRoot(real, rootReal, platform)) return;
-    if (path.resolve(real) === path.resolve(homeReal) || path.resolve(real) === path.resolve(rootReal)) return;
+    if (!isStrictChild(real, homeReal) || !isStrictChild(real, rootReal)) return;
     if (lst.mtimeMs > cutoffMs) return;
     const bytes = measureDirBytesNoFollow(real);
     try {
@@ -459,7 +469,7 @@ export function pruneWorkerCache({
     if (jobsLst && !jobsLst.isSymbolicLink() && jobsLst.isDirectory()) {
       let jobsReal = null;
       try { jobsReal = realpathSync(targetJobsDir); } catch {}
-      if (jobsReal && isPathInsideRoot(jobsReal, homeReal, platform)) {
+      if (jobsReal && isStrictChild(jobsReal, homeReal)) {
         let entries = [];
         try { entries = readdirSync(jobsReal, { withFileTypes: true }); } catch {}
         for (const ent of entries) {
@@ -471,6 +481,7 @@ export function pruneWorkerCache({
             tryRemoveConfinedDir(entryPath, jobsReal);
             continue;
           }
+          if (!isSafeJobId(ent.name)) continue;
           if (activeSet.has(ent.name)) continue;
 
           // Non-active job directory: NEVER remove if it has a valid resumable checkpoint!

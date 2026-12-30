@@ -1141,6 +1141,16 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
     }
   }
 
+  const rawDur = doc.duration_s ?? doc.duration_seconds;
+  let authoredDurationS = null;
+  if (rawDur !== null && rawDur !== undefined && rawDur !== '' && typeof rawDur !== 'boolean') {
+    const parsedDur = Number(rawDur);
+    if (Number.isFinite(parsedDur) && parsedDur >= 0.5 && parsedDur <= 3600) {
+      authoredDurationS = Math.round(parsedDur * 1000) / 1000;
+    }
+  }
+  const effectiveDurationS = authoredDurationS || durationS;
+
   const rawSfx = Array.isArray(doc.sfx) ? doc.sfx : fallback.sfx;
   const sfx = [];
   for (const item of rawSfx.slice(0, 24)) {
@@ -1148,7 +1158,7 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
     try {
       const realPath = resolveConfinedAudioFile(workDir, item.file.trim(), allowedRoots, blockedReals);
       if (!realPath) continue;
-      const atS = clampNum(item.at_s, 0, Math.max(0, durationS - 0.05), 0);
+      const atS = clampNum(item.at_s, 0, Math.max(0, effectiveDurationS - 0.05), 0);
       sfx.push({
         file: item.file.trim(),
         resolvedPath: realPath,
@@ -1160,7 +1170,12 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
     }
   }
 
-  return { version: 1, music, sfx };
+  return {
+    version: 1,
+    ...(authoredDurationS !== null ? { duration_s: authoredDurationS } : {}),
+    music,
+    sfx,
+  };
 }
 
 export const DIRECTOR_IDLE_TIMEOUT_MS = 8 * 60_000;

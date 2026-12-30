@@ -1142,6 +1142,12 @@ export async function executeJob({
             throw new WorkerInterruptedError('Worker shutdown aborted Stage 4 render before start');
           }
           let lightingReported = false;
+          let stageReportChain = Promise.resolve();
+          const enqueueStageReport = (pct, msg) => {
+            stageReportChain = stageReportChain
+              .then(() => reportBestEffort('rendering', pct, msg))
+              .catch(() => {});
+          };
           const isRealRenderer = renderFn === runLocalRender;
           if (!isRealRenderer && pauseAttempt === 0) {
             lightingReported = true;
@@ -1150,12 +1156,12 @@ export async function executeJob({
           const onRenderStage = (stageName, info = null) => {
             if (stageName === 'preparing_proxies') {
               if (pauseAttempt === 0 && !lightingReported) {
-                reportBestEffort('rendering', 64, 'Preparing video clips').catch(() => {});
+                enqueueStageReport(64, 'Preparing video clips');
               }
             } else if (stageName === 'lighting_scene') {
               if (pauseAttempt === 0 && !lightingReported) {
                 lightingReported = true;
-                reportBestEffort('rendering', 65, 'Lighting the scene').catch(() => {});
+                enqueueStageReport(65, 'Lighting the scene');
               }
             } else if (stageName === 'gpu_info' && info) {
               notifyState({

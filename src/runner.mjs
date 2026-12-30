@@ -414,15 +414,18 @@ export class WorkerRunner {
       ...(memoryPressure && Number.isFinite(memoryPressure.usedRatio)
         ? { ram_used_pct: Math.round(memoryPressure.usedRatio * 100) }
         : {}),
-      render_telemetry: buildRenderTelemetry({
-        home: this.home,
-        frame: active ? (this._activeJobs.get(active.job_id)?.frame ?? this._renderTelemetry.frame) : this._renderTelemetry.frame,
-        totalFrames: active ? (this._activeJobs.get(active.job_id)?.totalFrames ?? this._renderTelemetry.totalFrames) : this._renderTelemetry.totalFrames,
-        msPerFrame: active ? (this._activeJobs.get(active.job_id)?.msPerFrame ?? this._renderTelemetry.msPerFrame) : this._renderTelemetry.msPerFrame,
-        gpuRenderer: this._renderTelemetry.gpuRenderer,
-        hwEncoder: this._renderTelemetry.hwEncoder,
-        lastErrorSummary: this._renderTelemetry.lastErrorSummary,
-      }),
+      render_telemetry: (() => {
+        const activeEntry = active ? this._activeJobs.get(active.job_id) : null;
+        return buildRenderTelemetry({
+          home: this.home,
+          frame: activeEntry ? (activeEntry.frame ?? null) : null,
+          totalFrames: activeEntry ? (activeEntry.totalFrames ?? null) : null,
+          msPerFrame: activeEntry ? (activeEntry.msPerFrame ?? null) : null,
+          gpuRenderer: this._renderTelemetry.gpuRenderer,
+          hwEncoder: this._renderTelemetry.hwEncoder,
+          lastErrorSummary: this._renderTelemetry.lastErrorSummary,
+        });
+      })(),
     };
   }
 
@@ -961,11 +964,16 @@ export class WorkerRunner {
         }
       } else if (action === 'prune_cache') {
         const rawHours = params?.max_age_hours;
-        if (
-          rawHours !== undefined
+        const rawHoursInvalid = rawHours !== undefined
           && rawHours !== null
-          && (typeof rawHours === 'boolean' || !Number.isInteger(Number(rawHours)) || Number(rawHours) < MIN_PRUNE_MAX_AGE_HOURS || Number(rawHours) > MAX_PRUNE_MAX_AGE_HOURS)
-        ) {
+          && (
+            (typeof rawHours !== 'number' && typeof rawHours !== 'string')
+            || (typeof rawHours === 'string' && rawHours.trim() === '')
+            || !Number.isInteger(Number(rawHours))
+            || Number(rawHours) < MIN_PRUNE_MAX_AGE_HOURS
+            || Number(rawHours) > MAX_PRUNE_MAX_AGE_HOURS
+          );
+        if (rawHoursInvalid) {
           ack = { command_id: id, status: 'failed', result: { ok: false, action: 'prune_cache', error: 'invalid_max_age_hours' } };
         } else {
           const maxAgeHours = rawHours === undefined || rawHours === null ? DEFAULT_PRUNE_MAX_AGE_HOURS : Number(rawHours);
@@ -1206,7 +1214,14 @@ export class WorkerRunner {
           signal: entry.signal,
           onStateChange: (patch) => {
             if (!patch || typeof patch !== 'object') return;
-            if (typeof patch.stage === 'string') entry.stage = patch.stage;
+            if (typeof patch.stage === 'string') {
+              entry.stage = patch.stage;
+              if (patch.stage !== 'rendering') {
+                entry.frame = null;
+                entry.totalFrames = null;
+                entry.msPerFrame = null;
+              }
+            }
             if (Number.isFinite(Number(patch.progress_pct))) entry.progressPct = Number(patch.progress_pct);
             if (patch.frame !== undefined) {
               entry.frame = patch.frame;
@@ -1324,6 +1339,18 @@ export class WorkerRunner {
           }).catch(() => {});
         }
         this._activeJobs.delete(claim.job_id);
+        let anyRendering = false;
+        for (const other of this._activeJobs.values()) {
+          if (other?.stage === 'rendering' && other.frame !== undefined && other.frame !== null) {
+            anyRendering = true;
+            break;
+          }
+        }
+        if (!anyRendering) {
+          this._renderTelemetry.frame = null;
+          this._renderTelemetry.totalFrames = null;
+          this._renderTelemetry.msPerFrame = null;
+        }
         try { this.wakeLock?.release(); } catch {}
         if (this._activeJobs.size === 0) {
           this._stopLeaseHeartbeat();
