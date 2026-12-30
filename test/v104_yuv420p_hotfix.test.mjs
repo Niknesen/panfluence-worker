@@ -99,8 +99,8 @@ function mkMockClient(bundle, { onFail, onProgress } = {}) {
 describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and deterministic QualityGate backoff', () => {
   it('bumps package.json and WORKER_VERSION to 1.0.4 and exports expected constants', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.0.8');
-    assert.equal(WORKER_VERSION, '1.0.8');
+    assert.equal(pkg.version, '1.0.9');
+    assert.equal(WORKER_VERSION, '1.0.9');
     assert.equal(Object.isFrozen(ACCEPTED_OUTPUT_PIX_FMTS), true);
     assert.deepEqual([...ACCEPTED_OUTPUT_PIX_FMTS], ['yuv420p', 'yuvj420p']);
     assert.equal(DEFAULT_QUALITY_GATE_BACKOFF_MS, 60_000);

@@ -1,10 +1,22 @@
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './checkpoint.mjs';
-import { detectCommand, spawnTool } from './platform.mjs';
+import { detectCommand, spawnTool, terminateProcessTree, WorkerInterruptedError } from './platform.mjs';
 import { computeFfmpegThreads } from './resources.mjs';
 
-function runToolCapture(cmdPath, args, { cwd, timeoutMs = 90_000, platform = process.platform, polite = true } = {}) {
+function isInterruptErr(err, signal = null) {
+  return Boolean(
+    signal?.aborted
+    || err instanceof WorkerInterruptedError
+    || err?.interrupted
+    || err?.name === 'AbortError'
+  );
+}
+
+function runToolCapture(cmdPath, args, { cwd, timeoutMs = 90_000, platform = process.platform, polite = true, signal = null } = {}) {
+  if (signal?.aborted) {
+    return Promise.reject(new WorkerInterruptedError(`${path.basename(cmdPath)} aborted by worker shutdown`));
+  }
   return new Promise((resolve, reject) => {
     const child = spawnTool(cmdPath, args, {
       cwd,
@@ -14,21 +26,40 @@ function runToolCapture(cmdPath, args, { cwd, timeoutMs = 90_000, platform = pro
     });
     let stdout = '';
     let stderr = '';
-    let timedOut = false;
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = signal ? () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      terminateProcessTree(child, { platform });
+      reject(new WorkerInterruptedError(`${path.basename(cmdPath)} aborted by worker shutdown`));
+    } : null;
+    if (signal && onAbort) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     const timer = setTimeout(() => {
-      timedOut = true;
-      try { child.kill('SIGTERM'); } catch {}
+      if (settled) return;
+      settled = true;
+      cleanup();
+      terminateProcessTree(child, { platform });
       reject(new Error(`${path.basename(cmdPath)} timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     child.stdout?.on('data', (d) => { stdout += d.toString(); });
     child.stderr?.on('data', (d) => { stderr += d.toString(); });
     child.on('error', (err) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(err);
     });
     child.on('close', (code) => {
-      clearTimeout(timer);
-      if (timedOut) return;
+      if (settled) return;
+      settled = true;
+      cleanup();
       resolve({ code: code ?? 1, stdout, stderr });
     });
   });
@@ -70,9 +101,13 @@ export async function probeMedia(filePath, {
   ffmpegPath = null,
   ffprobePath = null,
   platform = process.platform,
+  signal = null,
 } = {}) {
   if (!filePath || !existsSync(filePath)) {
     throw new Error(`Cannot probe missing media file: ${filePath}`);
+  }
+  if (signal?.aborted) {
+    throw new WorkerInterruptedError('Media probe aborted by worker shutdown');
   }
   const probeBin = ffprobePath || await findFfprobePath({ ffmpegPath, platform });
   if (probeBin) {
@@ -80,7 +115,7 @@ export async function probeMedia(filePath, {
       const res = await runToolCapture(
         probeBin,
         ['-v', 'error', '-print_format', 'json', '-show_format', '-show_streams', filePath],
-        { timeoutMs: 30_000, platform, polite: true },
+        { timeoutMs: 30_000, platform, polite: true, signal },
       );
       if (res.code === 0 && res.stdout.trim()) {
         const doc = JSON.parse(res.stdout);
@@ -105,7 +140,8 @@ export async function probeMedia(filePath, {
           hasAudio: Boolean(aStream),
         };
       }
-    } catch {
+    } catch (err) {
+      if (isInterruptErr(err, signal)) throw err;
       // fall through to ffmpeg -i parsing
     }
   }
@@ -117,6 +153,7 @@ export async function probeMedia(filePath, {
     timeoutMs: 30_000,
     platform,
     polite: true,
+    signal,
   });
   const text = `${res.stderr}\n${res.stdout}`;
   const durMatch = text.match(/Duration:\s*(\d+:\d+:\d+(?:\.\d+)?)/i);
@@ -161,9 +198,13 @@ export async function detectSpeechSegments(audioPath, {
   noiseDb = -32,
   minSilenceS = 0.12,
   platform = process.platform,
+  signal = null,
 } = {}) {
   if (!ffmpegPath || !audioPath || !existsSync(audioPath) || durationS <= 0) {
     return durationS > 0 ? [{ start: 0, end: durationS }] : [];
+  }
+  if (signal?.aborted) {
+    throw new WorkerInterruptedError('Speech detection aborted by worker shutdown');
   }
   try {
     const res = await runToolCapture(
@@ -175,7 +216,7 @@ export async function detectSpeechSegments(audioPath, {
         '-f', 'null',
         '-',
       ],
-      { timeoutMs: 45_000, platform, polite: true },
+      { timeoutMs: 45_000, platform, polite: true, signal },
     );
     const silences = [];
     let openStart = null;
@@ -211,7 +252,8 @@ export async function detectSpeechSegments(audioPath, {
       speech.push({ start: round3(cursor), end: round3(durationS) });
     }
     return speech.length > 0 ? speech : [{ start: 0, end: durationS }];
-  } catch {
+  } catch (err) {
+    if (isInterruptErr(err, signal)) throw err;
     return [{ start: 0, end: durationS }];
   }
 }
@@ -379,8 +421,12 @@ export async function tryLocalWhisper({
   language = null,
   workDir,
   platform = process.platform,
+  signal = null,
   log = () => {},
 } = {}) {
+  if (signal?.aborted) {
+    throw new WorkerInterruptedError('Local Whisper aborted by worker shutdown');
+  }
   if (!audioPath || !existsSync(audioPath)) return null;
   const whisperBin = await detectCommand('whisper', { platform });
   if (!whisperBin) return null;
@@ -403,6 +449,7 @@ export async function tryLocalWhisper({
       timeoutMs: 120_000,
       platform,
       polite: true,
+      signal,
     });
     if (res.code !== 0) return null;
     const stem = path.basename(audioPath, path.extname(audioPath));
@@ -425,7 +472,8 @@ export async function tryLocalWhisper({
       text: String(parsed.text || '').trim() || words.map((w) => w.word).join(' '),
       words,
     };
-  } catch {
+  } catch (err) {
+    if (isInterruptErr(err, signal)) throw err;
     return null;
   } finally {
     try { rmSync(outDir, { recursive: true, force: true }); } catch {}
@@ -443,9 +491,13 @@ export async function buildWordsManifest({
   workDir,
   runtime = null,
   platform = process.platform,
+  signal = null,
   tryWhisperFn = tryLocalWhisper,
   log = () => {},
 } = {}) {
+  if (signal?.aborted) {
+    throw new WorkerInterruptedError('Word timing alignment aborted by worker shutdown');
+  }
   mkdirSync(workDir, { recursive: true });
   const ffmpegPath = runtime?.ffmpegPath || null;
 
@@ -455,9 +507,10 @@ export async function buildWordsManifest({
     : ((sourceVideoPath && existsSync(sourceVideoPath)) ? sourceVideoPath : null);
   if (probeTarget && ffmpegPath) {
     try {
-      const probed = await probeMedia(probeTarget, { ffmpegPath, platform });
+      const probed = await probeMedia(probeTarget, { ffmpegPath, platform, signal });
       if (probed.durationS > 0.2) durationS = probed.durationS;
     } catch (err) {
+      if (isInterruptErr(err, signal)) throw err;
       log(`Media duration probe warning: ${err?.message || String(err)}`);
     }
   }
@@ -477,7 +530,7 @@ export async function buildWordsManifest({
   }
 
   if (!aligned && audioPath && existsSync(audioPath) && typeof tryWhisperFn === 'function') {
-    const asr = await tryWhisperFn({ audioPath, language, workDir, platform, log });
+    const asr = await tryWhisperFn({ audioPath, language, workDir, platform, signal, log });
     if (asr && Array.isArray(asr.words) && asr.words.length > 0) {
       const norm = normalizeTimedWords(asr.words, durationS);
       if (norm.length > 0) {
@@ -493,7 +546,7 @@ export async function buildWordsManifest({
 
   if (!aligned) {
     const speechSegments = (audioPath && existsSync(audioPath) && ffmpegPath)
-      ? await detectSpeechSegments(audioPath, { ffmpegPath, durationS, platform })
+      ? await detectSpeechSegments(audioPath, { ffmpegPath, durationS, platform, signal })
       : [{ start: 0.08, end: Math.max(0.25, durationS - 0.08) }];
     aligned = alignWordsToSpeech({
       text: finalText,
@@ -522,14 +575,19 @@ export async function extractSourceContactSheet(videoPath, outPath, {
   ffmpegPath,
   durationS = 0,
   platform = process.platform,
+  signal = null,
 } = {}) {
+  if (signal?.aborted) {
+    throw new WorkerInterruptedError('Contact sheet extraction aborted by worker shutdown');
+  }
   if (!ffmpegPath || !videoPath || !existsSync(videoPath)) return null;
   let dur = Number(durationS) || 0;
   if (dur <= 0) {
     try {
-      const info = await probeMedia(videoPath, { ffmpegPath, platform });
+      const info = await probeMedia(videoPath, { ffmpegPath, platform, signal });
       dur = info.durationS;
-    } catch {
+    } catch (err) {
+      if (isInterruptErr(err, signal)) throw err;
       dur = 0;
     }
   }
@@ -548,7 +606,7 @@ export async function extractSourceContactSheet(videoPath, outPath, {
       '-threads', threads,
       outPath,
     ],
-    { timeoutMs: 60_000, platform, polite: true },
+    { timeoutMs: 60_000, platform, polite: true, signal },
   );
   if (res.code === 0 && existsSync(outPath)) {
     return outPath;

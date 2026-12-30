@@ -588,6 +588,123 @@ export class RenderSemaphore {
 }
 
 /**
+ * 1-at-a-time FIFO async mutex for Stage 2 voice synthesis & local Whisper alignment.
+ * Prevents concurrent Kokoro-82M / Whisper ONNX sessions from colliding or spiking RAM
+ * while keeping WorkerRunner lease heartbeats active and aborting waits immediately on stop().
+ */
+export class VoiceMutex {
+  constructor({ log = () => {} } = {}) {
+    this.log = log;
+    this._activeCount = 0;
+    this._queue = [];
+    this._destroyed = false;
+  }
+
+  get activeCount() {
+    return this._activeCount;
+  }
+
+  get queueLength() {
+    return this._queue.length;
+  }
+
+  _makeAbortError(createAbortError, msg = 'Stage 2 voice wait aborted by worker shutdown') {
+    if (typeof createAbortError === 'function') {
+      return createAbortError(msg);
+    }
+    const err = new Error(msg);
+    err.name = 'WorkerInterruptedError';
+    err.interrupted = true;
+    return err;
+  }
+
+  _rejectWaiter(waiter, msg = 'Stage 2 voice wait aborted by worker shutdown') {
+    if (waiter.settled) return;
+    waiter.settled = true;
+    if (waiter.signal && waiter.onAbort) {
+      waiter.signal.removeEventListener('abort', waiter.onAbort);
+    }
+    waiter.reject(this._makeAbortError(waiter.createAbortError, msg));
+  }
+
+  _makeRelease() {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this._activeCount = Math.max(0, this._activeCount - 1);
+      this._drain();
+    };
+  }
+
+  _drain() {
+    while (this._activeCount === 0 && this._queue.length > 0) {
+      const next = this._queue.shift();
+      if (next.settled || next.signal?.aborted || this._destroyed) {
+        if (!next.settled) this._rejectWaiter(next);
+        continue;
+      }
+      next.settled = true;
+      if (next.signal && next.onAbort) {
+        next.signal.removeEventListener('abort', next.onAbort);
+      }
+      this._activeCount = 1;
+      next.resolve(this._makeRelease());
+      break;
+    }
+  }
+
+  acquire({ jobId = '', signal = null, onWait = null, createAbortError = null } = {}) {
+    if (this._destroyed || signal?.aborted) {
+      return Promise.reject(this._makeAbortError(createAbortError));
+    }
+    if (this._activeCount === 0 && this._queue.length === 0) {
+      this._activeCount = 1;
+      return Promise.resolve(this._makeRelease());
+    }
+    return new Promise((resolve, reject) => {
+      const waiter = {
+        jobId,
+        resolve,
+        reject,
+        signal,
+        createAbortError,
+        settled: false,
+        onAbort: null,
+      };
+      if (signal) {
+        waiter.onAbort = () => {
+          const idx = this._queue.indexOf(waiter);
+          if (idx !== -1) this._queue.splice(idx, 1);
+          this._rejectWaiter(waiter);
+        };
+        signal.addEventListener('abort', waiter.onAbort, { once: true });
+      }
+      this._queue.push(waiter);
+      if (typeof onWait === 'function') {
+        try {
+          onWait({
+            reason: 'voice_busy',
+            activeCount: this._activeCount,
+            queueLength: this._queue.length,
+          });
+        } catch {
+          // non-fatal waiter callback
+        }
+      }
+    });
+  }
+
+  destroy() {
+    this._destroyed = true;
+    while (this._queue.length > 0) {
+      const waiter = this._queue.shift();
+      this._rejectWaiter(waiter);
+    }
+  }
+}
+
+/**
  * Set polite background CPU priority on a spawned child process:
  *  - Windows: PRIORITY_BELOW_NORMAL (10)
  *  - macOS/Linux: nice +10

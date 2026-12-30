@@ -1,14 +1,28 @@
+import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, rmSync, writeFileSync , statSync, copyFileSync} from 'node:fs';
+import { existsSync, mkdirSync, rmSync, writeFileSync, statSync, copyFileSync } from 'node:fs';
 import https from 'node:https';
+import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { modelsDir, panfluenceHome, runtimeDir, spawnTool } from './platform.mjs';
-import { computeFfmpegThreads } from './resources.mjs';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  modelsDir,
+  panfluenceHome,
+  runtimeDir,
+  spawnTool,
+  terminateProcessTree,
+  WorkerInterruptedError,
+} from './platform.mjs';
+import { applyPolitePriority, computeFfmpegThreads } from './resources.mjs';
 import { probeMedia } from './transcribe.mjs';
 
 export const KOKORO_MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
 export const KOKORO_DEFAULT_DTYPE = 'q8';
+export const DEFAULT_KOKORO_TIMEOUT_MS = 180_000;
+export const DEFAULT_VOICE_WORKER_SCRIPT = fileURLToPath(new URL('./voice-worker.mjs', import.meta.url));
+const VOICE_WORKER_LOG_PREFIX = '__PF_VOICE_LOG__:';
+const VOICE_WORKER_RESULT_PREFIX = '__PF_VOICE_RESULT__:';
+const VOICE_WORKER_ERROR_PREFIX = '__PF_VOICE_ERROR__:';
 
 export const DEFAULT_KOKORO_VOICE = 'am_michael';
 export const DEFAULT_KOKORO_FEMALE_VOICE = 'af_heart';
@@ -139,6 +153,16 @@ const _CS64_ADJUSTMENT0 = 0xf2f90b1a;
 const _CS64_ADJUSTMENT1 = 0x0b1a0000;
 
 const _kokoroInstanceCache = new Map();
+const _kokoroLoadPromises = new Map();
+
+function isInterruptError(err, signal = null) {
+  return Boolean(
+    signal?.aborted
+    || err instanceof WorkerInterruptedError
+    || err?.interrupted
+    || err?.name === 'AbortError'
+  );
+}
 
 export function normalizeLanguage(language) {
   const raw = String(language || '').trim().toLowerCase();
@@ -740,12 +764,14 @@ async function configureTransformersCacheDir(cacheDir, rtDir) {
 
 export function clearKokoroCache() {
   _kokoroInstanceCache.clear();
+  _kokoroLoadPromises.clear();
 }
 
 /**
- * Primary zero-cost local CPU TTS via Kokoro-82M quantized ONNX (cached once in ~/.panfluence/models/).
+ * In-process Kokoro-82M quantized ONNX synthesis (runs inside isolated src/voice-worker.mjs child
+ * process in production, or directly in unit tests injecting a mock loadKokoroFn).
  */
-export async function synthesizeWithKokoro({
+export async function synthesizeWithKokoroInProcess({
   text,
   outPath,
   voice = DEFAULT_KOKORO_VOICE,
@@ -768,14 +794,28 @@ export async function synthesizeWithKokoro({
   const cacheKey = `${cacheDir}::${modelId}::${dtype}`;
   let tts = _kokoroInstanceCache.get(cacheKey);
   if (!tts) {
-    const mod = await loadKokoroFn({ home, rtDir });
-    const KokoroTTS = mod?.KokoroTTS || mod?.default?.KokoroTTS;
-    if (!KokoroTTS || typeof KokoroTTS.from_pretrained !== 'function') {
-      throw new Error('kokoro-js module does not export KokoroTTS.from_pretrained');
+    let pending = _kokoroLoadPromises.get(cacheKey);
+    if (!pending) {
+      pending = (async () => {
+        const mod = await loadKokoroFn({ home, rtDir });
+        const KokoroTTS = mod?.KokoroTTS || mod?.default?.KokoroTTS;
+        if (!KokoroTTS || typeof KokoroTTS.from_pretrained !== 'function') {
+          throw new Error('kokoro-js module does not export KokoroTTS.from_pretrained');
+        }
+        log(`Loading Kokoro-82M (${dtype}, CPU) into ${cacheDir}...`);
+        const loaded = await KokoroTTS.from_pretrained(modelId, { dtype, device: 'cpu' });
+        // Keep peak RAM bounded to at most 1 cached Kokoro model instance.
+        if (_kokoroInstanceCache.size >= 1 && !_kokoroInstanceCache.has(cacheKey)) {
+          _kokoroInstanceCache.clear();
+        }
+        _kokoroInstanceCache.set(cacheKey, loaded);
+        return loaded;
+      })().finally(() => {
+        _kokoroLoadPromises.delete(cacheKey);
+      });
+      _kokoroLoadPromises.set(cacheKey, pending);
     }
-    log(`Loading Kokoro-82M (${dtype}, CPU) into ${cacheDir}...`);
-    tts = await KokoroTTS.from_pretrained(modelId, { dtype, device: 'cpu' });
-    _kokoroInstanceCache.set(cacheKey, tts);
+    tts = await pending;
   }
 
   const audio = await tts.generate(cleanText, { voice: voiceId });
@@ -795,6 +835,220 @@ export async function synthesizeWithKokoro({
     modelId,
     cacheDir,
   };
+}
+
+/**
+ * Out-of-process isolated Kokoro-82M synthesis via src/voice-worker.mjs.
+ * Keeps ONNX Runtime C++ threads & native crashes completely outside the main worker event loop,
+ * guarantees <=30s lease heartbeats keep firing, releases 100% of ONNX RAM on child exit,
+ * and terminates cleanly on timeout or AbortSignal (stop()).
+ */
+export async function synthesizeWithKokoroSubprocess({
+  text,
+  outPath,
+  voice = DEFAULT_KOKORO_VOICE,
+  home = panfluenceHome(),
+  rtDir = runtimeDir(home),
+  cacheDir = modelsDir(home),
+  modelId = KOKORO_MODEL_ID,
+  dtype = KOKORO_DEFAULT_DTYPE,
+  timeoutMs = DEFAULT_KOKORO_TIMEOUT_MS,
+  signal = null,
+  platform = process.platform,
+  workerScript = DEFAULT_VOICE_WORKER_SCRIPT,
+  nodePath = process.execPath,
+  log = () => {},
+}) {
+  const cleanText = String(text || '').trim();
+  if (!cleanText) throw new Error('Kokoro TTS requires non-empty text');
+  if (signal?.aborted) {
+    throw new WorkerInterruptedError('Kokoro-82M voice synthesis aborted by worker shutdown');
+  }
+  const voiceId = resolveKokoroVoice(voice);
+  mkdirSync(cacheDir, { recursive: true });
+  mkdirSync(path.dirname(outPath), { recursive: true });
+  try { rmSync(outPath, { force: true }); } catch {}
+
+  const childEnv = { ...process.env };
+  delete childEnv.PANFLUENCE_WORKER_TOKEN;
+  delete childEnv.PANFLUENCE_TOKEN;
+  childEnv.HF_HOME = cacheDir;
+  childEnv.TRANSFORMERS_CACHE = cacheDir;
+  if (!childEnv.OMP_NUM_THREADS) {
+    const cpus = os.cpus()?.length || 4;
+    childEnv.OMP_NUM_THREADS = String(Math.min(4, Math.max(1, Math.floor(cpus / 2))));
+  }
+
+  const payload = {
+    op: 'kokoro',
+    text: cleanText,
+    outPath,
+    voice: voiceId,
+    home,
+    rtDir,
+    cacheDir,
+    modelId,
+    dtype,
+  };
+
+  return await new Promise((resolve, reject) => {
+    const child = spawn(nodePath, [workerScript], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: childEnv,
+    });
+    if (child.pid) {
+      applyPolitePriority(child.pid, { platform });
+    }
+
+    let settled = false;
+    let abortedOrTimedOut = false;
+    let stdoutLineBuf = '';
+    let stderrTail = '';
+    let parsedResult = null;
+    let parsedError = null;
+
+    const cleanupPartialOut = () => {
+      try { rmSync(outPath, { force: true }); } catch {}
+    };
+
+    const cleanupListeners = () => {
+      clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    };
+
+    const handleStdoutLine = (rawLine) => {
+      const line = rawLine.replace(/\r$/, '');
+      if (!line) return;
+      if (line.startsWith(VOICE_WORKER_LOG_PREFIX)) {
+        try {
+          const msg = JSON.parse(line.slice(VOICE_WORKER_LOG_PREFIX.length));
+          log(String(msg));
+        } catch {}
+        return;
+      }
+      if (line.startsWith(VOICE_WORKER_RESULT_PREFIX)) {
+        try {
+          parsedResult = JSON.parse(line.slice(VOICE_WORKER_RESULT_PREFIX.length));
+        } catch {}
+        return;
+      }
+      if (line.startsWith(VOICE_WORKER_ERROR_PREFIX)) {
+        try {
+          parsedError = JSON.parse(line.slice(VOICE_WORKER_ERROR_PREFIX.length));
+        } catch {}
+      }
+    };
+
+    const onAbort = signal ? () => {
+      if (settled) return;
+      settled = true;
+      abortedOrTimedOut = true;
+      cleanupListeners();
+      terminateProcessTree(child, { platform });
+      cleanupPartialOut();
+      reject(new WorkerInterruptedError('Kokoro-82M voice synthesis aborted by worker shutdown'));
+    } : null;
+
+    if (signal && onAbort) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+
+    const safeTimeoutMs = Math.max(50, Number(timeoutMs) || DEFAULT_KOKORO_TIMEOUT_MS);
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      abortedOrTimedOut = true;
+      cleanupListeners();
+      terminateProcessTree(child, { platform });
+      cleanupPartialOut();
+      reject(new Error(`Kokoro-82M voice subprocess timed out after ${safeTimeoutMs}ms`));
+    }, safeTimeoutMs);
+
+    child.stdout?.on('data', (chunk) => {
+      stdoutLineBuf += chunk.toString('utf8');
+      let nlIdx;
+      while ((nlIdx = stdoutLineBuf.indexOf('\n')) !== -1) {
+        const line = stdoutLineBuf.slice(0, nlIdx);
+        stdoutLineBuf = stdoutLineBuf.slice(nlIdx + 1);
+        handleStdoutLine(line);
+      }
+    });
+
+    child.stderr?.on('data', (chunk) => {
+      stderrTail += chunk.toString('utf8');
+      if (stderrTail.length > 4096) {
+        stderrTail = stderrTail.slice(-4096);
+      }
+    });
+
+    child.on('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanupListeners();
+      cleanupPartialOut();
+      reject(new Error(`Kokoro-82M voice subprocess failed to start: ${err.message}`));
+    });
+
+    child.on('close', (code, sig) => {
+      if (stdoutLineBuf.trim()) {
+        handleStdoutLine(stdoutLineBuf);
+        stdoutLineBuf = '';
+      }
+      cleanupListeners();
+      if (abortedOrTimedOut) {
+        cleanupPartialOut();
+      }
+      if (settled) return;
+      settled = true;
+
+      if (code === 0 && parsedResult && existsSync(outPath) && statSync(outPath).size > 44) {
+        resolve({
+          engine: 'kokoro',
+          voiceId: parsedResult.voiceId || voiceId,
+          language: parsedResult.language || 'en',
+          audioPath: outPath,
+          modelId: parsedResult.modelId || modelId,
+          cacheDir: parsedResult.cacheDir || cacheDir,
+        });
+        return;
+      }
+
+      cleanupPartialOut();
+      const errSnippet = stderrTail.trim().slice(-300);
+      if (parsedError?.message) {
+        reject(new Error(`Kokoro-82M subprocess error: ${parsedError.message}`));
+      } else if (sig) {
+        reject(new Error(`Kokoro-82M subprocess crashed with signal ${sig}${errSnippet ? `: ${errSnippet}` : ''}`));
+      } else if (code !== 0) {
+        reject(new Error(`Kokoro-82M subprocess exited with code ${code}${errSnippet ? `: ${errSnippet}` : ''}`));
+      } else {
+        reject(new Error('Kokoro-82M subprocess produced missing or empty WAV output'));
+      }
+    });
+
+    child.stdin?.on('error', () => {
+      // ignore EPIPE if child crashed before reading stdin
+    });
+    try {
+      child.stdin?.end(JSON.stringify(payload));
+    } catch {
+      // close/error handler will settle
+    }
+  });
+}
+
+/**
+ * Primary zero-cost local CPU TTS via Kokoro-82M quantized ONNX (cached once in ~/.panfluence/models/).
+ * Runs out-of-process in src/voice-worker.mjs by default so ONNX native threads can never stall
+ * heartbeats or crash the parent worker daemon. Direct in-process execution is used only when a
+ * caller explicitly injects loadKokoroFn or sets inProcess: true.
+ */
+export async function synthesizeWithKokoro(opts = {}) {
+  if (typeof opts.loadKokoroFn === 'function' || opts.inProcess === true) {
+    return await synthesizeWithKokoroInProcess(opts);
+  }
+  return await synthesizeWithKokoroSubprocess(opts);
 }
 
 function _formatEdgeVoiceName(shortVoice) {
@@ -823,7 +1077,10 @@ function buildEdgeSsml({ text, voice, rate = '+0%', pitch = '+0Hz' }) {
   );
 }
 
-function runFfmpeg(ffmpegPath, args, { cwd, platform = process.platform, timeoutMs = 120_000 } = {}) {
+function runFfmpeg(ffmpegPath, args, { cwd, platform = process.platform, timeoutMs = 120_000, signal = null } = {}) {
+  if (signal?.aborted) {
+    return Promise.reject(new WorkerInterruptedError('ffmpeg aborted by worker shutdown'));
+  }
   const fullArgs = args.includes('-threads') || args.length === 0
     ? args
     : [...args.slice(0, -1), '-threads', String(computeFfmpegThreads()), args[args.length - 1]];
@@ -835,17 +1092,39 @@ function runFfmpeg(ffmpegPath, args, { cwd, platform = process.platform, timeout
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stderr = '';
+    let settled = false;
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    };
+    const onAbort = signal ? () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      terminateProcessTree(child, { platform });
+      reject(new WorkerInterruptedError('ffmpeg aborted by worker shutdown'));
+    } : null;
+    if (signal && onAbort) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
     const timer = setTimeout(() => {
-      try { child.kill('SIGTERM'); } catch {}
+      if (settled) return;
+      settled = true;
+      cleanup();
+      terminateProcessTree(child, { platform });
       reject(new Error(`ffmpeg timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     child.stderr?.on('data', (d) => { stderr += d.toString(); });
     child.on('error', (err) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      cleanup();
       reject(err);
     });
     child.on('close', (code) => {
-      clearTimeout(timer);
+      if (settled) return;
+      settled = true;
+      cleanup();
       if (code === 0) resolve({ stderr });
       else reject(new Error(`ffmpeg exited ${code}: ${stderr.slice(0, 300)}`));
     });
@@ -893,7 +1172,11 @@ async function _streamEdgeAudio({
   WebSocketCtor,
   timeoutMs,
   effectiveNowMs,
+  signal = null,
 }) {
+  if (signal?.aborted) {
+    throw new WorkerInterruptedError('Edge-TTS synthesis aborted by worker shutdown');
+  }
   const reqId = randomUUID().replace(/-/g, '');
   const secMsGec = computeSecMsGec(effectiveNowMs);
   const wsUrl = (
@@ -916,10 +1199,18 @@ async function _streamEdgeAudio({
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (signal && onAbort) signal.removeEventListener('abort', onAbort);
       try { ws.close(); } catch {}
       if (err) reject(err);
       else resolve();
     };
+
+    const onAbort = signal ? () => {
+      done(new WorkerInterruptedError('Edge-TTS synthesis aborted by worker shutdown'));
+    } : null;
+    if (signal && onAbort) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     const timer = setTimeout(() => {
       done(new Error(`Edge-TTS timed out after ${timeoutMs}ms`));
@@ -1030,9 +1321,13 @@ export async function synthesizeWithEdgeTts({
   WebSocketCtor = null,
   timeoutMs = 45_000,
   nowMs = Date.now(),
+  signal = null,
 }) {
   const cleanText = String(text || '').trim();
   if (!cleanText) throw new Error('Edge-TTS requires non-empty text');
+  if (signal?.aborted) {
+    throw new WorkerInterruptedError('Edge-TTS synthesis aborted by worker shutdown');
+  }
   let voiceId = resolveEdgeVoice(voice, language);
   const normLang = normalizeLanguage(language);
 
@@ -1046,8 +1341,10 @@ export async function synthesizeWithEdgeTts({
         WebSocketCtor,
         timeoutMs,
         effectiveNowMs: nowMs,
+        signal,
       });
     } catch (err) {
+      if (isInterruptError(err, signal)) throw err;
       // Handle Edge-TTS 403 clock skew once using server Date header (same recovery as edge-tts DRM).
       const serverDate = err?.headers?.date || err?.headers?.Date;
       const parsedServerMs = serverDate ? Date.parse(serverDate) : NaN;
@@ -1060,6 +1357,7 @@ export async function synthesizeWithEdgeTts({
           WebSocketCtor,
           timeoutMs,
           effectiveNowMs: parsedServerMs,
+          signal,
         });
       }
       throw err;
@@ -1070,9 +1368,13 @@ export async function synthesizeWithEdgeTts({
     try {
       return await attemptOnce(vId);
     } catch (err) {
+      if (isInterruptError(err, signal)) throw err;
       if (_TRANSIENT_EDGE_ERR_RE.test(String(err?.message || ''))) {
         if (!WebSocketCtor) {
           await new Promise((r) => setTimeout(r, 250));
+        }
+        if (signal?.aborted) {
+          throw new WorkerInterruptedError('Edge-TTS synthesis aborted by worker shutdown');
         }
         return await attemptOnce(vId);
       }
@@ -1084,6 +1386,7 @@ export async function synthesizeWithEdgeTts({
   try {
     streamed = await attempt(voiceId);
   } catch (err) {
+    if (isInterruptError(err, signal)) throw err;
     const altVoice = _EDGE_VOICE_FALLBACKS[voiceId] || (!voice ? _EDGE_FALLBACK_VOICES[normLang] : null);
     if (altVoice && altVoice !== voiceId) {
       voiceId = altVoice;
@@ -1106,7 +1409,7 @@ export async function synthesizeWithEdgeTts({
     const tmpMp3 = `${outPath}.edge.mp3`;
     writeFileSync(tmpMp3, mp3Buf);
     try {
-      await runFfmpeg(ffmpegPath, ['-y', '-i', tmpMp3, '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', outPath], { platform });
+      await runFfmpeg(ffmpegPath, ['-y', '-i', tmpMp3, '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', outPath], { platform, signal });
     } finally {
       try { rmSync(tmpMp3, { force: true }); } catch {}
     }
@@ -1137,7 +1440,11 @@ export async function extractEditModeAudio({
   outPath,
   ffmpegPath,
   platform = process.platform,
+  signal = null,
 }) {
+  if (signal?.aborted) {
+    throw new WorkerInterruptedError('Edit mode audio extraction aborted by worker shutdown');
+  }
   if (!sourcePath || !existsSync(sourcePath)) {
     throw new Error('Edit mode requires an existing recorded source file');
   }
@@ -1145,7 +1452,7 @@ export async function extractEditModeAudio({
     throw new Error('Edit mode audio extraction requires local ffmpeg');
   }
   try {
-    const probed = await probeMedia(sourcePath, { ffmpegPath, platform });
+    const probed = await probeMedia(sourcePath, { ffmpegPath, platform, signal });
     if (!probed.hasAudio) {
       return {
         engine: 'edit_mode_silent',
@@ -1155,14 +1462,15 @@ export async function extractEditModeAudio({
         durationS: probed.durationS || 0,
       };
     }
-  } catch {
+  } catch (err) {
+    if (isInterruptError(err, signal)) throw err;
     // proceed to ffmpeg extraction if probe failed unexpectedly
   }
   mkdirSync(path.dirname(outPath), { recursive: true });
   await runFfmpeg(
     ffmpegPath,
     ['-y', '-i', sourcePath, '-vn', '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', outPath],
-    { platform },
+    { platform, signal },
   );
   return {
     engine: 'edit_mode',
@@ -1210,6 +1518,7 @@ export async function prepareVoiceTrack({
   runtime = {},
   dryRun = false,
   platform = process.platform,
+  signal = null,
   kokoroFn = synthesizeWithKokoro,
   edgeTtsFn = synthesizeWithEdgeTts,
   extractAudioFn = extractEditModeAudio,
@@ -1320,6 +1629,7 @@ export async function prepareVoiceTrack({
       outPath: outWav,
       ffmpegPath: runtime.ffmpegPath,
       platform,
+      signal,
     });
   }
 
@@ -1337,9 +1647,14 @@ export async function prepareVoiceTrack({
         home: runtime.home || panfluenceHome(),
         rtDir: runtime.runtimeDir || runtimeDir(runtime.home || panfluenceHome()),
         cacheDir: runtime.modelsDir || modelsDir(runtime.home || panfluenceHome()),
+        signal,
+        platform,
         log,
       });
     } catch (err) {
+      if (isInterruptError(err, signal)) {
+        throw err;
+      }
       log(`Kokoro-82M unavailable (${err.message}); falling back automatically to Edge-TTS (${choice.fallbackVoiceId})...`);
       const res = await edgeTtsFn({
         text: scriptText,
@@ -1348,6 +1663,7 @@ export async function prepareVoiceTrack({
         language: choice.language,
         ffmpegPath: runtime.ffmpegPath,
         platform,
+        signal,
       });
       return { ...res, fallbackFrom: 'kokoro' };
     }
@@ -1361,5 +1677,6 @@ export async function prepareVoiceTrack({
     language: choice.language,
     ffmpegPath: runtime.ffmpegPath,
     platform,
+    signal,
   });
 }

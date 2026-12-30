@@ -673,6 +673,7 @@ export async function executeJob({
   hostInfo,
   dryRun = false,
   ffmpegThreads = computeFfmpegThreads(hostInfo?.cpu_count),
+  voiceMutex = null,
   renderSemaphore = null,
   authorFn = runLocalAuthoring,
   voiceFn = prepareVoiceTrack,
@@ -832,52 +833,81 @@ export async function executeJob({
         sourceContactPath = voiceResult?.sourceContactPath || null;
         log(`Resuming job ${jobId}: skipping completed stage 'voice' (checksum verified)`);
       } else {
-        if (pauseAttempt === 0) await reportBestEffort('voice', 20, 'Voice in the booth');
-        const sourceAsset = downloadedAssets.find((a) => a.kind === 'source' && a.localPath && existsSync(a.localPath));
-        const serverVoiceAsset = downloadedAssets.find((a) => a.kind === 'server_voice' && a.localPath && existsSync(a.localPath));
-        voiceResult = await voiceFn({
-          brief: bundle.brief || {},
-          template: bundle.template || null,
-          defaultVoice: bundle.default_voice || bundle.brief?.default_voice || null,
-          gender: bundle.default_gender || bundle.inferred_gender || bundle.brief?.default_gender || bundle.brief?.inferred_gender || null,
-          serverVoicePath: serverVoiceAsset ? serverVoiceAsset.localPath : null,
-          voiceAudioUrl: bundle.voice_audio_url || null,
-          wordsManifest: bundle.words_manifest || null,
-          downloadVoiceFn: bundle.voice_audio_url && client && typeof client.downloadFile === 'function'
-            ? (url, dest) => client.downloadFile(url, dest, { leaseToken })
-            : null,
-          sourceAudioPath: sourceAsset ? sourceAsset.localPath : null,
-          workDir,
-          runtime,
-          dryRun,
-          log,
-        });
+        let releaseVoiceSlot = null;
+        if (voiceMutex) {
+          releaseVoiceSlot = await voiceMutex.acquire({
+            jobId,
+            signal,
+            createAbortError: (msg) => new WorkerInterruptedError(msg),
+            onWait: (info) => {
+              log(`Job ${jobId} waiting for Stage 2 voice slot (active=${info.activeCount}/1, queued=${info.queueLength}).`);
+              if (pauseAttempt === 0) {
+                reportBestEffort('voice', 18, 'Waiting for voice booth').catch(() => {});
+              }
+            },
+          });
+        }
+        let wordsRes = null;
+        try {
+          if (signal?.aborted) {
+            throw new WorkerInterruptedError('Worker shutdown aborted Stage 2 voice before start');
+          }
+          if (pauseAttempt === 0) await reportBestEffort('voice', 20, 'Voice in the booth');
+          const sourceAsset = downloadedAssets.find((a) => a.kind === 'source' && a.localPath && existsSync(a.localPath));
+          const serverVoiceAsset = downloadedAssets.find((a) => a.kind === 'server_voice' && a.localPath && existsSync(a.localPath));
+          voiceResult = await voiceFn({
+            brief: bundle.brief || {},
+            template: bundle.template || null,
+            defaultVoice: bundle.default_voice || bundle.brief?.default_voice || null,
+            gender: bundle.default_gender || bundle.inferred_gender || bundle.brief?.default_gender || bundle.brief?.inferred_gender || null,
+            serverVoicePath: serverVoiceAsset ? serverVoiceAsset.localPath : null,
+            voiceAudioUrl: bundle.voice_audio_url || null,
+            wordsManifest: bundle.words_manifest || null,
+            downloadVoiceFn: bundle.voice_audio_url && client && typeof client.downloadFile === 'function'
+              ? (url, dest) => client.downloadFile(url, dest, { leaseToken })
+              : null,
+            sourceAudioPath: sourceAsset ? sourceAsset.localPath : null,
+            workDir,
+            runtime,
+            dryRun,
+            signal,
+            log,
+          });
 
-        const fps = Number(bundle?.render_profile?.fps) || 30;
-        const scriptText = String(bundle?.brief?.script_text || '').trim();
-        const wordsRes = await transcribeFn({
-          audioPath: voiceResult?.audioPath || null,
-          sourceVideoPath: sourceAsset ? sourceAsset.localPath : null,
-          scriptText,
-          nativeWordTimings: voiceResult?.wordTimings || null,
-          language: bundle?.brief?.language || voiceResult?.language || 'en',
-          fps,
-          fallbackDurationS: dryRun ? 4.0 : 6.0,
-          workDir,
-          runtime,
-          log,
-        });
-        wordsManifest = wordsRes?.manifest || null;
+          const fps = Number(bundle?.render_profile?.fps) || 30;
+          const scriptText = String(bundle?.brief?.script_text || '').trim();
+          wordsRes = await transcribeFn({
+            audioPath: voiceResult?.audioPath || null,
+            sourceVideoPath: sourceAsset ? sourceAsset.localPath : null,
+            scriptText,
+            nativeWordTimings: voiceResult?.wordTimings || null,
+            language: bundle?.brief?.language || voiceResult?.language || 'en',
+            fps,
+            fallbackDurationS: dryRun ? 4.0 : 6.0,
+            workDir,
+            runtime,
+            signal,
+            log,
+          });
+          wordsManifest = wordsRes?.manifest || null;
 
-        if (sourceAsset && runtime?.ffmpegPath && !dryRun) {
-          try {
-            sourceContactPath = await extractSourceContactSheet(
-              sourceAsset.localPath,
-              path.join(workDir, 'source_contact.jpg'),
-              { ffmpegPath: runtime.ffmpegPath, durationS: wordsManifest?.duration_s || 0 },
-            );
-          } catch (err) {
-            log(`Source contact sheet warning: ${err?.message || String(err)}`);
+          if (sourceAsset && runtime?.ffmpegPath && !dryRun) {
+            try {
+              sourceContactPath = await extractSourceContactSheet(
+                sourceAsset.localPath,
+                path.join(workDir, 'source_contact.jpg'),
+                { ffmpegPath: runtime.ffmpegPath, durationS: wordsManifest?.duration_s || 0, signal },
+              );
+            } catch (err) {
+              if (err instanceof WorkerInterruptedError || err?.interrupted || signal?.aborted) {
+                throw err;
+              }
+              log(`Source contact sheet warning: ${err?.message || String(err)}`);
+            }
+          }
+        } finally {
+          if (releaseVoiceSlot) {
+            releaseVoiceSlot();
           }
         }
 

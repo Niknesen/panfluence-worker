@@ -83,12 +83,19 @@ async function tryImportKokoro(rtDir) {
   for (const p of candidates) {
     if (existsSync(p)) return p;
   }
+  // Resolve kokoro-js WITHOUT importing onnxruntime-node native bindings into the parent daemon.
   try {
-    await import('kokoro-js');
-    return 'kokoro-js';
-  } catch {
-    return null;
-  }
+    const req = createRequire(import.meta.url);
+    const pkgPath = req.resolve('kokoro-js/package.json');
+    if (pkgPath && existsSync(pkgPath)) return 'kokoro-js';
+  } catch {}
+  try {
+    if (typeof import.meta.resolve === 'function') {
+      const resolved = await import.meta.resolve('kokoro-js');
+      if (resolved) return 'kokoro-js';
+    }
+  } catch {}
+  return null;
 }
 
 export async function ensureRuntime({

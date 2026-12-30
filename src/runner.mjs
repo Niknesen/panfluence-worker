@@ -18,6 +18,7 @@ import {
   DEFAULT_MAX_RAM_USAGE_RATIO,
   readMemoryPressure,
   RenderSemaphore,
+  VoiceMutex,
 } from './resources.mjs';
 
 export const DEFAULT_BOOTSTRAP_HEARTBEAT_MS = 30_000;
@@ -207,6 +208,7 @@ export class WorkerRunner {
     this._resumableDelayUntil = 0;
     this._deterministicBackoffByJob = new Map();
     this._abortController = new AbortController();
+    this.voiceMutex = new VoiceMutex({ log: this.log });
     this.renderSemaphore = new RenderSemaphore({
       maxConcurrentRenders: this.maxConcurrentRenders,
       readMemoryPressureFn: this.readMemoryPressureFn,
@@ -462,6 +464,7 @@ export class WorkerRunner {
           hostInfo: this.hostInfo,
           dryRun: this.dryRun,
           ffmpegThreads: this.ffmpegThreads,
+          voiceMutex: this.voiceMutex,
           renderSemaphore: this.renderSemaphore,
           signal: this._abortController.signal,
           log: this.log,
@@ -647,6 +650,7 @@ export class WorkerRunner {
       }
     } finally {
       try { this._abortController.abort(); } catch {}
+      try { this.voiceMutex.destroy(); } catch {}
       try { this.renderSemaphore.destroy(); } catch {}
       this._stopLeaseHeartbeat();
       this._cleanupPidFile();
