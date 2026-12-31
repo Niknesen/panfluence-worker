@@ -234,6 +234,8 @@ export function runProcess(
     polite = false,
     env = null,
     onOutput = null,
+    maxStdoutBytes = null,
+    maxStderrBytes = null,
   } = {},
 ) {
   return new Promise((resolve, reject) => {
@@ -252,6 +254,18 @@ export function runProcess(
     });
     let stdout = '';
     let stderr = '';
+    const rawStdoutLimit = Number.isFinite(Number(maxStdoutBytes)) ? Math.floor(Number(maxStdoutBytes)) : 0;
+    const maxStdoutChars = rawStdoutLimit >= 1 ? rawStdoutLimit : null;
+    const rawStderrLimit = Number.isFinite(Number(maxStderrBytes)) ? Math.floor(Number(maxStderrBytes)) : 0;
+    const maxStderrChars = rawStderrLimit >= 1 ? rawStderrLimit : null;
+    const appendBounded = (buf, chunk, limit) => {
+      const next = buf + chunk;
+      if (limit !== null && next.length > limit * 2) {
+        return next.slice(-limit);
+      }
+      return next;
+    };
+    const finalizeBounded = (buf, limit) => (limit !== null && buf.length > limit ? buf.slice(-limit) : buf);
     let settled = false;
     let lastActivityAt = Date.now();
     let lastDirSnap = watchDir ? snapshotWorkDirActivity(watchDir) : '';
@@ -333,17 +347,23 @@ export function runProcess(
       child.stdin.on('error', () => {});
       child.stdin.end(String(input));
     }
+    child.stdout?.setEncoding?.('utf8');
+    child.stderr?.setEncoding?.('utf8');
     child.stdout?.on('data', (d) => {
       lastActivityAt = Date.now();
-      const s = d.toString();
-      stdout += s;
-      if (typeof onOutput === 'function') onOutput(s, 'stdout');
+      const s = typeof d === 'string' ? d : d.toString('utf8');
+      stdout = appendBounded(stdout, s, maxStdoutChars);
+      if (typeof onOutput === 'function') {
+        try { onOutput(s, 'stdout'); } catch {}
+      }
     });
     child.stderr?.on('data', (d) => {
       lastActivityAt = Date.now();
-      const s = d.toString();
-      stderr += s;
-      if (typeof onOutput === 'function') onOutput(s, 'stderr');
+      const s = typeof d === 'string' ? d : d.toString('utf8');
+      stderr = appendBounded(stderr, s, maxStderrChars);
+      if (typeof onOutput === 'function') {
+        try { onOutput(s, 'stderr'); } catch {}
+      }
     });
     child.on('error', (err) => {
       failOnce(err);
@@ -356,14 +376,16 @@ export function runProcess(
         reject(new WorkerInterruptedError(`${path.basename(cmdPath)} interrupted by ${sig}`));
         return;
       }
+      const finalStdout = finalizeBounded(stdout, maxStdoutChars);
+      const finalStderr = finalizeBounded(stderr, maxStderrChars);
       if (code === 0) {
-        resolve({ stdout, stderr });
+        resolve({ stdout: finalStdout, stderr: finalStderr });
       } else {
-        const combined = (stderr || stdout || '').trim();
+        const combined = (finalStderr || finalStdout || '').trim();
         const err = new Error(`${path.basename(cmdPath)} exited ${code}: ${combined.slice(0, 600)}`);
         err.exitCode = code;
-        err.stderr = stderr.slice(-2048);
-        err.stdout = stdout.slice(-2048);
+        err.stderr = finalStderr.slice(-2048);
+        err.stdout = finalStdout.slice(-2048);
         reject(err);
       }
     });

@@ -2281,6 +2281,299 @@ export function formatProviderFailures(failures, { maxPerProvider = 110, maxTota
   return joinedChars.length > maxTotal ? `${joinedChars.slice(0, maxTotal - 1).join('').trimEnd()}…` : joined;
 }
 
+const CLAUDE_STREAM_MAX_STDOUT_BYTES = 256 * 1024;
+const CLAUDE_STREAM_MAX_STDERR_BYTES = 128 * 1024;
+const CLAUDE_STREAM_MAX_LINE_BYTES = 2 * 1024 * 1024;
+const CLAUDE_STREAM_MAX_RESULT_BYTES = 512 * 1024;
+const CLAUDE_STREAM_MAX_TAIL_BYTES = 32 * 1024;
+const CLAUDE_STREAM_MAX_ERROR_BYTES = 16 * 1024;
+const DIRECTOR_PROGRESS_HEARTBEAT_MS = 60_000;
+const CLAUDE_RATE_LIMIT_REJECTED_STATUSES = new Set(['rejected', 'blocked', 'exceeded']);
+const CLAUDE_ASSISTANT_ERROR_RE = /^(?:API Error\b|(?:Claude AI )?usage limit reached\b|failed to authenticate\b|authentication_error\b|invalid_grant\b|model not found\b|unknown model\b)/i;
+
+function isValidStreamSessionId(raw) {
+  if (typeof raw !== 'string') return false;
+  const s = raw.trim();
+  return s.length >= 6 && s.length <= 128 && !/\s/.test(s);
+}
+
+/**
+ * Bounded-memory NDJSON parser for `claude --print --output-format stream-json --verbose`.
+ * - Handles arbitrary chunk boundaries, CRLF/LF, non-JSON noise, and oversized single lines safely.
+ * - Extracts live `session_id` immediately from init/system/result/any stream event.
+ * - Extracts final `result` text, stream `error` / `result.is_error` / `rate_limit_event` diagnostics.
+ * - Never retains full raw event history in memory (O(1) bounded memory).
+ */
+export function createClaudeStreamParser({
+  onSessionId = null,
+  onActivity = null,
+  maxLineBytes = CLAUDE_STREAM_MAX_LINE_BYTES,
+  maxResultBytes = CLAUDE_STREAM_MAX_RESULT_BYTES,
+  maxTailBytes = CLAUDE_STREAM_MAX_TAIL_BYTES,
+  maxErrorBytes = CLAUDE_STREAM_MAX_ERROR_BYTES,
+} = {}) {
+  const safeMaxLine = Math.max(1024, Number(maxLineBytes) || CLAUDE_STREAM_MAX_LINE_BYTES);
+  const safeMaxResult = Math.max(1024, Number(maxResultBytes) || CLAUDE_STREAM_MAX_RESULT_BYTES);
+  const safeMaxTail = Math.max(512, Number(maxTailBytes) || CLAUDE_STREAM_MAX_TAIL_BYTES);
+  const safeMaxError = Math.max(512, Number(maxErrorBytes) || CLAUDE_STREAM_MAX_ERROR_BYTES);
+
+  let lineBuf = '';
+  let droppingOversizedLine = false;
+  let oversizedLinesSkipped = 0;
+  let receivedChunks = 0;
+  let receivedStderrChunks = 0;
+  let hasStreamJson = false;
+  let eventCount = 0;
+  let toolUseCount = 0;
+  let sessionId = null;
+  let resultText = '';
+  let resultSubtype = null;
+  let resultIsError = false;
+  let hasResultEvent = false;
+  let rateLimitRejected = false;
+  let lastAssistantText = '';
+  let lastAssistantErrorLine = '';
+  let errorBytes = 0;
+  const errorParts = [];
+  const seenErrors = new Set();
+  let nonJsonText = '';
+  let nonJsonTail = '';
+  let stderrTail = '';
+
+  const appendTail = (buf, chunk, limit) => {
+    const next = buf + chunk;
+    return next.length > limit * 2 ? next.slice(-limit) : next;
+  };
+  const finalizeTail = (buf, limit) => (buf.length > limit ? buf.slice(-limit) : buf);
+
+  const recordSessionId = (rawSid) => {
+    if (!isValidStreamSessionId(rawSid)) return;
+    const sid = rawSid.trim();
+    if (sid !== sessionId) {
+      sessionId = sid;
+      if (typeof onSessionId === 'function') {
+        try { onSessionId(sid); } catch {}
+      }
+    }
+  };
+
+  const appendError = (raw) => {
+    const text = String(raw || '').trim();
+    if (!text) return;
+    const clipped = text.length > 2000 ? text.slice(0, 2000) : text;
+    if (seenErrors.has(clipped)) return;
+    if (errorBytes >= safeMaxError) return;
+    seenErrors.add(clipped);
+    const remaining = safeMaxError - errorBytes;
+    const piece = clipped.length > remaining ? clipped.slice(0, remaining) : clipped;
+    if (!piece) return;
+    errorParts.push(piece);
+    errorBytes += piece.length + 1;
+  };
+
+  const processLine = (rawLine) => {
+    const line = String(rawLine || '').replace(/\r$/, '');
+    const trimmed = line.trim();
+    if (!trimmed) return;
+
+    if (trimmed.startsWith('{')) {
+      let ev = null;
+      try {
+        ev = JSON.parse(trimmed);
+      } catch {
+        ev = null;
+      }
+      if (ev && typeof ev === 'object' && !Array.isArray(ev) && typeof ev.type === 'string') {
+        if (!hasStreamJson) {
+          hasStreamJson = true;
+          nonJsonText = '';
+        }
+        eventCount += 1;
+        if (typeof ev.session_id === 'string') recordSessionId(ev.session_id);
+        else if (typeof ev.sessionId === 'string') recordSessionId(ev.sessionId);
+
+        if (ev.type === 'result') {
+          hasResultEvent = true;
+          resultSubtype = typeof ev.subtype === 'string' ? ev.subtype : null;
+          resultIsError = Boolean(ev.is_error || (resultSubtype && resultSubtype !== 'success'));
+          if (typeof ev.result === 'string') {
+            resultText = ev.result.length > safeMaxResult ? ev.result.slice(0, safeMaxResult) : ev.result;
+          }
+          if (resultIsError) {
+            if (typeof ev.result === 'string' && ev.result.trim()) {
+              appendError(ev.result);
+            } else if (resultSubtype) {
+              appendError(resultSubtype);
+            }
+            if (Array.isArray(ev.errors)) {
+              for (const item of ev.errors) {
+                appendError(typeof item === 'string' ? item : JSON.stringify(item));
+              }
+            }
+          }
+        } else if (ev.type === 'error') {
+          const msg = typeof ev.error?.message === 'string'
+            ? ev.error.message
+            : (typeof ev.message === 'string' ? ev.message : JSON.stringify(ev));
+          appendError(msg);
+        } else if (ev.type === 'rate_limit_event') {
+          const info = ev.rate_limit_info && typeof ev.rate_limit_info === 'object' ? ev.rate_limit_info : null;
+          const status = String(info?.status || '').trim().toLowerCase();
+          if (CLAUDE_RATE_LIMIT_REJECTED_STATUSES.has(status)) {
+            rateLimitRejected = true;
+            const detail = info?.message || (info?.resetsAt ? `resetsAt=${info.resetsAt}` : '');
+            appendError(`Claude rate limit ${status}${detail ? `: ${detail}` : ''}`);
+          }
+        } else if (ev.type === 'assistant') {
+          if (ev.error) {
+            const asstErr = typeof ev.error === 'string'
+              ? ev.error
+              : (typeof ev.error?.message === 'string' ? ev.error.message : JSON.stringify(ev.error));
+            appendError(asstErr);
+          }
+          const blocks = Array.isArray(ev.message?.content) ? ev.message.content : [];
+          let turnText = '';
+          for (const block of blocks) {
+            if (block?.type === 'tool_use') {
+              toolUseCount += 1;
+            } else if (block?.type === 'text' && typeof block.text === 'string') {
+              if (turnText.length < safeMaxResult) {
+                const sep = turnText ? '\n' : '';
+                const room = safeMaxResult - turnText.length - sep.length;
+                if (room > 0) turnText += sep + block.text.slice(0, room);
+              }
+              const trimmedBlock = block.text.trim();
+              if (CLAUDE_ASSISTANT_ERROR_RE.test(trimmedBlock)) {
+                lastAssistantErrorLine = trimmedBlock.slice(0, 2000);
+              }
+            }
+          }
+          if (turnText) {
+            lastAssistantText = turnText;
+          }
+        }
+
+        if (typeof onActivity === 'function') {
+          try {
+            onActivity({
+              type: ev.type,
+              subtype: typeof ev.subtype === 'string' ? ev.subtype : null,
+              eventCount,
+              toolUseCount,
+            });
+          } catch {}
+        }
+        return;
+      }
+    }
+
+    if (!sessionId) {
+      const sid = extractSessionId(trimmed);
+      if (sid) recordSessionId(sid);
+    }
+    const lineWithNl = `${line}\n`;
+    if (!hasStreamJson) {
+      nonJsonText = appendTail(nonJsonText, lineWithNl, safeMaxResult);
+    }
+    nonJsonTail = appendTail(nonJsonTail, lineWithNl, safeMaxTail);
+  };
+
+  const rescueOversizedSessionId = (prefixA, prefixB) => {
+    if (sessionId) return;
+    const sample = `${String(prefixA || '').slice(0, 4096)}${String(prefixB || '').slice(0, 4096)}`;
+    const sid = extractSessionId(sample);
+    if (sid) recordSessionId(sid);
+  };
+
+  const push = (chunk, stream = 'stdout') => {
+    if (chunk === null || chunk === undefined) return;
+    const str = typeof chunk === 'string' ? chunk : String(chunk);
+    if (!str) return;
+    if (stream === 'stderr') {
+      receivedStderrChunks += 1;
+      stderrTail = appendTail(stderrTail, str, safeMaxTail);
+      return;
+    }
+    receivedChunks += 1;
+    let pos = 0;
+    while (pos < str.length) {
+      const nlIdx = str.indexOf('\n', pos);
+      if (droppingOversizedLine) {
+        if (nlIdx === -1) return;
+        droppingOversizedLine = false;
+        pos = nlIdx + 1;
+        continue;
+      }
+      if (nlIdx === -1) {
+        const rem = str.slice(pos);
+        if (lineBuf.length + rem.length > safeMaxLine) {
+          rescueOversizedSessionId(lineBuf, rem);
+          lineBuf = '';
+          droppingOversizedLine = true;
+          oversizedLinesSkipped += 1;
+        } else {
+          lineBuf += rem;
+        }
+        return;
+      }
+      const seg = str.slice(pos, nlIdx);
+      if (lineBuf.length + seg.length > safeMaxLine) {
+        rescueOversizedSessionId(lineBuf, seg);
+        lineBuf = '';
+        oversizedLinesSkipped += 1;
+      } else {
+        const fullLine = lineBuf ? lineBuf + seg : seg;
+        lineBuf = '';
+        processLine(fullLine);
+      }
+      pos = nlIdx + 1;
+    }
+  };
+
+  const flush = () => {
+    if (!droppingOversizedLine && lineBuf.trim()) {
+      const rem = lineBuf;
+      lineBuf = '';
+      processLine(rem);
+    } else {
+      lineBuf = '';
+      droppingOversizedLine = false;
+    }
+  };
+
+  const getSummary = () => {
+    const combinedErrors = [...errorParts];
+    if ((resultIsError || rateLimitRejected) && lastAssistantErrorLine && !seenErrors.has(lastAssistantErrorLine)) {
+      combinedErrors.push(lastAssistantErrorLine);
+    }
+    const errorText = combinedErrors.join('\n').slice(0, safeMaxError);
+    const finalNonJsonText = finalizeTail(nonJsonText, safeMaxResult);
+    const finalNonJsonTail = finalizeTail(nonJsonTail, safeMaxTail);
+    const finalStderrTail = finalizeTail(stderrTail, safeMaxTail);
+    const resolvedResultText = resultText || (hasStreamJson ? lastAssistantText : finalNonJsonText);
+    return {
+      hasStreamJson,
+      eventCount,
+      toolUseCount,
+      oversizedLinesSkipped,
+      receivedChunks,
+      receivedStderrChunks,
+      sessionId,
+      hasResultEvent,
+      resultSubtype,
+      resultIsError,
+      rateLimitRejected,
+      resultText: resolvedResultText,
+      lastAssistantErrorLine,
+      errorText,
+      nonJsonTail: finalNonJsonTail,
+      stderrTail: finalStderrTail,
+    };
+  };
+
+  return { push, flush, getSummary };
+}
+
 function hasPreviewOutputs(workDir) {
   if (existsSync(path.join(workDir, 'preview_sheet.jpg'))) return true;
   try {
@@ -2315,6 +2608,7 @@ export async function runV2Director({
   maxTimeoutMs = DIRECTOR_MAX_TIMEOUT_MS,
   maxContinuations = MAX_DIRECTOR_CONTINUATIONS,
   progressPollMs = 15_000,
+  progressHeartbeatMs = DIRECTOR_PROGRESS_HEARTBEAT_MS,
   signal = null,
   nowFn = () => Date.now(),
   runProcessFn,
@@ -2480,6 +2774,8 @@ export async function runV2Director({
     // - Optional pinned model from bundle.ai_preferences.claude_model / codex_model with clean single fallback to CLI default
     const buildClaudeFlags = (modelId = null) => [
       '--print',
+      '--output-format', 'stream-json',
+      '--verbose',
       '--tools', 'Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Agent',
       '--permission-mode', 'bypassPermissions',
       '--effort', 'high',
@@ -2550,6 +2846,29 @@ export async function runV2Director({
     };
 
     let lastProgressPct = 30;
+    let lastProgressMsg = resumeSessionId ? 'Picking up in the edit bay' : 'Forging your reel';
+    let lastProgressEmitAt = nowFn();
+    let lastStreamActivityAt = 0;
+    const heartbeatIntervalMs = Number.isFinite(Number(progressHeartbeatMs)) && Number(progressHeartbeatMs) > 0
+      ? Number(progressHeartbeatMs)
+      : DIRECTOR_PROGRESS_HEARTBEAT_MS;
+
+    const safeEmitProgress = (pct, msg) => {
+      if (typeof onProgress !== 'function') return;
+      try {
+        Promise.resolve(onProgress(pct, msg)).catch(() => {});
+      } catch {}
+    };
+
+    const markStreamActivity = () => {
+      const now = nowFn();
+      lastStreamActivityAt = now;
+      if (typeof onProgress === 'function' && (now - lastProgressEmitAt) >= heartbeatIntervalMs) {
+        lastProgressEmitAt = now;
+        safeEmitProgress(lastProgressPct, lastProgressMsg);
+      }
+    };
+
     const pollAuthoringProgress = () => {
       if (typeof onProgress !== 'function') return;
       let next = null;
@@ -2566,7 +2885,12 @@ export async function runV2Director({
       }
       if (next && next.pct > lastProgressPct) {
         lastProgressPct = next.pct;
-        Promise.resolve(onProgress(next.pct, next.msg)).catch(() => {});
+        lastProgressMsg = next.msg;
+        lastProgressEmitAt = nowFn();
+        safeEmitProgress(next.pct, next.msg);
+      } else if (lastStreamActivityAt > lastProgressEmitAt && (nowFn() - lastProgressEmitAt) >= heartbeatIntervalMs) {
+        lastProgressEmitAt = nowFn();
+        safeEmitProgress(lastProgressPct, lastProgressMsg);
       }
     };
 
@@ -2644,14 +2968,108 @@ export async function runV2Director({
       if (provider === 'claude') {
         let activeClaudeModel = pinnedClaudeModel;
         let claudeModelFallbackUsed = false;
-        const runClaudeWithModelFallback = async ({ mode, sessionId, input }) => {
-          const buildArgs = (sid, modelId) => [
+        const emitClaudeSessionId = (sid) => {
+          if (sid && sid !== activeSessionId) {
+            activeSessionId = sid;
+            if (typeof onSessionId === 'function') {
+              try { onSessionId({ provider: 'claude', session_id: sid }); } catch {}
+            }
+          }
+        };
+
+        const invokeClaudeAttempt = async ({ mode, sessionId, modelId, input }) => {
+          const parser = createClaudeStreamParser({
+            onSessionId: emitClaudeSessionId,
+            onActivity: markStreamActivity,
+          });
+          const args = [
             ...buildClaudeFlags(modelId),
             mode === 'resume' ? '--resume' : '--session-id',
-            sid,
+            sessionId,
           ];
+          const procOpts = buildProcOpts(input, {
+            onOutput: (chunk, stream) => parser.push(chunk, stream),
+            maxStdoutBytes: CLAUDE_STREAM_MAX_STDOUT_BYTES,
+            maxStderrBytes: CLAUDE_STREAM_MAX_STDERR_BYTES,
+          });
+
+          let res;
           try {
-            return await runProcessFn(hostInfo.claude_path, buildArgs(sessionId, activeClaudeModel), buildProcOpts(input));
+            res = await runProcessFn(hostInfo.claude_path, args, procOpts);
+          } catch (err) {
+            const preSummary = parser.getSummary();
+            if (preSummary.receivedChunks === 0 && err?.stdout) {
+              parser.push(err.stdout, 'stdout');
+            }
+            if (preSummary.receivedStderrChunks === 0 && err?.stderr) {
+              parser.push(err.stderr, 'stderr');
+            }
+            parser.flush();
+            const summary = parser.getSummary();
+            if (summary.sessionId) emitClaudeSessionId(summary.sessionId);
+            if (summary.hasStreamJson) {
+              const fallbackAsstErr = (
+                !summary.hasResultEvent
+                && summary.lastAssistantErrorLine
+                && !summary.errorText.includes(summary.lastAssistantErrorLine)
+              ) ? summary.lastAssistantErrorLine : '';
+              const structuredErr = [summary.errorText, fallbackAsstErr].filter(Boolean).join('\n').trim();
+              const cleanStdoutDiag = [structuredErr, summary.nonJsonTail.trim()].filter(Boolean).join('\n').slice(0, 4096);
+              // Always scrub raw stream-json NDJSON out of err.stdout so normal rate_limit_event("allowed")
+              // or agent prose/tool_result text never falsely triggers ai_limit/ai_login/disk_full.
+              try { err.stdout = cleanStdoutDiag; } catch {}
+              // For non-zero process exits, rebuild err.message from clean structured diagnostics only
+              // (preserving timeout / abort / pause error messages untouched).
+              if (typeof err?.exitCode === 'number') {
+                const binName = path.basename(hostInfo.claude_path || 'claude');
+                const cleanStderr = String(err.stderr || summary.stderrTail || '').trim();
+                const cleanMsgDetail = (structuredErr || cleanStderr || summary.nonJsonTail.trim()).slice(0, 600);
+                try {
+                  err.message = cleanMsgDetail
+                    ? `${binName} exited ${err.exitCode}: ${cleanMsgDetail}`
+                    : `${binName} exited ${err.exitCode} (stream-json)`;
+                } catch {}
+              }
+            }
+            try { err.claudeStreamSummary = summary; } catch {}
+            throw err;
+          }
+
+          const postSummary = parser.getSummary();
+          if (postSummary.receivedChunks === 0 && res?.stdout) {
+            parser.push(res.stdout, 'stdout');
+          }
+          if (postSummary.receivedStderrChunks === 0 && res?.stderr) {
+            parser.push(res.stderr, 'stderr');
+          }
+          parser.flush();
+          const summary = parser.getSummary();
+          if (summary.sessionId) emitClaudeSessionId(summary.sessionId);
+
+          if (summary.resultIsError || (summary.rateLimitRejected && !isValidHtmlFile(htmlPath))) {
+            const errDetail = (
+              summary.errorText
+              || summary.resultText
+              || summary.stderrTail
+              || `claude stream-json error (${summary.resultSubtype || 'unknown'})`
+            ).trim();
+            const streamErr = new Error(`claude stream-json error: ${errDetail.slice(0, 600)}`);
+            streamErr.stdout = errDetail.slice(0, 4096);
+            streamErr.stderr = String(res?.stderr || summary.stderrTail || '').slice(-2048);
+            streamErr.claudeStreamSummary = summary;
+            throw streamErr;
+          }
+
+          return {
+            stdout: summary.hasStreamJson ? summary.resultText : (res?.stdout || ''),
+            stderr: res?.stderr || '',
+            streamSummary: summary,
+          };
+        };
+
+        const runClaudeWithModelFallback = async ({ mode, sessionId, input }) => {
+          try {
+            return await invokeClaudeAttempt({ mode, sessionId, modelId: activeClaudeModel, input });
           } catch (err) {
             if (activeClaudeModel && !claudeModelFallbackUsed && isModelUnavailableError(err)) {
               const rejected = activeClaudeModel;
@@ -2661,12 +3079,9 @@ export async function runV2Director({
               let retrySid = sessionId;
               if (mode === 'fresh') {
                 retrySid = randomUUID();
-                activeSessionId = retrySid;
-                if (typeof onSessionId === 'function') {
-                  onSessionId({ provider: 'claude', session_id: retrySid });
-                }
+                emitClaudeSessionId(retrySid);
               }
-              return await runProcessFn(hostInfo.claude_path, buildArgs(retrySid, null), buildProcOpts(input));
+              return await invokeClaudeAttempt({ mode, sessionId: retrySid, modelId: null, input });
             }
             throw err;
           }
@@ -2678,7 +3093,7 @@ export async function runV2Director({
           try {
             const res = await runClaudeWithModelFallback({ mode: 'resume', sessionId: resumeSessionId, input: resumePrompt });
             rawOut = res.stdout || '';
-            activeSessionId = resumeSessionId;
+            activeSessionId = res.streamSummary?.sessionId || activeSessionId || resumeSessionId;
             ranInitial = true;
           } catch (err) {
             const outcome = recordProviderError(err, { sessionId: resumeSessionId });
@@ -2697,10 +3112,7 @@ export async function runV2Director({
         if (!providerBlockedKind && (!ranInitial || !tryExtractHtml(rawOut))) {
           if (!ranInitial) {
             const freshSessionId = randomUUID();
-            activeSessionId = freshSessionId;
-            if (typeof onSessionId === 'function') {
-              onSessionId({ provider: 'claude', session_id: freshSessionId });
-            }
+            emitClaudeSessionId(freshSessionId);
             try {
               const res = await runClaudeWithModelFallback({ mode: 'fresh', sessionId: freshSessionId, input: prompt });
               rawOut = res.stdout || '';
@@ -2771,12 +3183,13 @@ export async function runV2Director({
         const canResume = Boolean(resumeSessionId && resumeProvider === 'codex');
         let codexTail = '';
         const captureCodexSession = (chunk) => {
+          if (chunk) markStreamActivity();
           codexTail = (codexTail + String(chunk || '')).slice(-4096);
           const sid = extractSessionId(codexTail);
           if (sid && sid !== activeSessionId) {
             activeSessionId = sid;
             if (typeof onSessionId === 'function') {
-              onSessionId({ provider: 'codex', session_id: sid });
+              try { onSessionId({ provider: 'codex', session_id: sid }); } catch {}
             }
           }
         };
