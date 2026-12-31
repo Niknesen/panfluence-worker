@@ -15,6 +15,7 @@ import {
 } from './platform.mjs';
 import { applyPolitePriority, computeFfmpegThreads } from './resources.mjs';
 import {
+  computeWhisperThreads,
   DEFAULT_WHISPER_DTYPE,
   DEFAULT_WHISPER_MODEL,
   WHISPER_WORKER_ERROR_PREFIX,
@@ -23,8 +24,26 @@ import {
 } from './whisper-worker.mjs';
 
 export const DEFAULT_WHISPER_WORKER_SCRIPT = fileURLToPath(new URL('./whisper-worker.mjs', import.meta.url));
+export const MIN_ONNX_WHISPER_TIMEOUT_MS = 180_000;
 export const DEFAULT_ONNX_WHISPER_TIMEOUT_MS = 300_000;
+export const MAX_ONNX_WHISPER_TIMEOUT_MS = 600_000;
+export const DEFAULT_WHISPER_RESULT_EXIT_GRACE_MS = 1_500;
 export const DEFAULT_SILENCE_GAP_MIN_S = 0.6;
+
+/**
+ * Scale ONNX Whisper timeout dynamically with audio duration:
+ * - Unknown / non-positive duration: 300s default
+ * - Short clips (e.g. 20s): 180s minimum (covers first-run ONNX model download)
+ * - Long clips (e.g. 302s = 5 min): ~573s, capped at 600s (10 min)
+ */
+export function computeWhisperTimeoutMs(audioDurationS) {
+  const dur = Number(audioDurationS);
+  if (!Number.isFinite(dur) || dur <= 0) {
+    return DEFAULT_ONNX_WHISPER_TIMEOUT_MS;
+  }
+  const scaled = 120_000 + Math.ceil(dur * 1_500);
+  return Math.min(MAX_ONNX_WHISPER_TIMEOUT_MS, Math.max(MIN_ONNX_WHISPER_TIMEOUT_MS, scaled));
+}
 
 function isInterruptErr(err, signal = null) {
   return Boolean(
@@ -646,6 +665,42 @@ export async function tryLocalWhisper({
 
 const MAX_WHISPER_OUT_BYTES = 32 * 1024 * 1024; // 32 MiB
 
+function validateWhisperResultPayload(doc, { requireOk = false, allowEmptyWords = false } = {}) {
+  if (!doc || typeof doc !== 'object') return null;
+  if (requireOk && doc.ok !== true) return null;
+  if (!Array.isArray(doc.words)) return null;
+  if (doc.words.length === 0) {
+    if (!allowEmptyWords) return null;
+    const text = typeof doc.text === 'string' ? doc.text.trim() : '';
+    if (text !== '') return null;
+    const method = typeof doc.method === 'string' && doc.method.trim() ? doc.method.trim() : '';
+    if (!method) return null;
+    return {
+      text: '',
+      words: [],
+      method,
+      model: typeof doc.model === 'string' && doc.model.trim() ? doc.model.trim() : null,
+    };
+  }
+  const normalizedWords = [];
+  for (const w of doc.words) {
+    if (!w || typeof w !== 'object') return null;
+    const token = typeof w.word === 'string' ? w.word.trim() : (typeof w.text === 'string' ? w.text.trim() : '');
+    if (!token) return null;
+    if (typeof w.start !== 'number' || !Number.isFinite(w.start)) return null;
+    if (typeof w.end !== 'number' || !Number.isFinite(w.end)) return null;
+    if (w.start < 0 || w.end < w.start) return null;
+    normalizedWords.push({ word: token, start: w.start, end: w.end });
+  }
+  if (normalizedWords.length === 0) return null;
+  return {
+    text: typeof doc.text === 'string' ? doc.text : '',
+    words: normalizedWords,
+    method: typeof doc.method === 'string' && doc.method.trim() ? doc.method.trim() : 'whisper_onnx_local',
+    model: typeof doc.model === 'string' && doc.model.trim() ? doc.model.trim() : null,
+  };
+}
+
 function readAtomicWhisperOutFile(outPath) {
   if (!outPath) return null;
   try {
@@ -656,25 +711,7 @@ function readAtomicWhisperOutFile(outPath) {
     const raw = readFileSync(outPath, 'utf8');
     if (!raw || !raw.trim()) return null;
     const doc = JSON.parse(raw);
-    if (!doc || typeof doc !== 'object' || doc.ok !== true) return null;
-    if (!Array.isArray(doc.words) || doc.words.length === 0) return null;
-    const normalizedWords = [];
-    for (const w of doc.words) {
-      if (!w || typeof w !== 'object') return null;
-      const token = typeof w.word === 'string' ? w.word.trim() : (typeof w.text === 'string' ? w.text.trim() : '');
-      if (!token) return null;
-      if (typeof w.start !== 'number' || !Number.isFinite(w.start)) return null;
-      if (typeof w.end !== 'number' || !Number.isFinite(w.end)) return null;
-      if (w.start < 0 || w.end < w.start) return null;
-      normalizedWords.push({ word: token, start: w.start, end: w.end });
-    }
-    if (normalizedWords.length === 0) return null;
-    return {
-      text: typeof doc.text === 'string' ? doc.text : '',
-      words: normalizedWords,
-      method: typeof doc.method === 'string' && doc.method.trim() ? doc.method.trim() : 'whisper_onnx_local',
-      model: typeof doc.model === 'string' && doc.model.trim() ? doc.model.trim() : null,
-    };
+    return validateWhisperResultPayload(doc, { requireOk: true, allowEmptyWords: false });
   } catch {
     return null;
   }
@@ -697,7 +734,9 @@ export async function tryLocalOnnxWhisper({
   transformersRef = null,
   modelId = null,
   dtype = DEFAULT_WHISPER_DTYPE,
-  timeoutMs = DEFAULT_ONNX_WHISPER_TIMEOUT_MS,
+  audioDurationS = null,
+  timeoutMs = null,
+  resultExitGraceMs = DEFAULT_WHISPER_RESULT_EXIT_GRACE_MS,
   voiceMutex = null,
   jobId = null,
   platform = process.platform,
@@ -761,8 +800,7 @@ export async function tryLocalOnnxWhisper({
     childEnv.HF_HOME = effectiveCacheDir;
     childEnv.TRANSFORMERS_CACHE = effectiveCacheDir;
     if (!childEnv.OMP_NUM_THREADS) {
-      const cpus = os.cpus()?.length || 4;
-      childEnv.OMP_NUM_THREADS = String(Math.min(4, Math.max(1, Math.floor(cpus / 2))));
+      childEnv.OMP_NUM_THREADS = String(computeWhisperThreads(os.cpus()?.length || 4));
     }
 
     const payload = {
@@ -801,10 +839,43 @@ export async function tryLocalOnnxWhisper({
       let stderrTail = '';
       let parsedResult = null;
       let parsedError = null;
+      let resultGraceTimer = null;
+
+      const safeResultExitGraceMs = Math.max(
+        50,
+        Number(resultExitGraceMs) || DEFAULT_WHISPER_RESULT_EXIT_GRACE_MS,
+      );
 
       const cleanupListeners = () => {
         clearTimeout(timer);
+        if (resultGraceTimer) {
+          clearTimeout(resultGraceTimer);
+          resultGraceTimer = null;
+        }
         if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+      };
+
+      const schedulePostResultExitGrace = () => {
+        if (settled || aborted || signal?.aborted || parsedError || resultGraceTimer) return;
+        resultGraceTimer = setTimeout(() => {
+          resultGraceTimer = null;
+          if (settled || aborted || signal?.aborted) return;
+          if (stdoutLineBuf.trim()) {
+            handleStdoutLine(stdoutLineBuf);
+            stdoutLineBuf = '';
+          }
+          if (settled || aborted || signal?.aborted || parsedError) return;
+          const atomicResult = readAtomicWhisperOutFile(outPath);
+          const chosen = atomicResult || parsedResult;
+          if (!chosen) return;
+          settled = true;
+          cleanupListeners();
+          terminateProcessTree(child, { platform, graceMs: 500 });
+          cleanupAttemptTmpDir();
+          log(`ONNX Whisper child did not exit within ${safeResultExitGraceMs}ms after delivering result; terminating hung child and using delivered transcript (${chosen.words.length} words).`);
+          resolve(chosen);
+        }, safeResultExitGraceMs);
+        if (typeof resultGraceTimer.unref === 'function') resultGraceTimer.unref();
       };
 
       const handleStdoutLine = (rawLine) => {
@@ -819,11 +890,20 @@ export async function tryLocalOnnxWhisper({
         }
         if (line.startsWith(WHISPER_WORKER_RESULT_PREFIX)) {
           try {
-            parsedResult = JSON.parse(line.slice(WHISPER_WORKER_RESULT_PREFIX.length));
+            const raw = JSON.parse(line.slice(WHISPER_WORKER_RESULT_PREFIX.length));
+            const valid = validateWhisperResultPayload(raw, { requireOk: false, allowEmptyWords: true });
+            if (valid) {
+              parsedResult = valid;
+              schedulePostResultExitGrace();
+            }
           } catch {}
           return;
         }
         if (line.startsWith(WHISPER_WORKER_ERROR_PREFIX)) {
+          if (resultGraceTimer) {
+            clearTimeout(resultGraceTimer);
+            resultGraceTimer = null;
+          }
           try {
             const parsed = JSON.parse(line.slice(WHISPER_WORKER_ERROR_PREFIX.length));
             parsedError = (parsed && typeof parsed === 'object')
@@ -848,9 +928,30 @@ export async function tryLocalOnnxWhisper({
         signal.addEventListener('abort', onAbort, { once: true });
       }
 
-      const safeTimeoutMs = Math.max(50, Number(timeoutMs) || DEFAULT_ONNX_WHISPER_TIMEOUT_MS);
+      const computedTimeoutMs = (timeoutMs !== null && timeoutMs !== undefined && Number(timeoutMs) > 0)
+        ? Number(timeoutMs)
+        : computeWhisperTimeoutMs(audioDurationS);
+      const safeTimeoutMs = Math.max(50, computedTimeoutMs || DEFAULT_ONNX_WHISPER_TIMEOUT_MS);
       const timer = setTimeout(() => {
         if (settled) return;
+        if (stdoutLineBuf.trim()) {
+          handleStdoutLine(stdoutLineBuf);
+          stdoutLineBuf = '';
+        }
+        if (settled) return;
+        if (!aborted && !signal?.aborted && !parsedError) {
+          const atomicResult = readAtomicWhisperOutFile(outPath);
+          const recovered = atomicResult || parsedResult;
+          if (recovered) {
+            settled = true;
+            cleanupListeners();
+            terminateProcessTree(child, { platform, graceMs: 500 });
+            cleanupAttemptTmpDir();
+            log(`ONNX Whisper subprocess timed out after ${safeTimeoutMs}ms during teardown after saving valid transcript (${recovered.words.length} words); recovering saved result.`);
+            resolve(recovered);
+            return;
+          }
+        }
         timedOut = true;
         settled = true;
         cleanupListeners();
@@ -887,16 +988,17 @@ export async function tryLocalOnnxWhisper({
       });
 
       child.on('close', (code, sig) => {
-        cleanupListeners();
         if (settled) {
+          cleanupListeners();
           cleanupAttemptTmpDir();
           return;
         }
+        settled = true;
         if (stdoutLineBuf.trim()) {
           handleStdoutLine(stdoutLineBuf);
           stdoutLineBuf = '';
         }
-        settled = true;
+        cleanupListeners();
 
         if (aborted || signal?.aborted) {
           cleanupAttemptTmpDir();
@@ -929,10 +1031,11 @@ export async function tryLocalOnnxWhisper({
         }
 
         // macOS Apple Silicon onnxruntime-node C++ static destructors can abort (SIGABRT)
-        // during Node teardown AFTER the worker already finished and atomically wrote --out.
-        if (atomicResult) {
-          log(`ONNX Whisper child aborted during C++ teardown after saving valid transcript (${atomicResult.words.length} words); using saved result${sig ? ` (${sig})` : ` (exit ${code})`}`);
-          resolve(atomicResult);
+        // during Node teardown AFTER the worker already finished and saved --out / stdout result.
+        const teardownRecovered = atomicResult || (parsedResult && parsedResult.words.length > 0 ? parsedResult : null);
+        if (teardownRecovered) {
+          log(`ONNX Whisper child aborted during C++ teardown after saving valid transcript (${teardownRecovered.words.length} words); using saved result${sig ? ` (${sig})` : ` (exit ${code})`}`);
+          resolve(teardownRecovered);
           return;
         }
 
@@ -1002,13 +1105,17 @@ export async function buildWordsManifest({
   const ffmpegPath = runtime?.ffmpegPath || null;
 
   let durationS = fallbackDurationS;
+  let probedDurationS = null;
   const probeTarget = (audioPath && existsSync(audioPath))
     ? audioPath
     : ((sourceVideoPath && existsSync(sourceVideoPath)) ? sourceVideoPath : null);
   if (probeTarget && ffmpegPath) {
     try {
       const probed = await probeMedia(probeTarget, { ffmpegPath, platform, signal });
-      if (probed.durationS > 0.2) durationS = probed.durationS;
+      if (probed.durationS > 0.2) {
+        durationS = probed.durationS;
+        probedDurationS = round3(probed.durationS);
+      }
     } catch (err) {
       if (isInterruptErr(err, signal)) throw err;
       log(`Media duration probe warning: ${err?.message || String(err)}`);
@@ -1049,6 +1156,7 @@ export async function buildWordsManifest({
     const asr = await tryOnnxWhisperFn({
       audioPath,
       language,
+      audioDurationS: probedDurationS,
       workDir,
       runtime,
       voiceMutex,

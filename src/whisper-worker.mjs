@@ -12,6 +12,13 @@ export const WHISPER_WORKER_ERROR_PREFIX = '__PF_WHISPER_ERROR__:';
 export const DEFAULT_WHISPER_MODEL = 'onnx-community/whisper-base_timestamped';
 export const DEFAULT_WHISPER_DTYPE = 'q8';
 export const WHISPER_SAMPLE_RATE = 16000;
+export const DEFAULT_WHISPER_DISPOSE_TIMEOUT_MS = 500;
+
+export function computeWhisperThreads(cpuCount = os.cpus()?.length || 4) {
+  const cpus = Number(cpuCount);
+  if (!Number.isFinite(cpus) || cpus <= 1) return 1;
+  return Math.min(4, Math.max(1, Math.floor(cpus / 2)));
+}
 const MAX_PCM_BYTES = 512 * 1024 * 1024; // 512 MiB (~133 min of 16kHz mono f32)
 
 let exiting = false;
@@ -359,6 +366,7 @@ export async function transcribeWithOnnxWhisperInProcess({
   transformersRef = null,
   outPath = null,
   onResult = null,
+  disposeTimeoutMs = DEFAULT_WHISPER_DISPOSE_TIMEOUT_MS,
   platform = process.platform,
   loadTransformersFn = loadTransformersModule,
   decodePcmFn = decodeAudioToFloat32Pcm16k,
@@ -407,9 +415,10 @@ export async function transcribeWithOnnxWhisperInProcess({
   const ompThreads = Number(process.env.OMP_NUM_THREADS);
   const intraOpNumThreads = Number.isFinite(ompThreads) && ompThreads >= 1
     ? Math.min(4, Math.floor(ompThreads))
-    : Math.min(4, Math.max(1, Math.floor((os.cpus()?.length || 4) / 2)));
+    : computeWhisperThreads(os.cpus()?.length || 4);
 
-  log(`Loading local ONNX Whisper (${modelId}, ${dtype}, CPU) into ${cacheDir}...`);
+  const loadStartMs = Date.now();
+  log(`Loading local ONNX Whisper (${modelId}, ${dtype}, CPU, threads=${intraOpNumThreads}) into ${cacheDir}...`);
   const transcriber = await pipelineFn('automatic-speech-recognition', modelId, {
     dtype,
     cache_dir: cacheDir,
@@ -418,8 +427,16 @@ export async function transcribeWithOnnxWhisperInProcess({
       intraOpNumThreads,
       interOpNumThreads: 1,
       logSeverityLevel: 3,
+      extra: {
+        session: {
+          intra_op: {
+            allow_spinning: '0',
+          },
+        },
+      },
     },
   });
+  log(`Local ONNX Whisper model ready in ${((Date.now() - loadStartMs) / 1000).toFixed(1)}s; transcribing ${audioDurationS.toFixed(1)}s audio...`);
 
   try {
     const normLang = normalizeWhisperLanguage(language);
@@ -449,6 +466,7 @@ export async function transcribeWithOnnxWhisperInProcess({
       }
     };
 
+    const inferStartMs = Date.now();
     let output;
     try {
       output = await runTranscriberWithTimestampFallback(baseOpts);
@@ -465,6 +483,7 @@ export async function transcribeWithOnnxWhisperInProcess({
 
     const words = extractWordsFromWhisperChunks(output?.chunks, audioDurationS);
     const text = String(output?.text || '').trim() || words.map((w) => w.word).join(' ');
+    log(`Local ONNX Whisper inference finished in ${((Date.now() - inferStartMs) / 1000).toFixed(1)}s (${words.length} words); persisting result...`);
 
     const result = {
       text,
@@ -489,7 +508,31 @@ export async function transcribeWithOnnxWhisperInProcess({
     return result;
   } finally {
     if (typeof transcriber?.dispose === 'function') {
-      try { await transcriber.dispose(); } catch {}
+      const rawDisposeMs = (disposeTimeoutMs === null || disposeTimeoutMs === undefined)
+        ? DEFAULT_WHISPER_DISPOSE_TIMEOUT_MS
+        : Number(disposeTimeoutMs);
+      const safeDisposeMs = Number.isFinite(rawDisposeMs)
+        ? Math.max(0, rawDisposeMs)
+        : DEFAULT_WHISPER_DISPOSE_TIMEOUT_MS;
+      if (safeDisposeMs > 0) {
+        let disposeTimer = null;
+        try {
+          const disposePromise = Promise.resolve().then(() => transcriber.dispose()).catch(() => {});
+          await Promise.race([
+            disposePromise,
+            new Promise((resolve) => {
+              disposeTimer = setTimeout(() => {
+                log(`Local ONNX Whisper dispose() did not finish within ${safeDisposeMs}ms; skipping teardown wait.`);
+                resolve('timeout');
+              }, safeDisposeMs);
+            }),
+          ]);
+        } catch {
+          // Ignore native teardown errors after result delivery
+        } finally {
+          if (disposeTimer) clearTimeout(disposeTimer);
+        }
+      }
     }
   }
 }
@@ -517,6 +560,7 @@ export async function runWhisperWorkerMain(argv = process.argv.slice(2)) {
     dtype: req.dtype || DEFAULT_WHISPER_DTYPE,
     transformersRef: req.transformersRef || null,
     outPath: effectiveOutPath,
+    disposeTimeoutMs: req.disposeTimeoutMs ?? DEFAULT_WHISPER_DISPOSE_TIMEOUT_MS,
     onResult: async (res) => {
       emittedResult = true;
       await writeLineAsync(WHISPER_WORKER_RESULT_PREFIX, res);

@@ -32,8 +32,8 @@ function makeToneWav(outPath, freqHz = 440, durationS = 1.5, sampleRate = 16000)
 describe('v1.1.9: Local ONNX Whisper atomic --out & macOS C++ teardown SIGABRT resilience', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.9', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.9');
-    assert.equal(WORKER_VERSION, '1.1.9');
+    assert.equal(pkg.version, '1.1.10');
+    assert.equal(WORKER_VERSION, '1.1.10');
   });
 
   it('parseWhisperWorkerOutArg and writeAtomicWhisperResult write valid atomic JSON', () => {
@@ -179,6 +179,7 @@ export async function pipeline(_task, _modelId, opts) {
         language: 'English',
         workDir: tmp,
         runtime: { home, runtimeDir: rtDir, ffmpegPath: 'ffmpeg' },
+        resultExitGraceMs: 10_000,
         log: (m) => logs.push(m),
       });
 
@@ -256,7 +257,7 @@ process.kill(process.pid, 'SIGABRT');
     }
   });
 
-  it('parent AbortSignal and timeout STILL reject cleanly and NEVER accept --out even if child wrote valid --out before hanging', async () => {
+  it('parent AbortSignal STILL rejects cleanly (never accepting --out), while v1.1.10 recovers valid --out on teardown timeout and rejects empty timeout', async () => {
     const tmp = makeTmpDir('pf-v119-abort-timeout-');
     try {
       const wavPath = path.join(tmp, 'a.wav');
@@ -300,7 +301,7 @@ setInterval(() => {}, 1000);
         (err) => err instanceof WorkerInterruptedError,
       );
 
-      // 2. Timeout after child has ALREADY written valid --out -> MUST time out and return null (never accept --out!)
+      // 2. Timeout after child has ALREADY written valid --out (with no abort & no error) -> v1.1.10 recovers saved transcript cleanly
       rmSync(readyFlag, { force: true });
       const timeoutLogs = [];
       const timedOutRes = await tryLocalOnnxWhisper({
@@ -311,10 +312,11 @@ setInterval(() => {}, 1000);
         log: (m) => timeoutLogs.push(m),
       });
       assert.equal(existsSync(readyFlag), true, 'Expected child to finish writing --out before timeout fired');
-      assert.equal(timedOutRes, null, 'Timed out attempt must return null and never accept --out');
+      assert.ok(timedOutRes, 'v1.1.10 must recover valid atomic --out on teardown timeout when non-aborted and no worker error');
+      assert.deepEqual(timedOutRes.words.map((w) => w.word), ['Stale']);
       assert.ok(
-        timeoutLogs.some((l) => /timed out/i.test(l)),
-        `Expected timeout log, got: ${JSON.stringify(timeoutLogs)}`,
+        timeoutLogs.some((l) => /recovering saved result/i.test(l)),
+        `Expected timeout recovery log, got: ${JSON.stringify(timeoutLogs)}`,
       );
 
       // 3. Verify unique per-attempt --out paths and complete finally cleanup
