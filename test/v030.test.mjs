@@ -50,7 +50,7 @@ function tmpDir(prefix = 'pf-v030-') {
 
 describe('v0.3.0 CLI parsing & flags', () => {
   it('bumps worker version to 0.3.0 and supports management + foreground + max-renders flags', () => {
-    assert.equal(WORKER_VERSION, '1.1.11');
+    assert.equal(WORKER_VERSION, '1.1.12');
 
     const fg = parseArgs(['--foreground', '--token=pflw_test_token_123456', '--max-renders=2'], {});
     assert.equal(fg.foreground, true);
@@ -848,7 +848,7 @@ describe('v0.3.0 P0 authoring fallback & smart social packaging', () => {
     const ruPromo = sanitizeSocialDescription('Сделано в Панфлюенс!', { promo_only: true });
     assert.equal(ruPromo, 'Сделано в Панфлюенс!');
     const briefPromo = sanitizeSocialDescription('Great caption', { script_text: 'Built with Panfluence today' });
-    assert.ok(briefPromo.includes('Made with Panfluence.'));
+    assert.equal(briefPromo.includes('Made with Panfluence.'), false);
   });
 
   it('R1b/R2b hardening: authoring subprocess timeout calls /fail (not transient retry) & provider fallback clears stale session IDs', async () => {

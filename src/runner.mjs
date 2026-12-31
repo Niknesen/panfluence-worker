@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Panfluence-Proprietary — Copyright (c) Panfluence. All Rights Reserved. Unauthorized copying, reverse engineering, decompilation, modification, redistribution, or derivative works strictly prohibited.
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile, listResumableJobIds } from './checkpoint.mjs';
@@ -9,7 +10,7 @@ import {
 import { createAiUsageTracker } from './ai-usage.mjs';
 import { getAiAuthHealthSnapshot } from './director.mjs';
 import { createWakeLock } from './wake-lock.mjs';
-import { executeJob, isResumableJobError, WorkerInterruptedError, WorkerJobAbortedError } from './pipeline.mjs';
+import { executeJob, isResumableJobError, sweepStaleJobDirs, WorkerInterruptedError, WorkerJobAbortedError } from './pipeline.mjs';
 import { abortErrorFromSignal, heartbeatFilePath, isPathInsideRoot, jobsDir as defaultJobsDir, linkAbortSignals, panfluenceHome, pidFilePath, safeJobPath } from './platform.mjs';
 import {
   buildRenderTelemetry,
@@ -1379,6 +1380,10 @@ export class WorkerRunner {
       const startupResumable = listResumableJobIds(this.runtime?.jobsDir);
       if (startupResumable.length) {
         this.log(`Found ${startupResumable.length} local checkpoint(s) on startup (${startupResumable.join(', ')}); will auto-resume.`);
+      }
+      const sweptStale = sweepStaleJobDirs(this.runtime?.jobsDir, { activeJobIds: new Set(startupResumable) });
+      if (sweptStale.length) {
+        this.log(`Swept ${sweptStale.length} stale non-active job dir(s) on startup (${sweptStale.join(', ')}).`);
       }
 
       const initialMem = await this.readMemoryPressureFn().catch(() => null);

@@ -56,7 +56,7 @@ function makeTinyWavBuffer(durationSec = 0.25) {
 
 describe('F614 v1.0.8 FULL ULTRA Capabilities & P0 Style-Ref Isolation', () => {
   it('bumps WORKER_VERSION to 1.0.8', () => {
-    assert.equal(WORKER_VERSION, '1.1.11');
+    assert.equal(WORKER_VERSION, '1.1.12');
   });
 
   it('P0 Mechanical Fix: stages template references strictly in _style_ref/ (NEVER assets/), blocks HTTP 403 including symlinks, and rejects leaked HTML pre-render', async () => {
@@ -93,10 +93,10 @@ describe('F614 v1.0.8 FULL ULTRA Capabilities & P0 Style-Ref Isolation', () => {
       });
 
       // Strictly in _style_ref/, ZERO copies in assets/
-      assert.equal(staged.stagedAssets.template_preview, '_style_ref/template_preview.mp4');
+      assert.equal(staged.stagedAssets.template_preview, '_style_ref/reference.mp4');
       assert.equal(staged.stagedAssets.reference_contact, '_style_ref/reference_contact.jpg');
       assert.equal(staged.stagedAssets.template_poster, '_style_ref/template_poster.jpg');
-      assert.equal(existsSync(path.join(workDir, '_style_ref', 'template_preview.mp4')), true);
+      assert.equal(existsSync(path.join(workDir, '_style_ref', 'reference.mp4')), true);
       assert.equal(existsSync(path.join(workDir, 'assets', 'template', 'template_preview.mp4')), false);
       assert.equal(existsSync(path.join(workDir, 'assets', 'user', 'tarot_card.jpg')), true);
 

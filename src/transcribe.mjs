@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Panfluence-Proprietary — Copyright (c) Panfluence. All Rights Reserved. Unauthorized copying, reverse engineering, decompilation, modification, redistribution, or derivative works strictly prohibited.
 import { spawn } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, statSync } from 'node:fs';
 import os from 'node:os';
@@ -1081,12 +1082,116 @@ export async function tryLocalOnnxWhisper({
   }
 }
 
+function _levenshtein(a, b) {
+  const s = String(a || '');
+  const t = String(b || '');
+  const m = s.length;
+  const n = t.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+  const prev = new Array(n + 1);
+  const curr = new Array(n + 1);
+  for (let j = 0; j <= n; j += 1) prev[j] = j;
+  for (let i = 1; i <= m; i += 1) {
+    curr[0] = i;
+    for (let j = 1; j <= n; j += 1) {
+      const cost = s[i - 1] === t[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    for (let j = 0; j <= n; j += 1) prev[j] = curr[j];
+  }
+  return prev[n];
+}
+
+function _normVocabWord(s) {
+  return String(s || '').toLowerCase().replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+/**
+ * Deterministic post-Whisper proper-noun & brand vocabulary corrector (P1-4 parity with Cloud V2 brand_vocab).
+ * Preserves per-word timestamps and leading/trailing punctuation; never mutates ordinary short words.
+ */
+export function applyPostWhisperVocabulary(words, vocabulary = null) {
+  if (!Array.isArray(words) || words.length === 0 || !vocabulary) return words;
+  const primaryRaw = Array.isArray(vocabulary)
+    ? vocabulary
+    : [
+        ...(Array.isArray(vocabulary.primary) ? vocabulary.primary : []),
+        ...(Array.isArray(vocabulary.all) ? vocabulary.all : []),
+      ];
+  const terms = [];
+  const seenNorm = new Set();
+  for (const item of primaryRaw) {
+    const raw = typeof item === 'string' ? item.trim() : (typeof item?.term === 'string' ? item.term.trim() : '');
+    if (!raw || raw.length > 64) continue;
+    const norm = _normVocabWord(raw);
+    if (!norm || norm.length < 3 || seenNorm.has(norm)) continue;
+    seenNorm.add(norm);
+    terms.push({ raw, norm, parts: raw.split(/\s+/).filter(Boolean) });
+  }
+  if (terms.length === 0) return words;
+
+  const singleTerms = terms.filter((t) => t.parts.length === 1);
+  const multiTerms = terms.filter((t) => t.parts.length >= 2 && t.parts.length <= 4);
+
+  const out = words.map((w) => ({ ...w }));
+
+  for (let i = 0; i < out.length; i += 1) {
+    for (const mt of multiTerms) {
+      if (i + mt.parts.length > out.length) continue;
+      let matched = true;
+      for (let k = 0; k < mt.parts.length; k += 1) {
+        const wn = _normVocabWord(out[i + k].word || out[i + k].w);
+        const tn = _normVocabWord(mt.parts[k]);
+        if (!wn || !tn) { matched = false; break; }
+        const maxDist = tn.length >= 6 ? 1 : 0;
+        if (_levenshtein(wn, tn) > maxDist) { matched = false; break; }
+      }
+      if (matched) {
+        for (let k = 0; k < mt.parts.length; k += 1) {
+          const orig = String(out[i + k].word || out[i + k].w || '');
+          const lead = (orig.match(/^[^\p{L}\p{N}]*/u) || [''])[0];
+          const trail = (orig.match(/[^\p{L}\p{N}]*$/u) || [''])[0];
+          const rep = `${lead}${mt.parts[k]}${trail}`;
+          out[i + k].word = rep;
+          if ('w' in out[i + k]) out[i + k].w = rep;
+        }
+        break;
+      }
+    }
+  }
+
+  for (let i = 0; i < out.length; i += 1) {
+    const orig = String(out[i].word || out[i].w || '');
+    const wn = _normVocabWord(orig);
+    if (!wn) continue;
+    let best = null;
+    for (const st of singleTerms) {
+      if (wn === st.norm) { best = st.raw; break; }
+      if (st.norm.length >= 6 && wn.length >= 5 && Math.abs(wn.length - st.norm.length) <= 2 && wn[0] === st.norm[0]) {
+        const d = _levenshtein(wn, st.norm);
+        const thresh = st.norm.length >= 8 ? 2 : 1;
+        if (d <= thresh) { best = st.raw; break; }
+      }
+    }
+    if (best) {
+      const lead = (orig.match(/^[^\p{L}\p{N}]*/u) || [''])[0];
+      const trail = (orig.match(/[^\p{L}\p{N}]*$/u) || [''])[0];
+      const rep = `${lead}${best}${trail}`;
+      out[i].word = rep;
+      if ('w' in out[i]) out[i].w = rep;
+    }
+  }
+  return out;
+}
+
 export async function buildWordsManifest({
   audioPath = null,
   sourceVideoPath = null,
   scriptText = '',
   nativeWordTimings = null,
   language = 'en',
+  vocabulary = null,
   fps = 30,
   fallbackDurationS = 5.0,
   workDir,
@@ -1230,6 +1335,16 @@ export async function buildWordsManifest({
     }
   }
 
+  const correctedWords = (vocabulary && Array.isArray(aligned.words) && aligned.words.length > 0)
+    ? applyPostWhisperVocabulary(aligned.words, vocabulary)
+    : aligned.words;
+  const correctedPhrases = (correctedWords !== aligned.words)
+    ? groupWordsIntoPhrases(correctedWords)
+    : aligned.phrases;
+  const correctedText = (correctedWords !== aligned.words && correctedWords.length > 0)
+    ? correctedWords.map((w) => w.word).join(' ')
+    : finalText;
+
   const manifest = {
     version: 1,
     duration_s: durationS,
@@ -1238,9 +1353,9 @@ export async function buildWordsManifest({
     total_frames: totalFrames,
     method: aligned.method,
     ...(aligned.model ? { model: aligned.model } : {}),
-    text: finalText,
-    words: aligned.words,
-    phrases: aligned.phrases,
+    text: correctedText,
+    words: correctedWords,
+    phrases: correctedPhrases,
     silence_gaps: silenceGaps,
   };
 

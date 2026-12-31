@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Panfluence-Proprietary — Copyright (c) Panfluence. All Rights Reserved. Unauthorized copying, reverse engineering, decompilation, modification, redistribution, or derivative works strictly prohibited.
 import { spawn } from 'node:child_process';
 
 // Windows PowerShell script: holds ES_CONTINUOUS | ES_SYSTEM_REQUIRED (0x80000001 = 2147483649)

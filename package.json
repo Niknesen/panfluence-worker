@@ -1,9 +1,9 @@
 {
   "name": "panfluence-worker",
-  "version": "1.1.11",
-  "description": "Cross-platform local V2 rendering worker for Panfluence (macOS, Windows, Linux — 30fps deterministic Chromium seek-walk compositor, local multi-turn AI Director, word-timed captions, ducked music & SFX, Kokoro-82M + Edge-TTS voice, auto-start service, RAM-aware cap).",
+  "version": "1.1.12",
+  "description": "Cross-platform local V2 rendering worker for Panfluence (macOS, Windows, Linux \u2014 30fps deterministic Chromium seek-walk compositor, local multi-turn AI Director, word-timed captions, ducked music & SFX, Kokoro-82M + Edge-TTS voice, auto-start service, RAM-aware cap).",
   "type": "module",
-  "license": "MIT",
+  "license": "UNLICENSED",
   "homepage": "https://panfluence.com",
   "repository": {
     "type": "git",
@@ -26,6 +26,7 @@
   "files": [
     "bin/",
     "src/",
+    "LICENSE",
     "README.md"
   ],
   "optionalDependencies": {
@@ -33,6 +34,7 @@
   },
   "scripts": {
     "start": "node ./bin/panfluence-worker.mjs",
-    "test": "node --test test/*.test.mjs"
+    "test": "node --test test/*.test.mjs",
+    "build:dist": "node scripts/build-dist.mjs"
   }
 }

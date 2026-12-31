@@ -134,8 +134,8 @@ export const chromium = {
 describe('F625 v1.1.4: Universal GPU + HW Encoders + Multi-Lane Capture + Proxy/Seek Fixes + Autopilot Hooks', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.4', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.11');
-    assert.equal(WORKER_VERSION, '1.1.11');
+    assert.equal(pkg.version, '1.1.12');
+    assert.equal(WORKER_VERSION, '1.1.12');
   });
 
   it('buildChromiumLaunchArgs, buildChromiumLaunchOptions, and launchRenderBrowser enable native Metal/D3D11 GPU with automatic software fallback', async () => {
@@ -295,7 +295,7 @@ describe('F625 v1.1.4: Universal GPU + HW Encoders + Multi-Lane Capture + Proxy/
   });
 
   it('seekPageToTime caps waitVideoReady at 250ms, skips already-at-target & hidden-unbuffered videos, and quarantines broken videos after 3 timeouts', async () => {
-    assert.equal(DEFAULT_VIDEO_SEEK_TIMEOUT_MS, 250);
+    assert.equal(DEFAULT_VIDEO_SEEK_TIMEOUT_MS, 1500);
     const seekCounts = { broken: 0, alreadyThere: 0, hiddenUnbuffered: 0, noSource: 0 };
     const sharedWindow = {
       getComputedStyle: (v) => (v._hidden ? { display: 'none', visibility: 'hidden', opacity: '0' } : { display: 'block', visibility: 'visible', opacity: '1' }),

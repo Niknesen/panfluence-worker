@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Panfluence-Proprietary — Copyright (c) Panfluence. All Rights Reserved. Unauthorized copying, reverse engineering, decompilation, modification, redistribution, or derivative works strictly prohibited.
 import { existsSync, lstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, closeSync, statSync, statfsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';

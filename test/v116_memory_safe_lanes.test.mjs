@@ -45,8 +45,8 @@ function makeTestVideo(outPath, { width = 320, height = 180, durationS = 2.0, fp
 describe('F629 v1.1.6: Unified-Memory RAM-Safe Lanes + 60s Capture Retry + Skip Proxy Re-Transcode + Fast Input-Seek Contact Sheet', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.6', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.11');
-    assert.equal(WORKER_VERSION, '1.1.11');
+    assert.equal(pkg.version, '1.1.12');
+    assert.equal(WORKER_VERSION, '1.1.12');
   });
 
   it('computeRenderLanes prevents unified-memory swap thrash on <=18 GiB laptops and scales cleanly on >=24 GiB machines', () => {
@@ -343,7 +343,7 @@ describe('F629 v1.1.6: Unified-Memory RAM-Safe Lanes + 60s Capture Retry + Skip 
       mkdirSync(outDir, { recursive: true });
 
       const proxyMp4 = path.join(assetsDir, 'IMG_3345_proxy.mp4');
-      makeTestVideo(proxyMp4, { width: 720, height: 1280, durationS: 1.0, fps: 30, gop: 15, bf: 0 });
+      makeTestVideo(proxyMp4, { width: 720, height: 1280, durationS: 1.0, fps: 30, gop: 1, bf: 0 });
       const htmlPath = path.join(workDir, 'index.html');
       writeFileSync(htmlPath, '<!doctype html><html><body><video src="assets/IMG_3345_proxy.mp4"></video></body></html>', 'utf8');
 

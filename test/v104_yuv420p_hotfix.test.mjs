@@ -99,8 +99,8 @@ function mkMockClient(bundle, { onFail, onProgress } = {}) {
 describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and deterministic QualityGate backoff', () => {
   it('bumps package.json and WORKER_VERSION to 1.0.4 and exports expected constants', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.11');
-    assert.equal(WORKER_VERSION, '1.1.11');
+    assert.equal(pkg.version, '1.1.12');
+    assert.equal(WORKER_VERSION, '1.1.12');
     assert.equal(Object.isFrozen(ACCEPTED_OUTPUT_PIX_FMTS), true);
     assert.deepEqual([...ACCEPTED_OUTPUT_PIX_FMTS], ['yuv420p', 'yuvj420p']);
     assert.equal(DEFAULT_QUALITY_GATE_BACKOFF_MS, 60_000);
@@ -251,7 +251,7 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
       assert.match(vfArg, /in_range=full:out_range=tv/);
       assert.match(vfArg, /out_color_matrix=bt709/);
       assert.match(vfArg, /flags=lanczos/);
-      assert.match(vfArg, /format=yuv420p$/);
+      assert.match(vfArg, /format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv$/);
 
       execFileSync('ffmpeg', encodeArgs, { stdio: 'pipe' });
 
@@ -361,7 +361,7 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
         },
       );
 
-      assert.equal(renderAttempts, 2);
+      assert.equal(renderAttempts, 3);
       assert.deepEqual(sleeps, [5_000]);
       assert.equal(failCalls.length, 0);
       assert.equal(existsSync(path.join(jobsDir, bundle.job_id, 'checkpoint.json')), true);

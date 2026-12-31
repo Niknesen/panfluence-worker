@@ -60,8 +60,8 @@ async function waitUntilPidDead(pid, timeoutMs = 4000) {
 describe('F633 v1.1.10: Fast local ONNX Whisper + zero teardown hangs + duration-scaled timeout', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.10', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.11');
-    assert.equal(WORKER_VERSION, '1.1.11');
+    assert.equal(pkg.version, '1.1.12');
+    assert.equal(WORKER_VERSION, '1.1.12');
   });
 
   it('resolves cleanly in ~1.5s and kills child when child emits WHISPER_WORKER_RESULT_PREFIX then hangs forever', async () => {

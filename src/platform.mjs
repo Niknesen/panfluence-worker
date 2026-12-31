@@ -1,6 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-Panfluence-Proprietary — Copyright (c) Panfluence. All Rights Reserved. Unauthorized copying, reverse engineering, decompilation, modification, redistribution, or derivative works strictly prohibited.
 import { execFile as execFileCb, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import readline from 'node:readline';
@@ -664,12 +665,44 @@ export function getOrCreateMachineId(home = panfluenceHome()) {
   return fresh;
 }
 
-export async function detectBlender({ platform = process.platform, execFileFn = execFileAsync } = {}) {
+export async function detectBlender({
+  platform = process.platform,
+  execFileFn = execFileAsync,
+  homeDir = os.homedir(),
+  env = process.env,
+  existsSyncFn = existsSync,
+  readdirSyncFn = readdirSync,
+} = {}) {
   const fromPath = await detectCommand('blender', { platform, execFileFn });
   if (fromPath) return fromPath;
   if (platform === 'darwin') {
-    const macApp = '/Applications/Blender.app/Contents/MacOS/Blender';
-    if (existsSync(macApp)) return macApp;
+    const cands = [
+      '/Applications/Blender.app/Contents/MacOS/Blender',
+      path.join(homeDir || '', 'Applications', 'Blender.app', 'Contents', 'MacOS', 'Blender'),
+    ];
+    for (const c of cands) {
+      if (c && existsSyncFn(c)) return c;
+    }
+  }
+  if (platform === 'win32') {
+    const pfBases = [
+      env?.ProgramFiles || 'C:\\Program Files',
+      env?.['ProgramFiles(x86)'] || 'C:\\Program Files (x86)',
+    ];
+    for (const base of pfBases) {
+      const bfDir = path.join(base, 'Blender Foundation');
+      try {
+        if (!existsSyncFn(bfDir)) continue;
+        const dirs = readdirSyncFn(bfDir)
+          .filter((d) => /^Blender/i.test(String(d)))
+          .sort()
+          .reverse();
+        for (const d of dirs) {
+          const exe = path.join(bfDir, d, 'blender.exe');
+          if (existsSyncFn(exe)) return exe;
+        }
+      } catch {}
+    }
   }
   return null;
 }

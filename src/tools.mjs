@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Panfluence-Proprietary — Copyright (c) Panfluence. All Rights Reserved. Unauthorized copying, reverse engineering, decompilation, modification, redistribution, or derivative works strictly prohibited.
 import { randomBytes } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import http from 'node:http';
@@ -6,7 +7,7 @@ import { isPathInsideRoot } from './platform.mjs';
 
 export const STYLE_REF_DIR_NAME = '_style_ref';
 
-const STYLE_REF_LEAK_RE = /(?:^|[^a-z0-9_-])(?:_style_ref|template_preview|reference_contact|template_poster)(?:[^a-z0-9_-]|$)/i;
+const STYLE_REF_LEAK_RE = /(?:^|[^a-z0-9_-])(?:_style_ref|template_preview|reference_contact|template_poster|reference\.mp4)(?:[^a-z0-9_-]|$)/i;
 
 const THREE_CORE_FILES = new Set([
   'three.module.js',
@@ -63,7 +64,7 @@ export function isStyleRefBlockedRequest(relPath, realPath = null, blockedRealPa
     return true;
   }
   const base = (segs[segs.length - 1] || '').toLowerCase();
-  if (/^(?:template_preview|reference_contact|template_poster)(?:\.[a-z0-9]+)?$/i.test(base)) {
+  if (/^(?:template_preview|reference_contact|template_poster)(?:\.[a-z0-9]+)?$/i.test(base) || base === 'reference.mp4') {
     return true;
   }
   if (realPath && Array.isArray(blockedRealPaths) && blockedRealPaths.length > 0) {
@@ -129,7 +130,9 @@ export function resolveVendorThreeRequest(urlPath, threeVendorDir, platform = pr
     return { handled: true, status: 403 };
   }
   const ext = path.extname(parts[parts.length - 1]).toLowerCase();
-  if (ext !== '.js' && ext !== '.mjs') {
+  const isAddonPath = parts[0] === 'addons' && parts.length >= 2;
+  const allowedExts = isAddonPath ? new Set(['.js', '.mjs', '.wasm', '.json']) : new Set(['.js', '.mjs']);
+  if (!allowedExts.has(ext)) {
     return { handled: true, status: 404 };
   }
 
@@ -162,7 +165,14 @@ export function resolveVendorThreeRequest(urlPath, threeVendorDir, platform = pr
       }
       const st = statSync(real);
       if (!st.isFile()) continue;
-      return { handled: true, status: 200, filePath: real, contentType: 'application/javascript; charset=utf-8' };
+      return {
+        handled: true,
+        status: 200,
+        filePath: real,
+        contentType: ext === '.wasm'
+          ? 'application/wasm'
+          : (ext === '.json' ? 'application/json; charset=utf-8' : 'application/javascript; charset=utf-8'),
+      };
     } catch {
       continue;
     }
@@ -221,6 +231,77 @@ export async function startDirectorMediaBridge({ client = null, jobId = null, le
         const data = await client.searchMedia({ kind, query: q, limit });
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify(data));
+        return;
+      }
+      if (req.method === 'GET' && parsed.pathname === '/library/search') {
+        if (!client || typeof client.searchLibrary !== 'function' || !jobId || !leaseToken) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Workspace library search unavailable' }));
+          return;
+        }
+        const q = parsed.searchParams.get('q') || '';
+        const kind = parsed.searchParams.get('kind') || 'all';
+        const limit = Number(parsed.searchParams.get('limit') || 12) || 12;
+        const data = await client.searchLibrary(jobId, leaseToken, { query: q, kind, limit });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(data));
+        return;
+      }
+      if (req.method === 'GET' && parsed.pathname.startsWith('/library/')) {
+        const assetId = decodeURIComponent(parsed.pathname.slice('/library/'.length));
+        if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/.test(assetId)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid library asset_id' }));
+          return;
+        }
+        if (!client || typeof client.fetchLibraryAssetBytes !== 'function' || !jobId || !leaseToken) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Workspace library download unavailable' }));
+          return;
+        }
+        const { buffer, contentType } = await client.fetchLibraryAssetBytes(jobId, leaseToken, assetId);
+        res.writeHead(200, {
+          'Content-Type': contentType || 'application/octet-stream',
+          'Content-Length': String(buffer.length),
+          'Cache-Control': 'no-store',
+        });
+        res.end(buffer);
+        return;
+      }
+      if (req.method === 'GET' && parsed.pathname === '/media/music/search') {
+        if (!client || typeof client.searchMusic !== 'function') {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Music search proxy unavailable' }));
+          return;
+        }
+        const q = parsed.searchParams.get('q') || '';
+        const energy = parsed.searchParams.get('energy') || '';
+        const instrumental = parsed.searchParams.get('instrumental') === '1' || parsed.searchParams.get('instrumental') === 'true';
+        const limit = Number(parsed.searchParams.get('limit') || 16) || 16;
+        const data = await client.searchMusic({ query: q, energy, instrumental, limit });
+        res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+        res.end(JSON.stringify(data));
+        return;
+      }
+      if (req.method === 'GET' && parsed.pathname.startsWith('/media/music/')) {
+        const itemId = parsed.pathname.slice('/media/music/'.length);
+        if (!/^[0-9a-f]{16}$/i.test(itemId)) {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid music id' }));
+          return;
+        }
+        if (!client || typeof client.fetchMusicBytes !== 'function') {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Music proxy unavailable' }));
+          return;
+        }
+        const { buffer, contentType } = await client.fetchMusicBytes(itemId.toLowerCase());
+        res.writeHead(200, {
+          'Content-Type': contentType || 'audio/mpeg',
+          'Content-Length': String(buffer.length),
+          'Cache-Control': 'no-store',
+        });
+        res.end(buffer);
         return;
       }
       if (req.method === 'GET' && parsed.pathname.startsWith('/media/sfx/')) {
@@ -704,7 +785,7 @@ function verifyImageMagic(buf) {
 }
 
 function parseArgs(argv) {
-  const out = { search: false, type: 'image', query: '', out: '', url: '', sfxId: '', index: 1, limit: 8, trim: 0, start: 0 };
+  const out = { search: false, type: 'image', query: '', out: '', url: '', sfxId: '', assetId: '', energy: '', instrumental: false, mediaKind: 'all', index: 1, limit: 8, trim: 0, start: 0 };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--search') { out.search = true; continue; }
@@ -717,6 +798,10 @@ function parseArgs(argv) {
     else if (k === '--out' || k === '-o') out.out = String(v);
     else if (k === '--url') out.url = String(v);
     else if (k === '--sfx-id') out.sfxId = String(v);
+    else if (k === '--id' || k === '--asset-id') out.assetId = String(v);
+    else if (k === '--energy') out.energy = String(v).toLowerCase();
+    else if (k === '--instrumental') out.instrumental = v === '' || v === '1' || v === 'true';
+    else if (k === '--media-kind') out.mediaKind = String(v).toLowerCase();
     else if (k === '--index') out.index = Math.max(1, Number(v) || 1);
     else if (k === '--limit') out.limit = Math.max(1, Math.min(12, Number(v) || 8));
     else if (k === '--trim' || k === '--duration') out.trim = Math.max(0, Number(v) || 0);
@@ -727,8 +812,76 @@ function parseArgs(argv) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2));
-  if (!['video', 'image', 'sfx'].includes(args.type)) {
-    throw new Error('--type must be video, image, or sfx');
+  if (!['video', 'image', 'sfx', 'library', 'music'].includes(args.type)) {
+    throw new Error('--type/--kind must be video, image, sfx, music, or library');
+  }
+
+  if (args.type === 'library') {
+    if (args.assetId) {
+      if (!args.out) throw new Error('--out=assets/user/... is required with --kind=library --id=<asset_id>');
+      const dest = safeConfinedOutPath(args.out);
+      mkdirSync(path.dirname(dest.full), { recursive: true });
+      const res = await fetchBridge(\`/library/\${encodeURIComponent(args.assetId.trim())}\`);
+      if (!res || !res.ok) throw new Error(\`Failed to download library asset \${args.assetId} (HTTP \${res?.status || 0})\`);
+      const buf = Buffer.from(await res.arrayBuffer());
+      writeFileSync(dest.full, buf);
+      const info = probeMedia(dest.full);
+      const vs = (info?.streams || []).find((s) => s.codec_type === 'video') || {};
+      console.log(JSON.stringify({
+        ok: true, type: 'library', asset_id: args.assetId.trim(), out: dest.rel, bytes: buf.length,
+        width: Number(vs.width || 0) || null, height: Number(vs.height || 0) || null,
+        duration_s: Number(info?.format?.duration || 0) || null,
+      }, null, 2));
+      return;
+    }
+    const qs = new URLSearchParams({
+      q: args.query.trim(),
+      kind: args.mediaKind || 'all',
+      limit: String(Math.max(1, Math.min(24, args.limit || 12))),
+    });
+    const res = await fetchBridge(\`/library/search?\${qs}\`);
+    if (!res || !res.ok) throw new Error(\`Workspace library search failed (HTTP \${res?.status || 0})\`);
+    const data = await res.json();
+    console.log(JSON.stringify({ ok: true, ...data }, null, 2));
+    return;
+  }
+
+  if (args.type === 'music') {
+    const qs = new URLSearchParams({
+      q: args.query.trim(),
+      ...(args.energy ? { energy: args.energy } : {}),
+      ...(args.instrumental ? { instrumental: '1' } : {}),
+      limit: String(Math.max(1, Math.min(32, args.limit || 16))),
+    });
+    if (args.search || (!args.out && !args.assetId)) {
+      const res = await fetchBridge(\`/media/music/search?\${qs}\`);
+      if (!res || !res.ok) throw new Error(\`Music search failed (HTTP \${res?.status || 0})\`);
+      const data = await res.json();
+      console.log(JSON.stringify({ ok: true, ...data }, null, 2));
+      return;
+    }
+    const dest = safeConfinedOutPath(args.out);
+    mkdirSync(path.dirname(dest.full), { recursive: true });
+    let musicId = args.assetId.trim().toLowerCase();
+    let chosenMusic = null;
+    if (!musicId) {
+      const res = await fetchBridge(\`/media/music/search?\${qs}\`);
+      if (!res || !res.ok) throw new Error(\`Music search failed (HTTP \${res?.status || 0})\`);
+      const data = await res.json();
+      const rows = Array.isArray(data?.results) ? data.results : [];
+      if (rows.length === 0) throw new Error(\`No music results found for "\${args.query.trim()}"\`);
+      chosenMusic = rows[Math.min(args.index - 1, rows.length - 1)];
+      musicId = String(chosenMusic.id || '').trim().toLowerCase();
+    }
+    const dl = await fetchBridge(\`/media/music/\${encodeURIComponent(musicId)}\`);
+    if (!dl || !dl.ok) throw new Error(\`Failed to download music \${musicId} (HTTP \${dl?.status || 0})\`);
+    const buf = Buffer.from(await dl.arrayBuffer());
+    writeFileSync(dest.full, buf);
+    console.log(JSON.stringify({
+      ok: true, type: 'music', id: musicId, out: dest.rel, bytes: buf.length,
+      ...(chosenMusic ? { title: chosenMusic.title, artist: chosenMusic.artist || null, energy: chosenMusic.energy || null, moods: chosenMusic.moods || [] } : {}),
+    }, null, 2));
+    return;
   }
 
   if (args.search) {
@@ -1257,8 +1410,28 @@ function main() {
       \`sc.render.film_transparent = \${args.transparent ? 'True' : 'False'}\`,
       'sc.render.image_settings.file_format = "PNG"',
       \`sc.render.image_settings.color_mode = "\${args.transparent ? 'RGBA' : 'RGB'}"\`,
-      'if sc.render.engine == "CYCLES":',
-      \`    sc.cycles.samples = \${args.samples}\`,
+      'sc.render.engine = "CYCLES"',
+      \`sc.cycles.samples = \${args.samples}\`,
+      'sc.cycles.use_denoising = True',
+      'try:',
+      '    prefs = bpy.context.preferences.addons["cycles"].preferences',
+      '    chosen_gpu = False',
+      '    for btype in ("METAL", "OPTIX", "CUDA", "HIP"):',
+      '        try:',
+      '            prefs.compute_device_type = btype',
+      '            prefs.get_devices()',
+      '            gpu_devs = [d for d in prefs.devices if getattr(d, "type", "") == btype]',
+      '            if gpu_devs:',
+      '                for d in prefs.devices: d.use = (getattr(d, "type", "") == btype)',
+      '                sc.cycles.device = "GPU"',
+      '                chosen_gpu = True',
+      '                break',
+      '        except Exception:',
+      '            continue',
+      '    if not chosen_gpu:',
+      '        sc.cycles.device = "CPU"',
+      'except Exception:',
+      '    sc.cycles.device = "CPU"',
       \`sc.render.filepath = \${JSON.stringify(renderTarget)}\`,
       ...(args.mode === 'clip'
         ? [\`sc.frame_start = 1\`, \`sc.frame_end = \${args.frames}\`, \`sc.render.fps = \${args.fps}\`, 'bpy.ops.render.render(animation=True)']
@@ -1300,5 +1473,96 @@ try {
   console.error(JSON.stringify({ ok: false, error: String(err?.message || err) }));
   process.exit(1);
 }
+`;
+}
+
+
+/**
+ * Lightweight audio self-QA helper staged as listen_audio.mjs inside Director workDir (P1-1 parity with Cloud V2 ./bin/rf listen).
+ * Measures integrated LUFS, LRA, true peak (TPK), clipping risk, duration, and silence gaps via ffmpeg.
+ */
+export function buildListenAudioHelperScript({ ffmpegPath = 'ffmpeg' } = {}) {
+  const ffPathJson = JSON.stringify(ffmpegPath || 'ffmpeg');
+  return `#!/usr/bin/env node
+import { existsSync, realpathSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import path from 'node:path';
+
+const WORK_REAL = realpathSync(process.cwd());
+const FFMPEG_PATH = ${ffPathJson};
+const IS_WIN = process.platform === 'win32';
+
+function isInsideRoot(targetPath, rootPath) {
+  const norm = (v) => (IS_WIN ? String(v).toLowerCase() : String(v));
+  const t = norm(path.resolve(targetPath));
+  const r = norm(path.resolve(rootPath));
+  const prefix = r.endsWith(path.sep) ? r : r + path.sep;
+  return t === r || t.startsWith(prefix);
+}
+
+let rawArg = '';
+for (let i = 2; i < process.argv.length; i += 1) {
+  const a = process.argv[i];
+  if (a.startsWith('--in=')) { rawArg = a.slice(5); break; }
+  if (a.startsWith('--file=')) { rawArg = a.slice(7); break; }
+  if ((a === '--in' || a === '--file') && process.argv[i + 1]) { rawArg = process.argv[i + 1]; break; }
+  if (!a.startsWith('--')) { rawArg = a; break; }
+}
+if (!rawArg) rawArg = 'art/audio.wav';
+const target = path.resolve(WORK_REAL, rawArg);
+if (!isInsideRoot(target, WORK_REAL) || !existsSync(target)) {
+  console.error(JSON.stringify({ ok: false, error: 'Audio file not found inside workspace: ' + rawArg }));
+  process.exit(1);
+}
+const realTarget = realpathSync(target);
+if (!isInsideRoot(realTarget, WORK_REAL)) {
+  console.error(JSON.stringify({ ok: false, error: 'Audio path escapes workspace' }));
+  process.exit(1);
+}
+
+const ln = spawnSync(FFMPEG_PATH, [
+  '-nostdin', '-hide_banner', '-i', realTarget,
+  '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json,silencedetect=noise=-42dB:d=0.6',
+  '-f', 'null', '-',
+], { encoding: 'utf8', timeout: 60_000, windowsHide: true });
+
+const stderr = String(ln.stderr || '');
+const durMatch = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+const duration_s = durMatch
+  ? Math.round((Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3])) * 1000) / 1000
+  : null;
+
+let loudnorm = null;
+const jsonBlocks = stderr.match(/\\{[\\s\\S]*?"input_i"[\\s\\S]*?\\}/g);
+if (jsonBlocks && jsonBlocks.length > 0) {
+  try { loudnorm = JSON.parse(jsonBlocks[jsonBlocks.length - 1]); } catch {}
+}
+
+const silence_gaps = [];
+const silRe = /silence_end:\\s*([\\d.]+)\\s*\\|\\s*silence_duration:\\s*([\\d.]+)/g;
+let sm;
+while ((sm = silRe.exec(stderr)) !== null) {
+  const end = Number(sm[1]);
+  const dur = Number(sm[2]);
+  if (Number.isFinite(end) && Number.isFinite(dur)) {
+    silence_gaps.push({ start: Math.round((end - dur) * 1000) / 1000, end: Math.round(end * 1000) / 1000, duration: Math.round(dur * 1000) / 1000 });
+  }
+}
+
+const inputI = loudnorm ? Number(loudnorm.input_i) : null;
+const inputTp = loudnorm ? Number(loudnorm.input_tp) : null;
+const inputLra = loudnorm ? Number(loudnorm.input_lra) : null;
+const clipping = Number.isFinite(inputTp) && inputTp > -0.2;
+
+console.log(JSON.stringify({
+  ok: ln.status === 0,
+  file: path.relative(WORK_REAL, realTarget).split(path.sep).join('/'),
+  duration_s,
+  integrated_lufs: Number.isFinite(inputI) ? inputI : null,
+  true_peak_dbtp: Number.isFinite(inputTp) ? inputTp : null,
+  lra_lu: Number.isFinite(inputLra) ? inputLra : null,
+  clipping,
+  silence_gaps,
+}, null, 2));
 `;
 }

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Panfluence-Proprietary — Copyright (c) Panfluence. All Rights Reserved. Unauthorized copying, reverse engineering, decompilation, modification, redistribution, or derivative works strictly prohibited.
 import { createHash, randomBytes } from 'node:crypto';
 import { createReadStream, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import http from 'node:http';
@@ -53,7 +54,24 @@ export const ACCEPTED_OUTPUT_PIX_FMTS = Object.freeze(['yuv420p', 'yuvj420p']);
 export const DEFAULT_FRAME_TIMEOUT_MS = 60_000;
 export const DEFAULT_WARMUP_FRAME_TIMEOUT_MS = 60_000;
 export const DEFAULT_PAGE_GOTO_TIMEOUT_MS = 120_000;
-export const DEFAULT_VIDEO_SEEK_TIMEOUT_MS = 250;
+export const DEFAULT_VIDEO_SEEK_TIMEOUT_MS = 1500;
+
+export const WEBGL_PRESERVE_DRAWING_BUFFER_INIT_SCRIPT = `(() => {
+  if (typeof HTMLCanvasElement === 'undefined') return;
+  const origGetContext = HTMLCanvasElement.prototype.getContext;
+  if (typeof origGetContext !== 'function' || origGetContext.__pfPreserveWrapped) return;
+  const wrapped = function getContext(type, attrs) {
+    if (type === 'webgl' || type === 'webgl2' || type === 'experimental-webgl') {
+      const merged = (attrs && typeof attrs === 'object')
+        ? Object.assign({}, attrs, { preserveDrawingBuffer: true })
+        : { preserveDrawingBuffer: true };
+      return origGetContext.call(this, type, merged);
+    }
+    return origGetContext.call(this, type, attrs);
+  };
+  wrapped.__pfPreserveWrapped = true;
+  HTMLCanvasElement.prototype.getContext = wrapped;
+})();`;
 export const MAX_CONSECUTIVE_VIDEO_SEEK_TIMEOUTS = 3;
 export const DEFAULT_PROXY_TIMEOUT_MS = 120_000;
 export const MAX_PROXY_TIMEOUT_MS = 420_000;
@@ -334,7 +352,13 @@ export function shouldTranscodeForFastSeek(probe, {
   const gopNum = (probe.gopFrames === null || probe.gopFrames === undefined || probe.gopFrames === '')
     ? null
     : Number(probe.gopFrames);
-  if (gopNum === null || !Number.isFinite(gopNum) || gopNum <= 0 || gopNum > maxGopFrames) {
+  const durNum = (probe.durationS === null || probe.durationS === undefined || probe.durationS === '')
+    ? null
+    : Number(probe.durationS);
+  const effectiveMaxGop = (durNum !== null && Number.isFinite(durNum) && durNum > 0 && durNum <= MAX_ALL_INTRA_PROXY_DURATION_S)
+    ? 1
+    : maxGopFrames;
+  if (gopNum === null || !Number.isFinite(gopNum) || gopNum <= 0 || gopNum > effectiveMaxGop) {
     return { needed: true, reason: 'long_gop' };
   }
   if (hasBFramesNum !== 0) {
@@ -655,7 +679,7 @@ export function buildMjpegEncodeArgs({
     '-framerate', String(targetFps),
     '-i', input,
     '-threads', String(threads),
-    '-vf', `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease:in_range=full:out_range=tv:out_color_matrix=bt709:flags=lanczos,pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2,format=yuv420p`,
+    '-vf', `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease:in_range=full:out_range=tv:out_color_matrix=bt709:flags=lanczos,pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv`,
     ...encArgs,
     '-video_track_timescale', '90000',
     '-an',
@@ -1580,7 +1604,8 @@ export async function prepareFastSeekVideoProxies({
         const clipSwTimeoutMs = explicitSwTimeoutMs ?? computeProxyTimeoutMs(probe?.durationS);
         const clipHwTimeoutMs = explicitHwTimeoutMs ?? computeProxyTimeoutMs(probe?.durationS, { hardware: true });
 
-        if (targetCodec === 'h264' && !hwEncoderFailed && activeHwEncoder !== 'libx264') {
+        const skipVtForAllIntra = (effectiveGop === 1 && activeHwEncoder === 'h264_videotoolbox');
+        if (targetCodec === 'h264' && !hwEncoderFailed && activeHwEncoder !== 'libx264' && !skipVtForAllIntra) {
           const hwCapMs = Math.min(clipHwTimeoutMs, Math.max(1_000, prepDeadline - Date.now()));
           try {
             const hwArgs = buildFastSeekProxyArgs({
@@ -1785,7 +1810,8 @@ export async function seekPageToTime(page, timeSec, {
           if (timedOut) {
             const count = (timeoutCounts.get(v) || 0) + 1;
             timeoutCounts.set(v, count);
-            if (count >= maxTimeouts) {
+            const canQuarantine = Boolean(v.error || v.networkState === 3 || v.readyState < 2 || isElementHidden(v));
+            if (count >= maxTimeouts && canQuarantine) {
               stalledVideos.add(v);
             }
           } else {
@@ -1794,10 +1820,34 @@ export async function seekPageToTime(page, timeSec, {
           resolve();
         }
       };
+      const awaitDecodedFrameThenFinish = () => {
+        if (typeof v.requestVideoFrameCallback === 'function') {
+          let settledVfc = false;
+          const vfcFallback = setTimeout(() => {
+            if (!settledVfc) {
+              settledVfc = true;
+              finish(false);
+            }
+          }, 80);
+          try {
+            v.requestVideoFrameCallback(() => {
+              if (!settledVfc) {
+                settledVfc = true;
+                clearTimeout(vfcFallback);
+                finish(false);
+              }
+            });
+            return;
+          } catch {
+            clearTimeout(vfcFallback);
+          }
+        }
+        finish(false);
+      };
       const onReady = () => finish(false);
       const onSeeked = () => {
         if (v.readyState >= 2) {
-          finish(false);
+          awaitDecodedFrameThenFinish();
         } else {
           v.addEventListener('loadeddata', onReady, { once: true });
           v.addEventListener('canplay', onReady, { once: true });
@@ -1861,7 +1911,7 @@ export async function seekPageToTime(page, timeSec, {
       })()));
     }
 
-    await new Promise((resolve) => requestAnimationFrame(resolve));
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
   }, { t: timeSec, timeoutMs: safeTimeoutMs, maxTimeouts: safeMaxTimeouts });
 }
 
@@ -2020,6 +2070,52 @@ export async function mixMasterAudio({
   mkdirSync(path.dirname(outPath), { recursive: true });
   const safeDur = Math.max(1.0, Number(durationS) || 5.0);
   const threads = String(Math.max(1, Number(ffmpegThreads) || 2));
+  // Cloud V2 Parity (P1-1): confined Director master audio passthrough (art/audio.wav or mixManifest.master_audio_path)
+  if (workDir) {
+    const blockedReals = [];
+    const srDir = path.join(workDir, STYLE_REF_DIR_NAME);
+    if (existsSync(srDir)) {
+      try { blockedReals.push(realpathSync(srDir)); } catch {}
+    }
+    for (const bp of (Array.isArray(blockedPaths) ? blockedPaths : [])) {
+      if (!bp) continue;
+      try {
+        if (existsSync(bp)) {
+          const cr = realpathSync(bp);
+          if (!blockedReals.includes(cr)) blockedReals.push(cr);
+        }
+      } catch {}
+    }
+    const masterRel = (typeof mixManifest?.master_audio_path === 'string' && mixManifest.master_audio_path.trim())
+      ? mixManifest.master_audio_path.trim()
+      : 'art/audio.wav';
+    const masterAudioResolved = isRegularNonSymlinkInWorkDir(workDir, masterRel, blockedReals, platform);
+    if (masterAudioResolved && statSync(masterAudioResolved).size > 44) {
+      await runFfmpegExec(
+        ffmpegPath,
+        [
+          '-y',
+          '-i', masterAudioResolved,
+          '-af', `aformat=sample_rates=48000:channel_layouts=stereo,alimiter=limit=0.95,apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS`,
+          '-threads', threads,
+          '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le',
+          outPath,
+        ],
+        { cwd: path.dirname(outPath), platform, signal },
+      );
+      return {
+        audioPath: outPath,
+        hasVoice: true,
+        usedMasterAudio: true,
+        usedEditedVoice: false,
+        voicePath: null,
+        hasMusic: true,
+        musicFile: masterRel,
+        sfxCount: 0,
+      };
+    }
+  }
+
   const editedVoice = resolveEditedVoiceFromMixManifest(mixManifest, { workDir, blockedPaths, platform });
   const effectiveVoicePath = editedVoice.voicePath || voicePath;
   const activeVoiceSegments = (!editedVoice.voicePath && editedVoice.voiceSegments.length > 0)
@@ -2059,29 +2155,44 @@ export async function mixMasterAudio({
     voiceIdx = idx;
     inputs.push('-i', effectiveVoicePath);
     idx += 1;
+    const voiceCleanChain = 'highpass=f=75,equalizer=f=6800:width_type=q:w=2.0:g=-2.5';
     if (activeVoiceSegments && activeVoiceSegments.length === 1) {
       const seg = activeVoiceSegments[0];
       filters.push(
-        `[${voiceIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=start=${seg.start.toFixed(3)}:end=${seg.end.toFixed(3)},asetpts=PTS-STARTPTS,apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[v_raw]`,
+        `[${voiceIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=start=${seg.start.toFixed(3)}:end=${seg.end.toFixed(3)},asetpts=PTS-STARTPTS,${voiceCleanChain},apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[v_raw]`,
       );
     } else if (activeVoiceSegments && activeVoiceSegments.length > 1) {
       const splitLabels = activeVoiceSegments.map((_, k) => `[vs_${k}]`).join('');
       filters.push(`[${voiceIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit=${activeVoiceSegments.length}${splitLabels}`);
-      const concatLabels = [];
       for (let k = 0; k < activeVoiceSegments.length; k += 1) {
         const seg = activeVoiceSegments[k];
         filters.push(
           `[vs_${k}]atrim=start=${seg.start.toFixed(3)}:end=${seg.end.toFixed(3)},asetpts=PTS-STARTPTS[vc_${k}]`,
         );
-        concatLabels.push(`[vc_${k}]`);
+      }
+      // 25ms triangular acrossfade between adjacent voice segments eliminates jump-cut clicks/pops
+      let prevLbl = '[vc_0]';
+      let prevDur = Math.max(0.02, activeVoiceSegments[0].end - activeVoiceSegments[0].start);
+      for (let k = 1; k < activeVoiceSegments.length; k += 1) {
+        const curDur = Math.max(0.02, activeVoiceSegments[k].end - activeVoiceSegments[k].start);
+        const fadeD = Math.min(0.025, prevDur * 0.3, curDur * 0.3);
+        const nextLbl = k === activeVoiceSegments.length - 1 ? '[vc_joined]' : `[vxf_${k}]`;
+        if (fadeD >= 0.005) {
+          filters.push(`${prevLbl}[vc_${k}]acrossfade=d=${fadeD.toFixed(4)}:c1=tri:c2=tri${nextLbl}`);
+          prevDur = Math.max(0.02, prevDur + curDur - fadeD);
+        } else {
+          filters.push(`${prevLbl}[vc_${k}]concat=n=2:v=0:a=1${nextLbl}`);
+          prevDur = prevDur + curDur;
+        }
+        prevLbl = nextLbl;
       }
       filters.push(
-        `${concatLabels.join('')}concat=n=${activeVoiceSegments.length}:v=0:a=1,apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[v_raw]`,
+        `[vc_joined]${voiceCleanChain},apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[v_raw]`,
       );
     } else {
-      // Pad/trim voice to exact reel duration and convert to 48kHz stereo
+      // Pad/trim voice to exact reel duration, convert to 48kHz stereo, highpass rumble & gently de-ess
       filters.push(
-        `[${voiceIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[v_raw]`,
+        `[${voiceIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,${voiceCleanChain},apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[v_raw]`,
       );
     }
   }
@@ -2105,6 +2216,7 @@ export async function mixMasterAudio({
       `aformat=sample_rates=48000:channel_layouts=stereo`,
       `atrim=start=${startOff.toFixed(3)}:duration=${safeDur.toFixed(3)}`,
       `asetpts=PTS-STARTPTS`,
+      `highpass=f=120`,
       `apad=whole_dur=${safeDur.toFixed(3)}`,
       `atrim=0:${safeDur.toFixed(3)}`,
       `asetpts=PTS-STARTPTS`,
@@ -2117,7 +2229,6 @@ export async function mixMasterAudio({
     if (hasVoice) {
       const duckDb = Math.abs(parseOptNum(musicSpec.duck_db, 9));
       if (duckDb > 0.01) {
-        // Split voice into main bus + sidechain key so music ducks smoothly during speech and breathes in pauses
         filters.push(`[v_raw]asplit=2[v_main][v_key]`);
         const ratio = Math.max(2, Math.min(12, Math.round(duckDb * 0.65)));
         filters.push(
@@ -2140,40 +2251,122 @@ export async function mixMasterAudio({
   for (let s = 0; s < sfxList.length; s += 1) {
     const item = sfxList[s];
     const sIdx = idx;
-    inputs.push('-i', item.resolvedPath);
+    if (item.loop) {
+      inputs.push('-stream_loop', '-1', '-i', item.resolvedPath);
+    } else {
+      inputs.push('-i', item.resolvedPath);
+    }
     idx += 1;
-    const delayMs = Math.max(0, Math.round((Number(item.at_s) || 0) * 1000));
+    const atS = Math.max(0, Number(item.at_s) || 0);
+    const delayMs = Math.max(0, Math.round(atS * 1000));
     const sVol = Number.isFinite(Number(item.volume_db)) ? Number(item.volume_db) : -10;
-    const lbl = `[sfx_${s}]`;
-    filters.push(
-      `[${sIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,volume=${sVol}dB,adelay=${delayMs}|${delayMs},apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS${lbl}`,
+    const trimStart = Number.isFinite(Number(item.trim_start_s)) && Number(item.trim_start_s) > 0
+      ? Number(item.trim_start_s)
+      : 0;
+    const maxRemDur = Math.max(0.05, safeDur - atS);
+    const durOpt = Number.isFinite(Number(item.duration_s)) && Number(item.duration_s) > 0
+      ? Math.min(maxRemDur, Number(item.duration_s))
+      : (item.loop ? maxRemDur : null);
+    const sFadeIn = Number.isFinite(Number(item.fade_in_s)) && Number(item.fade_in_s) > 0
+      ? Number(item.fade_in_s)
+      : 0;
+    const sFadeOut = Number.isFinite(Number(item.fade_out_s)) && Number(item.fade_out_s) > 0
+      ? Number(item.fade_out_s)
+      : 0;
+    const sFilters = ['aformat=sample_rates=48000:channel_layouts=stereo'];
+    if (trimStart > 0 && durOpt !== null) {
+      sFilters.push(`atrim=start=${trimStart.toFixed(3)}:duration=${durOpt.toFixed(3)}`, 'asetpts=PTS-STARTPTS');
+    } else if (trimStart > 0) {
+      sFilters.push(`atrim=start=${trimStart.toFixed(3)}`, 'asetpts=PTS-STARTPTS');
+    } else if (durOpt !== null) {
+      sFilters.push(`atrim=0:${durOpt.toFixed(3)}`, 'asetpts=PTS-STARTPTS');
+    }
+    if (sFadeIn > 0.005) sFilters.push(`afade=t=in:st=0:d=${sFadeIn.toFixed(3)}`);
+    if (sFadeOut > 0.005 && durOpt !== null) {
+      const foSt = Math.max(0, durOpt - sFadeOut);
+      sFilters.push(`afade=t=out:st=${foSt.toFixed(3)}:d=${sFadeOut.toFixed(3)}`);
+    }
+    sFilters.push(
+      `volume=${sVol}dB`,
+      `adelay=${delayMs}|${delayMs}`,
+      `apad=whole_dur=${safeDur.toFixed(3)}`,
+      `atrim=0:${safeDur.toFixed(3)}`,
+      'asetpts=PTS-STARTPTS',
     );
+    const lbl = `[sfx_${s}]`;
+    filters.push(`[${sIdx}:a]${sFilters.join(',')}${lbl}`);
     mixInputs.push(lbl);
   }
 
+  // Build pre-master mix bus, then run 2-pass linear EBU R128 loudnorm (preserves dynamic range / LRA)
+  const preMixFilters = [...filters];
   if (mixInputs.length === 1) {
-    filters.push(
-      `${mixInputs[0]}loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.95,apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[a_out]`,
-    );
+    preMixFilters.push(`${mixInputs[0]}apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[a_pre]`);
   } else {
-    filters.push(
-      `${mixInputs.join('')}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=0:normalize=0,loudnorm=I=-14:TP=-1.5:LRA=11,alimiter=limit=0.95,apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[a_out]`,
-    );
+    preMixFilters.push(`${mixInputs.join('')}amix=inputs=${mixInputs.length}:duration=first:dropout_transition=0:normalize=0,apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[a_pre]`);
   }
 
-  await runFfmpegExec(
-    ffmpegPath,
-    [
-      '-y',
-      ...inputs,
-      '-filter_complex', filters.join(';'),
-      '-map', '[a_out]',
-      '-threads', threads,
-      '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le',
-      outPath,
-    ],
-    { cwd: path.dirname(outPath), platform, signal },
-  );
+  const preMixPath = `${outPath}.premix.wav`;
+  try {
+    await runFfmpegExec(
+      ffmpegPath,
+      [
+        '-y',
+        ...inputs,
+        '-filter_complex', preMixFilters.join(';'),
+        '-map', '[a_pre]',
+        '-threads', threads,
+        '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le',
+        preMixPath,
+      ],
+      { cwd: path.dirname(outPath), platform, signal },
+    );
+
+    // Pass 1: measure true integrated loudness, LRA, true peak, threshold, target offset
+    let linearNormFilter = 'loudnorm=I=-14:TP=-1.5:LRA=11';
+    try {
+      const p1 = await runFfmpegExec(
+        ffmpegPath,
+        [
+          '-nostats', '-hide_banner',
+          '-i', preMixPath,
+          '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json',
+          '-f', 'null', '-',
+        ],
+        { cwd: path.dirname(outPath), platform, signal, timeoutMs: 120_000 },
+      );
+      const m = String(p1.stderr || '').match(/\{[\s\S]*?"input_i"[\s\S]*?\}/);
+      if (m) {
+        const stats = JSON.parse(m[0]);
+        const mi = Number(stats.input_i);
+        const mtp = Number(stats.input_tp);
+        const mlra = Number(stats.input_lra);
+        const mth = Number(stats.input_thresh);
+        const off = Number(stats.target_offset);
+        if ([mi, mtp, mlra, mth, off].every((n) => Number.isFinite(n)) && mi > -65) {
+          linearNormFilter = `loudnorm=I=-14:TP=-1.5:LRA=11:linear=true:measured_I=${mi}:measured_TP=${mtp}:measured_LRA=${mlra}:measured_thresh=${mth}:offset=${off}`;
+        }
+      }
+    } catch {
+      // Fall back cleanly to 1-pass loudnorm if pass-1 measurement fails
+    }
+
+    // Pass 2: apply linear loudnorm + gentle true-peak limiter
+    await runFfmpegExec(
+      ffmpegPath,
+      [
+        '-y',
+        '-i', preMixPath,
+        '-af', `${linearNormFilter},alimiter=limit=0.95,apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS`,
+        '-threads', threads,
+        '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le',
+        outPath,
+      ],
+      { cwd: path.dirname(outPath), platform, signal },
+    );
+  } finally {
+    try { rmSync(preMixPath, { force: true }); } catch {}
+  }
 
   return {
     audioPath: outPath,
@@ -2604,6 +2797,10 @@ export async function setupAndPreloadRenderPage(page, {
   signal = null,
   pageErrors = null,
 } = {}) {
+  // Force preserveDrawingBuffer: true on WebGL/WebGL2 contexts so Three.js / shaders never capture black frames
+  if (typeof page.addInitScript === 'function') {
+    await page.addInitScript(WEBGL_PRESERVE_DRAWING_BUFFER_INIT_SCRIPT);
+  }
   // Block all non-loopback network egress so Chromium cannot leak local assets or depend on external CDNs
   await page.route('**/*', (route) => {
     const u = route.request().url();
@@ -3449,19 +3646,11 @@ export async function renderV2Timeline({
     signal,
   });
 
-  // Final mux with promo-preserving MP4 metadata & +faststart
+  // Final mux with clean public MP4 metadata & +faststart (NEVER bake internal instructions/asks/notes into MP4 tags!)
   const brief = bundle?.brief || {};
-  const metaTitle = cleanLine(brief.title || 'Panfluence Reel').slice(0, 160);
-  const metaCommentParts = [];
-  if (bundle?.job_id) metaCommentParts.push(`panfluence_job_id=${bundle.job_id}`);
-  const briefExcerpt = typeof buildPromoExcerptFn === 'function'
-    ? buildPromoExcerptFn(brief, { maxChars: 1200, includeTitle: false })
-    : '';
-  if (briefExcerpt) metaCommentParts.push(briefExcerpt);
-  const metaComment = metaCommentParts.join(' | ');
+  const metaTitle = cleanLine(brief.title || 'Reel').slice(0, 160) || 'Reel';
   const metaArgs = [
     '-metadata', `title=${metaTitle}`,
-    ...(metaComment ? ['-metadata', `comment=${metaComment}`] : []),
   ];
 
   await runFfmpegExec(

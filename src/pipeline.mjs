@@ -1,5 +1,7 @@
+// SPDX-License-Identifier: LicenseRef-Panfluence-Proprietary — Copyright (c) Panfluence. All Rights Reserved. Unauthorized copying, reverse engineering, decompilation, modification, redistribution, or derivative works strictly prohibited.
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import {
   atomicWriteFile,
@@ -428,8 +430,7 @@ export function sanitizeSocialDescription(rawText, brief = {}, fallbackTitle = '
   if (!text) text = fallbackTitle || 'New Reel';
 
   const PROMO_SUFFIX = '\n\nMade with Panfluence.';
-  const promoBrief = Boolean(safeBrief.promo_only)
-    || PANFLUENCE_SIGNAL_RE.test(buildPromoPreservingExcerpt(safeBrief, { maxChars: 1200, includeTitle: false }));
+  const promoBrief = Boolean(safeBrief.promo_only);
   const needsPromo = promoBrief && !PANFLUENCE_SIGNAL_RE.test(text);
   if (needsPromo) {
     const maxBody = Math.max(0, 2000 - PROMO_SUFFIX.length);
@@ -651,6 +652,97 @@ function safeRemoveDir(dirPath) {
   }
 }
 
+/**
+ * Zero-trace IP cleanup: immediately wipe sensitive ephemeral job files
+ * (_style_ref/*, template_spec.json, brief.json, hero.json, bundle.json, inputs/template/*).
+ * Call ONLY on completed, cancelled, confirmed terminal failure (requeued !== true),
+ * or startup sweep of stale non-active dirs — NEVER on paused/resumable checkpoints!
+ */
+export function wipeSensitiveJobFiles(jobRoot) {
+  if (!jobRoot || typeof jobRoot !== 'string') return;
+  const targets = [
+    path.join(jobRoot, '_style_ref'),
+    path.join(jobRoot, 'work', '_style_ref'),
+    path.join(jobRoot, 'work', 'template_spec.json'),
+    path.join(jobRoot, 'work', 'brief.json'),
+    path.join(jobRoot, 'work', 'hero.json'),
+    path.join(jobRoot, 'bundle.json'),
+    path.join(jobRoot, 'inputs', 'template'),
+  ];
+  for (const t of targets) {
+    try {
+      rmSync(t, { recursive: true, force: true });
+    } catch {
+      // best-effort wipe
+    }
+  }
+}
+
+/**
+ * Startup sweep of stale/orphaned non-active job directories under jobsDir.
+ * Preserves any directory listed in activeJobIds AND any valid resumable checkpoint younger than maxStaleAgeMs.
+ */
+export function sweepStaleJobDirs(jobsRoot, {
+  activeJobIds = new Set(),
+  maxStaleAgeMs = 24 * 60 * 60 * 1000,
+  nowMs = Date.now(),
+} = {}) {
+  const swept = [];
+  if (!jobsRoot || typeof jobsRoot !== 'string' || !existsSync(jobsRoot)) return swept;
+  const resolvedRoot = path.resolve(jobsRoot);
+  // Safety guard: NEVER sweep filesystem root, home directory, or system tmpdir!
+  const forbiddenRoots = new Set([
+    path.parse(resolvedRoot).root,
+    path.resolve(os.tmpdir()),
+    path.resolve(os.homedir()),
+  ]);
+  if (forbiddenRoots.has(resolvedRoot)) return swept;
+
+  const activeSet = activeJobIds instanceof Set ? activeJobIds : new Set(activeJobIds || []);
+  let entries = [];
+  try {
+    entries = readdirSync(resolvedRoot, { withFileTypes: true });
+  } catch {
+    return swept;
+  }
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    const jid = ent.name;
+    if (activeSet.has(jid)) continue;
+    const dir = path.join(resolvedRoot, jid);
+    // Only sweep directories that contain at least one Panfluence job marker (never unrelated directories)
+    const hasJobMarker = (
+      existsSync(path.join(dir, 'checkpoint.json'))
+      || existsSync(path.join(dir, 'bundle.json'))
+      || existsSync(path.join(dir, 'work', 'brief.json'))
+      || existsSync(path.join(dir, 'work', 'template_spec.json'))
+      || existsSync(path.join(dir, 'work', '_style_ref'))
+      || existsSync(path.join(dir, 'inputs', 'template'))
+    );
+    if (!hasJobMarker) continue;
+
+    const ckptPath = path.join(dir, 'checkpoint.json');
+    let isFreshResumable = false;
+    if (existsSync(ckptPath)) {
+      try {
+        const st = statSync(ckptPath);
+        const ageMs = Math.max(0, nowMs - st.mtimeMs);
+        const raw = JSON.parse(readFileSync(ckptPath, 'utf8'));
+        if (raw && typeof raw === 'object' && raw.job_id && ageMs < maxStaleAgeMs) {
+          isFreshResumable = true;
+        }
+      } catch {
+        isFreshResumable = false;
+      }
+    }
+    if (isFreshResumable) continue;
+    wipeSensitiveJobFiles(dir);
+    safeRemoveDir(dir);
+    swept.push(jid);
+  }
+  return swept;
+}
+
 function collectBundleAssets(bundle) {
   const out = [];
   for (const list of [bundle?.assets, bundle?.template_assets, bundle?.audio_assets]) {
@@ -786,6 +878,8 @@ export async function executeJob({
   let transientAttempt = 0;
   let lastQualityGateSig = null;
   let consecutiveSameQualityGate = 0;
+  let qualityGateReauthored = false;
+  let qualityGateDiagnostic = '';
   const resetAttemptCounters = () => {
     pauseAttempt = 0;
     transientAttempt = 0;
@@ -911,10 +1005,17 @@ export async function executeJob({
           bundle_version: bundle.bundle_version || 2,
           job_id: bundle.job_id || jobId,
           render_profile: bundle.render_profile || { width: 1080, height: 1920, fps: 30 },
+          ...(bundle.ai_preferences ? { ai_preferences: bundle.ai_preferences } : {}),
+          ...(bundle.capabilities ? { capabilities: bundle.capabilities } : {}),
           ...(bundle.default_voice ? { default_voice: bundle.default_voice } : {}),
           ...(bundle.inferred_gender ? { inferred_gender: bundle.inferred_gender } : {}),
           ...(bundle.default_gender ? { default_gender: bundle.default_gender } : {}),
+          ...(bundle.voice_status ? { voice_status: bundle.voice_status } : {}),
+          ...(bundle.voice_poll_url ? { voice_poll_url: bundle.voice_poll_url } : {}),
+          ...(bundle.voice_retry_after_s ? { voice_retry_after_s: bundle.voice_retry_after_s } : {}),
+          ...(bundle.voice_error ? { voice_error: bundle.voice_error } : {}),
           ...(bundle.words_manifest ? { words_manifest: bundle.words_manifest } : {}),
+          ...(typeof bundle.director_brief === 'string' && bundle.director_brief.trim() ? { director_brief: bundle.director_brief } : {}),
           brief: bundle.brief || {},
           template: bundle.template || null,
           assets: stripUrls(bundle.assets),
@@ -967,7 +1068,56 @@ export async function executeJob({
           }
           if (pauseAttempt === 0) await reportBestEffort('voice', 20, 'Voice in the booth');
           const sourceAsset = downloadedAssets.find((a) => a.kind === 'source' && a.localPath && existsSync(a.localPath));
-          const serverVoiceAsset = downloadedAssets.find((a) => a.kind === 'server_voice' && a.localPath && existsSync(a.localPath));
+          let serverVoiceAsset = downloadedAssets.find((a) => a.kind === 'server_voice' && a.localPath && existsSync(a.localPath));
+          const requestedVoiceSpec = String(bundle?.brief?.voice || bundle?.template?.voice || '').trim();
+          const isExplicitCloneVoice = /^clone:/i.test(requestedVoiceSpec);
+
+          // P0-2: Poll decoupled async /voice endpoint up to 10m when Qwen3-TTS clone synthesis is still pending
+          if (!dryRun && !serverVoiceAsset && bundle.voice_status === 'pending' && client && typeof client.getJobVoice === 'function') {
+            const voicePollDeadline = Date.now() + 10 * 60_000;
+            let pollCount = 0;
+            while (Date.now() < voicePollDeadline) {
+              if (signal?.aborted) {
+                throw new WorkerInterruptedError('Worker shutdown aborted Stage 2 async voice poll');
+              }
+              const retryMs = Math.max(2000, Math.min(10_000, (Number(bundle.voice_retry_after_s) || 5) * 1000));
+              if (pollCount > 0) await sleepFn(retryMs, signal);
+              pollCount += 1;
+              const vPoll = await client.getJobVoice(jobId, leaseToken, { signal });
+              if (!vPoll || vPoll.status === 'none') {
+                bundle.voice_status = 'none';
+                break;
+              }
+              if (vPoll.status === 'ready' && vPoll.voice_audio_url) {
+                bundle.voice_status = 'ready';
+                bundle.voice_audio_url = vPoll.voice_audio_url;
+                if (vPoll.words_manifest) bundle.words_manifest = vPoll.words_manifest;
+                const voiceDest = safeJobPath(inputsDir, 'server_voice.wav');
+                mkdirSync(path.dirname(voiceDest), { recursive: true });
+                const vBytes = await client.downloadFile(vPoll.voice_audio_url, voiceDest, { leaseToken, ...(signal ? { signal } : {}) });
+                serverVoiceAsset = { kind: 'server_voice', name: 'server_voice.wav', localPath: voiceDest, downloadedBytes: vBytes };
+                downloadedAssets.push(serverVoiceAsset);
+                break;
+              }
+              if (vPoll.status === 'failed') {
+                bundle.voice_status = 'failed';
+                bundle.voice_error = String(vPoll.error || 'Cloned voice synthesis failed');
+                break;
+              }
+              bundle.voice_retry_after_s = Number(vPoll.retry_after_s) || 5;
+            }
+            if (bundle.voice_status === 'pending') {
+              throw new Error('Server cloned voice synthesis timed out while waiting for GPU worker; will retry automatically.');
+            }
+          }
+
+          // P0-2: NEVER silently replace an explicit operator clone:* voice with Edge-TTS/Kokoro when clone failed!
+          if (!dryRun && isExplicitCloneVoice && !serverVoiceAsset && !bundle.voice_audio_url && bundle.voice_status === 'failed') {
+            const cloneErr = new Error(bundle.voice_error || 'Your cloned voice did not synthesize clearly for this script.');
+            cloneErr.isCloneVoiceFailed = true;
+            throw cloneErr;
+          }
+
           voiceResult = await voiceFn({
             brief: bundle.brief || {},
             template: bundle.template || null,
@@ -995,6 +1145,7 @@ export async function executeJob({
             scriptText,
             nativeWordTimings: voiceResult?.wordTimings || null,
             language: [bundle?.brief?.language, bundle?.language, voiceResult?.language].map((v) => (typeof v === 'string' ? v.trim() : '')).find((v) => v && v.toLowerCase() !== 'source') || null,
+            vocabulary: bundle?.brief?.vocabulary || null,
             fps,
             fallbackDurationS: dryRun ? 4.0 : 6.0,
             workDir,
@@ -1144,6 +1295,7 @@ export async function executeJob({
           log,
           resumeSessionId: resumeSess?.session_id || null,
           resumeProvider: resumeSess?.provider || null,
+          ...(qualityGateDiagnostic ? { extraDiagnostic: qualityGateDiagnostic } : {}),
           onProgress: (pct, msg) => {
             reportBestEffort('authoring', pct, msg).catch(() => {});
           },
@@ -1439,6 +1591,7 @@ export async function executeJob({
         },
       }, signal ? { signal } : undefined);
       log(`Completed job ${jobId} -> ${done.status} (${reelHash.bytes} bytes)`);
+      wipeSensitiveJobFiles(jobRoot);
       safeRemoveDir(jobRoot);
       return done;
     } catch (rawErr) {
@@ -1458,7 +1611,8 @@ export async function executeJob({
       }
 
       if (cls.kind === 'cancelled') {
-        log(`Job ${jobId} was cancelled or removed on server; cleaning up local checkpoint.`);
+        log(`Job ${jobId} was cancelled or removed on server; wiping sensitive files and cleaning up local checkpoint.`);
+        wipeSensitiveJobFiles(jobRoot);
         safeRemoveDir(jobRoot);
         throw err;
       }
@@ -1484,6 +1638,7 @@ export async function executeJob({
           failRes = null;
         }
         if (failRes && failRes.requeued !== true) {
+          wipeSensitiveJobFiles(jobRoot);
           safeRemoveDir(jobRoot);
         }
         throw err;
@@ -1518,6 +1673,19 @@ export async function executeJob({
         throw err;
       }
       const isQualityGate = Boolean(err && (err.isQualityGateError || err.name === 'QualityGateError'));
+      if (isQualityGate && currentStage === 'render' && !qualityGateReauthored) {
+        qualityGateReauthored = true;
+        qualityGateDiagnostic = String(err?.message || diag || 'Render failed visual quality gate');
+        lastQualityGateSig = null;
+        consecutiveSameQualityGate = 0;
+        log(`Job ${jobId} hit Stage 4 QualityGateError; pruning author checkpoint and re-invoking Director once with diagnostic: ${qualityGateDiagnostic}`);
+        try {
+          const curCkpt = readCheckpoint(jobRoot) || createEmptyCheckpoint(jobId, leaseToken);
+          pruneDownstreamStages(curCkpt, 'voice');
+          writeCheckpoint(jobRoot, curCkpt);
+        } catch {}
+        continue;
+      }
       if (isQualityGate) {
         // Normalize numeric metrics (e.g. mean luma 1.23 vs 1.25, MAD=0.001 vs 0.002) so metric jitter doesn't defeat deterministic detection
         const sig = String(err.message || 'QualityGateError').trim().replace(/\d+(?:\.\d+)?/g, '#');

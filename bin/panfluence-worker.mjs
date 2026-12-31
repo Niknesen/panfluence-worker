@@ -1,5 +1,8 @@
 #!/usr/bin/env node
+// SPDX-License-Identifier: LicenseRef-Panfluence-Proprietary — Copyright (c) Panfluence. All Rights Reserved. Unauthorized copying, reverse engineering, decompilation, modification, redistribution, or derivative works strictly prohibited.
+import { existsSync } from 'node:fs';
 import os from 'node:os';
+import path from 'node:path';
 import {
   defaultEntryPath,
   getAutoStartStatus,
@@ -188,6 +191,20 @@ async function main() {
 
   if (opts.status) {
     const st = await getAutoStartStatus({ configPath: explicitCfgPath || null });
+    try {
+      const homeDir = panfluenceHome();
+      const hi = await collectHostInfo({ home: homeDir, probeAuth: false });
+      const threeCand = path.join(homeDir, 'runtime', 'node_modules', 'three', 'package.json');
+      st.capabilities = {
+        has_blender: Boolean(hi?.has_blender || hi?.blender_path),
+        blender_path: hi?.blender_path || null,
+        has_three: existsSync(threeCand),
+        has_python3: Boolean(hi?.has_python3 || hi?.python3_path),
+        python3_path: hi?.python3_path || null,
+        has_pillow: Boolean(hi?.has_pillow),
+        has_rembg: Boolean(hi?.has_rembg),
+      };
+    } catch {}
     process.stdout.write(`${JSON.stringify(st, null, 2)}\n`);
     return;
   }

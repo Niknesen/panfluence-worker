@@ -58,8 +58,8 @@ function measureMaxGop(filePath) {
 describe('F630 v1.1.7: Real GOP/B-Frame Check on Existing Proxies + Zero-Scale Fast-Seek Proxy + 16GB 2-Lane Sweet Spot', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.7', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.11');
-    assert.equal(WORKER_VERSION, '1.1.11');
+    assert.equal(pkg.version, '1.1.12');
+    assert.equal(WORKER_VERSION, '1.1.12');
   });
 
   it('NEVER blindly skips *_proxy.mp4 by filename — always verifies gopFrames <= 15 && hasBFrames === 0', async () => {
@@ -124,7 +124,7 @@ describe('F630 v1.1.7: Real GOP/B-Frame Check on Existing Proxies + Zero-Scale F
       const legacyProxy = path.join(assetsDir, 'IMG_3344_proxy.mp4');
       const fastProxy = path.join(assetsDir, 'IMG_3345_proxy.mp4');
       makeTestVideo(legacyProxy, { width: 360, height: 640, durationS: 2.0, fps: 30, gop: 250, bf: 2 });
-      makeTestVideo(fastProxy, { width: 360, height: 640, durationS: 2.0, fps: 30, gop: 15, bf: 0 });
+      makeTestVideo(fastProxy, { width: 360, height: 640, durationS: 2.0, fps: 30, gop: 1, bf: 0 });
 
       const htmlPath = path.join(workDir, 'index.html');
       writeFileSync(

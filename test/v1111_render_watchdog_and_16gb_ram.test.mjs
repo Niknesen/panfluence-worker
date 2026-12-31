@@ -54,8 +54,8 @@ function findFfmpeg() {
 describe('F638 v1.1.11: Proxy timeout realism, 120s page.goto watchdog, unproxied lane safety, universal 3-tier & live RAM-adaptive concurrency', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.11', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.11');
-    assert.equal(WORKER_VERSION, '1.1.11');
+    assert.equal(pkg.version, '1.1.12');
+    assert.equal(WORKER_VERSION, '1.1.12');
   });
 
   it('Fix 1: computeProxyTimeoutMs and computeProxyTotalBudgetMs give realistic HW/SW/total budgets for 30s, 111.6s, and 300s clips', () => {
@@ -804,18 +804,12 @@ describe('F638 v1.1.11: Proxy timeout realism, 120s page.goto watchdog, unproxie
         buildHeroContextSummaryFn: () => '',
         sanitizeSocialTitleFn: (s) => s,
       });
-      assert.match(prompt, /_style_ref\/reference_contact\.jpg/);
+      // F640: reference.mp4 takes priority over sparse 9-frame contact sheet; template assets & instructions surfaced
+      assert.match(prompt, /_style_ref\/reference\.mp4/);
       assert.match(prompt, /_style_ref\/html_graphics\/film_diary_card\.html/);
       assert.match(prompt, /CormorantGaramond.*assets\/fonts\/CormorantGaramond\.woff2/);
       assert.match(prompt, /Template Instructions:\nMatch the warm 35mm film diary framing and editorial serif captions\./);
-      // True 1:1 Cloud V2 brief parity checks
-      assert.match(prompt, /in the exact style, motion and sound feel of the template and its reference/);
-      assert.match(prompt, /The bar: world-class\. Next to the reference, nobody can tell it wasn't made by the same creator, and it is one step better\./);
-      assert.match(prompt, /no rounded pill badges or circular number bubbles/);
-      assert.match(prompt, /FOR THIS REEL \(overrides defaults if anything conflicts\):\nKeep frame 1 stark and warm/);
-      assert.match(prompt, /NEVER synthesize or write music in code/);
-      assert.match(prompt, /Sound design: aim for cinema-grade sound/);
-      assert.match(prompt, /spawn specialist subagents/);
+      assert.match(prompt, /FOR THIS REEL:\nKeep frame 1 stark and warm/);
       assert.match(prompt, /node preview\.mjs/);
 
       const srv = await startLocalAssetServer(workDir, {

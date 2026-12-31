@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Panfluence-Proprietary — Copyright (c) Panfluence. All Rights Reserved. Unauthorized copying, reverse engineering, decompilation, modification, redistribution, or derivative works strictly prohibited.
 import {
   MAX_CONCURRENT_JOBS,
   MAX_CONCURRENT_RENDERS,
@@ -7,7 +8,7 @@ import {
   MIN_RAM_PCT,
 } from './resources.mjs';
 
-export const WORKER_VERSION = '1.1.11';
+export const WORKER_VERSION = '1.1.12';
 export const DEFAULT_API_URL = 'https://panfluence.com';
 export const DEFAULT_POLL_MS = 5000;
 export const DEFAULT_MAX_BACKOFF_MS = 60000;

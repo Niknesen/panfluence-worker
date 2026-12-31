@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Panfluence-Proprietary — Copyright (c) Panfluence. All Rights Reserved. Unauthorized copying, reverse engineering, decompilation, modification, redistribution, or derivative works strictly prohibited.
 import { randomBytes } from 'node:crypto';
 import { createReadStream, createWriteStream, renameSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
@@ -110,6 +111,7 @@ export async function withRetry(fn, {
 }
 
 export const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+export const DEFAULT_BUNDLE_TIMEOUT_MS = 180_000;
 export const DEFAULT_UPLOAD_TIMEOUT_MS = 120_000;
 export const DEFAULT_UPLOAD_STALL_TIMEOUT_MS = 45_000;
 export const MAX_UPLOAD_TIMEOUT_MS = 600_000;
@@ -224,13 +226,121 @@ export class LocalWorkerClient {
     return this._json('POST', '/v1/local-worker/claim', payload);
   }
 
-  getBundle(jobId, leaseToken, { signal = null } = {}) {
+  getBundle(jobId, leaseToken, { signal = null, timeoutMs = null } = {}) {
+    const bundleTimeoutMs = timeoutMs != null
+      ? Math.max(100, Number(timeoutMs) || DEFAULT_BUNDLE_TIMEOUT_MS)
+      : Math.max(this.requestTimeoutMs, DEFAULT_BUNDLE_TIMEOUT_MS);
     return withRetry(
       () => this._json('GET', `/v1/local-worker/jobs/${encodeURIComponent(jobId)}/bundle`, undefined, {
         'X-RF-Lease-Token': leaseToken,
-      }, { signal }),
+      }, { signal, timeoutMs: bundleTimeoutMs }),
       { ...this.retry, signal },
     );
+  }
+
+  getJobVoice(jobId, leaseToken, { signal = null } = {}) {
+    return withRetry(
+      () => this._json('GET', `/v1/local-worker/jobs/${encodeURIComponent(jobId)}/voice`, undefined, {
+        'X-RF-Lease-Token': leaseToken,
+      }, { signal, timeoutMs: Math.max(this.requestTimeoutMs, 60_000) }),
+      { ...this.retry, maxAttempts: Math.min(2, this.retry.maxAttempts), signal },
+    );
+  }
+
+  searchLibrary(jobId, leaseToken, { query = '', kind = 'all', limit = 12 } = {}) {
+    const qs = new URLSearchParams({
+      q: String(query || ''),
+      kind: String(kind || 'all'),
+      limit: String(Math.max(1, Math.min(24, Number(limit) || 12))),
+    });
+    return withRetry(
+      () => this._json(
+        'GET',
+        `/v1/local-worker/jobs/${encodeURIComponent(jobId)}/library/search?${qs.toString()}`,
+        undefined,
+        { 'X-RF-Lease-Token': leaseToken },
+      ),
+      { ...this.retry, maxAttempts: Math.min(2, this.retry.maxAttempts) },
+    );
+  }
+
+  async fetchLibraryAssetBytes(jobId, leaseToken, assetId) {
+    const clean = String(assetId || '').trim();
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(clean)) {
+      throw new WorkerApiError('Invalid library asset_id', { status: 400 });
+    }
+    const res = await this.fetchFn(
+      `${this.apiUrl}/v1/local-worker/jobs/${encodeURIComponent(jobId)}/library/${encodeURIComponent(clean)}`,
+      {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          Authorization: `Bearer ${this.token}`,
+          'X-RF-Lease-Token': leaseToken,
+          'User-Agent': `panfluence-worker/${WORKER_VERSION}`,
+        },
+      },
+    );
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location') || '';
+      if (!loc.startsWith('https://')) {
+        throw new WorkerApiError('Refused non-HTTPS library redirect', { status: 502 });
+      }
+      const signedRes = await this.fetchFn(loc, {
+        method: 'GET',
+        redirect: 'error',
+        headers: { 'User-Agent': `panfluence-worker/${WORKER_VERSION}` },
+      });
+      if (!signedRes.ok) {
+        throw new WorkerApiError(`Library signed download failed (HTTP ${signedRes.status})`, { status: signedRes.status });
+      }
+      return {
+        buffer: Buffer.from(await signedRes.arrayBuffer()),
+        contentType: signedRes.headers.get('content-type') || 'application/octet-stream',
+      };
+    }
+    if (!res.ok) {
+      throw new WorkerApiError(`Library download failed (HTTP ${res.status})`, { status: res.status });
+    }
+    return {
+      buffer: Buffer.from(await res.arrayBuffer()),
+      contentType: res.headers.get('content-type') || 'application/octet-stream',
+    };
+  }
+
+  searchMusic({ query = '', energy = '', instrumental = false, limit = 16 } = {}) {
+    const qs = new URLSearchParams({
+      q: String(query || ''),
+      ...(energy ? { energy: String(energy) } : {}),
+      ...(instrumental ? { instrumental: '1' } : {}),
+      limit: String(Math.max(1, Math.min(32, Number(limit) || 16))),
+    });
+    return withRetry(
+      () => this._json('GET', `/v1/local-worker/media/music/search?${qs.toString()}`),
+      { ...this.retry, maxAttempts: Math.min(2, this.retry.maxAttempts) },
+    );
+  }
+
+  async fetchMusicBytes(itemId) {
+    const clean = String(itemId || '').trim().toLowerCase();
+    if (!/^[0-9a-f]{16}$/.test(clean)) {
+      throw new WorkerApiError('Invalid music id', { status: 400 });
+    }
+    const res = await this.fetchFn(`${this.apiUrl}/v1/local-worker/media/music/${clean}`, {
+      method: 'GET',
+      redirect: 'error',
+      headers: {
+        Authorization: `Bearer ${this.token}`,
+        'User-Agent': `panfluence-worker/${WORKER_VERSION}`,
+      },
+    });
+    if (!res.ok) {
+      throw new WorkerApiError(`Music download failed (HTTP ${res.status})`, { status: res.status });
+    }
+    return {
+      buffer: Buffer.from(await res.arrayBuffer()),
+      contentType: res.headers.get('content-type') || 'audio/mpeg',
+    };
   }
 
   reportProgress(jobId, { leaseToken, stage, percent, message, checkpointStage = null, pausedReason = null, signal = null }) {
