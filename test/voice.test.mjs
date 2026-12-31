@@ -450,9 +450,9 @@ test('R2 regression: Edge-TTS retries transient ECONNRESET once, falls back from
     assert.equal(res1.voiceId, 'ru-RU-DmitryNeural');
     assert.equal(existsSync(out1), true);
 
-    // 2. Explicit ru-RU-DmitryNeural that resets 100% falls back cleanly to ru-RU-SvetlanaNeural
+    // 2. v1.1.14: Same-gender fallback ONLY (en-US-AndrewNeural -> en-US-BrianNeural; NEVER cross-gender flip DmitryNeural -> SvetlanaNeural!)
     const seenVoices = [];
-    class FailDmitryWs {
+    class FailAndrewWs {
       constructor() {
         this._l = new Map();
         queueMicrotask(() => this._emit('open', {}));
@@ -464,10 +464,10 @@ test('R2 regression: Edge-TTS retries transient ECONNRESET once, falls back from
       _emit(t, ev) { for (const fn of (this._l.get(t) || [])) fn(ev); }
       send(msg) {
         if (msg.includes('Path:ssml')) {
-          const isDmitry = msg.includes('DmitryNeural');
-          seenVoices.push(isDmitry ? 'Dmitry' : 'Svetlana');
+          const isAndrew = msg.includes('AndrewNeural');
+          seenVoices.push(isAndrew ? 'Andrew' : 'Brian');
           queueMicrotask(() => {
-            if (isDmitry) {
+            if (isAndrew) {
               this._emit('error', new Error('read ECONNRESET'));
             } else {
               this._emit('message', { data: makeAudioFrame() });
@@ -480,14 +480,14 @@ test('R2 regression: Edge-TTS retries transient ECONNRESET once, falls back from
     }
     const out2 = path.join(tmp, 'fallback.mp3');
     const res2 = await synthesizeWithEdgeTts({
-      text: 'Тест резервного голоса.',
+      text: 'Testing same-gender fallback.',
       outPath: out2,
-      voice: 'ru-RU-DmitryNeural',
-      language: 'ru',
-      WebSocketCtor: FailDmitryWs,
+      voice: 'en-US-AndrewNeural',
+      language: 'en',
+      WebSocketCtor: FailAndrewWs,
     });
-    assert.equal(res2.voiceId, 'ru-RU-SvetlanaNeural');
-    assert.ok(seenVoices.includes('Dmitry') && seenVoices.includes('Svetlana'));
+    assert.equal(res2.voiceId, 'en-US-BrianNeural');
+    assert.ok(seenVoices.includes('Andrew') && seenVoices.includes('Brian'));
     assert.equal(existsSync(out2), true);
 
     // 3. Cyrillic spelling variants (Панфлуенс / Панфлюэнс) preserved in truncated excerpts

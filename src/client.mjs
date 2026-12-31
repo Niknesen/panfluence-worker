@@ -247,11 +247,13 @@ export class LocalWorkerClient {
     );
   }
 
-  searchLibrary(jobId, leaseToken, { query = '', kind = 'all', limit = 12 } = {}) {
+  searchLibrary(jobId, leaseToken, { query = '', kind = 'all', limit = 12, offset = 0 } = {}) {
+    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
     const qs = new URLSearchParams({
       q: String(query || ''),
       kind: String(kind || 'all'),
-      limit: String(Math.max(1, Math.min(24, Number(limit) || 12))),
+      limit: String(Math.max(1, Math.min(64, Number(limit) || 12))),
+      ...(safeOffset > 0 ? { offset: String(safeOffset) } : {}),
     });
     return withRetry(
       () => this._json(
@@ -266,7 +268,7 @@ export class LocalWorkerClient {
 
   async fetchLibraryAssetBytes(jobId, leaseToken, assetId) {
     const clean = String(assetId || '').trim();
-    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(clean)) {
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(clean) || clean.includes('..')) {
       throw new WorkerApiError('Invalid library asset_id', { status: 400 });
     }
     const res = await this.fetchFn(
@@ -308,12 +310,14 @@ export class LocalWorkerClient {
     };
   }
 
-  searchMusic({ query = '', energy = '', instrumental = false, limit = 16 } = {}) {
+  searchMusic({ query = '', energy = '', instrumental = false, limit = 16, offset = 0 } = {}) {
+    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
     const qs = new URLSearchParams({
       q: String(query || ''),
       ...(energy ? { energy: String(energy) } : {}),
       ...(instrumental ? { instrumental: '1' } : {}),
-      limit: String(Math.max(1, Math.min(32, Number(limit) || 16))),
+      limit: String(Math.max(1, Math.min(64, Number(limit) || 16))),
+      ...(safeOffset > 0 ? { offset: String(safeOffset) } : {}),
     });
     return withRetry(
       () => this._json('GET', `/v1/local-worker/media/music/search?${qs.toString()}`),
@@ -408,11 +412,13 @@ export class LocalWorkerClient {
     });
   }
 
-  searchMedia({ kind = 'image', query = '', limit = 8 } = {}) {
+  searchMedia({ kind = 'image', query = '', limit = 8, offset = 0 } = {}) {
+    const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
     const qs = new URLSearchParams({
       kind: String(kind || 'image'),
       q: String(query || ''),
-      limit: String(Math.max(1, Math.min(12, Number(limit) || 8))),
+      limit: String(Math.max(1, Math.min(32, Number(limit) || 8))),
+      ...(safeOffset > 0 ? { offset: String(safeOffset) } : {}),
     });
     return withRetry(
       () => this._json('GET', `/v1/local-worker/media/search?${qs.toString()}`),
@@ -442,7 +448,13 @@ export class LocalWorkerClient {
     };
   }
 
-  async generateImage({ jobId, leaseToken, prompt, aspect = '9:16', size = 'fast', steps = 8, seed = null, matte = false }) {
+  async generateImage({ jobId, leaseToken, prompt, aspect = '9:16', size = 'fast', width = null, height = null, steps = 8, seed = null, matte = false }) {
+    const safeWidth = (width !== null && width !== undefined && width !== '' && Number.isFinite(Number(width)) && Number(width) > 0)
+      ? Math.max(256, Math.min(2048, Math.round(Number(width))))
+      : null;
+    const safeHeight = (height !== null && height !== undefined && height !== '' && Number.isFinite(Number(height)) && Number(height) > 0)
+      ? Math.max(256, Math.min(2048, Math.round(Number(height))))
+      : null;
     const res = await this.fetchFn(`${this.apiUrl}/v1/local-worker/media/generate-image`, {
       method: 'POST',
       redirect: 'error',
@@ -457,7 +469,9 @@ export class LocalWorkerClient {
         prompt: String(prompt || ''),
         aspect: String(aspect || '9:16'),
         size: String(size || 'fast'),
-        steps: Math.max(4, Math.min(20, Number(steps) || 8)),
+        ...(safeWidth !== null ? { width: safeWidth } : {}),
+        ...(safeHeight !== null ? { height: safeHeight } : {}),
+        steps: Math.max(1, Math.min(30, Math.round(Number(steps) || 8))),
         ...(seed !== null && seed !== undefined && Number.isFinite(Number(seed)) ? { seed: Number(seed) } : {}),
         matte: Boolean(matte),
       }),

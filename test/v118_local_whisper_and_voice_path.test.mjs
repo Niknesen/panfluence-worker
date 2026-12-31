@@ -199,8 +199,8 @@ export const chromium = {
 describe('F631 v1.1.8: Built-In Local ONNX Whisper ASR + Edited Voice Cut Support', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.8', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.13');
-    assert.equal(WORKER_VERSION, '1.1.13');
+    assert.equal(pkg.version, '1.1.14');
+    assert.equal(WORKER_VERSION, '1.1.14');
     assert.equal(existsSync(DEFAULT_WHISPER_WORKER_SCRIPT), true);
   });
 
@@ -471,16 +471,31 @@ describe('F631 v1.1.8: Built-In Local ONNX Whisper ASR + Edited Voice Cut Suppor
       assert.ok(ok.voice_resolved_path && ok.voice_resolved_path.endsWith(path.join('assets', 'voice_cut.wav')));
       assert.equal(ok.duration_s, 4.0);
 
-      // Reject ALL unsafe voice_path values
+      // v1.1.14: symlinks resolving inside workDir or inputsDir (e.g. staged assets/voice.wav) are ALLOWED for voice_path
+      const okInputsLink = sanitizeMixManifest(
+        { voice_path: 'assets/link_inputs.wav', music: null, sfx: [] },
+        workDir,
+        {},
+        12.0,
+        { inputsDir, blockedPaths: [styleRefVid] },
+      );
+      assert.equal(okInputsLink.voice_path, 'assets/link_inputs.wav');
+      assert.ok(okInputsLink.voice_resolved_path);
+      // resolveConfinedWorkDirRegularFile itself still rejects symlinks
+      assert.equal(resolveConfinedWorkDirRegularFile(workDir, 'assets/link_voice.wav', [styleRefVid]), null);
+      assert.equal(resolveConfinedWorkDirRegularFile(workDir, 'assets/link_inputs.wav', [styleRefVid]), null);
+
+      const outsideSymlink = path.join(workDir, 'assets', 'escape_outside.wav');
+      symlinkSync(outsideWav, outsideSymlink);
+
+      // Reject ALL unsafe voice_path values (.., abs, external escape symlinks, _style_ref/)
       const badPaths = [
         '../outside/secret.wav',
         'assets/../../outside/secret.wav',
         outsideWav,
         '/etc/passwd',
         'C:\\\\Windows\\\\win.ini',
-        'assets/link_voice.wav',
-        'assets/link_inputs.wav',
-        'assets/linked_dir/nested.wav',
+        'assets/escape_outside.wav',
         '_style_ref/template_preview.mp4',
         'assets/template_preview.mp4',
         'assets',

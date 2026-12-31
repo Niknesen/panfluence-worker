@@ -45,8 +45,8 @@ function makeTestVideo(outPath, { width = 320, height = 180, durationS = 2.0, fp
 describe('F629 v1.1.6: Unified-Memory RAM-Safe Lanes + 60s Capture Retry + Skip Proxy Re-Transcode + Fast Input-Seek Contact Sheet', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.6', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.13');
-    assert.equal(WORKER_VERSION, '1.1.13');
+    assert.equal(pkg.version, '1.1.14');
+    assert.equal(WORKER_VERSION, '1.1.14');
   });
 
   it('computeRenderLanes prevents unified-memory swap thrash on <=18 GiB laptops and scales cleanly on >=24 GiB machines', () => {
@@ -365,13 +365,13 @@ describe('F629 v1.1.6: Unified-Memory RAM-Safe Lanes + 60s Capture Retry + Skip 
       rmSync(tmp, { recursive: true, force: true });
     }
 
-    // Helper video encoders in src/tools.mjs emit -g 15 -keyint_min 15 -sc_threshold 0 -bf 0 -movflags +faststart
+    // Helper video encoders in src/tools.mjs emit GOP=1 all-intra (-g 1 -keyint_min 1 -sc_threshold 0 -bf 0 -movflags +faststart)
     const fetchSrc = buildFetchMediaHelperScript({ bridgeBaseUrl: 'http://127.0.0.1:1', bridgeToken: 'tok' });
-    assert.ok(fetchSrc.includes("'-g', '15', '-keyint_min', '15', '-sc_threshold', '0', '-bf', '0'"));
+    assert.ok(fetchSrc.includes("'-g', '1', '-keyint_min', '1', '-sc_threshold', '0', '-bf', '0'"));
     assert.ok(fetchSrc.includes("'-movflags', '+faststart'"));
 
     const blenderSrc = buildRenderBlenderHelperScript({ blenderPath: 'blender', ffmpegPath: 'ffmpeg' });
-    assert.ok(blenderSrc.includes("'-g', '15', '-keyint_min', '15', '-sc_threshold', '0', '-bf', '0', '-movflags', '+faststart'"));
+    assert.ok(blenderSrc.includes("'-g', '1', '-keyint_min', '1', '-sc_threshold', '0', '-bf', '0', '-movflags', '+faststart'"));
   });
 
   it('extractSourceContactSheet uses fast input seeking (-ss before -i) and completes quickly on long videos with zero temp leaks', async () => {

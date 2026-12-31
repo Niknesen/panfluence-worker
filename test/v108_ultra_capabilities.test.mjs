@@ -56,7 +56,7 @@ function makeTinyWavBuffer(durationSec = 0.25) {
 
 describe('F614 v1.0.8 FULL ULTRA Capabilities & P0 Style-Ref Isolation', () => {
   it('bumps WORKER_VERSION to 1.0.8', () => {
-    assert.equal(WORKER_VERSION, '1.1.13');
+    assert.equal(WORKER_VERSION, '1.1.14');
   });
 
   it('P0 Mechanical Fix: stages template references strictly in _style_ref/ (NEVER assets/), blocks HTTP 403 including symlinks, and rejects leaked HTML pre-render', async () => {
@@ -377,22 +377,9 @@ describe('F614 v1.0.8 FULL ULTRA Capabilities & P0 Style-Ref Isolation', () => {
       assert.equal(existsSync(path.join(workDir, 'render_blender.mjs')), true);
       assert.equal(existsSync(path.join(workDir, 'generate_image.mjs')), false);
 
-      const allowedIdx = calls[0].args.indexOf('--allowedTools');
-      const allowed = calls[0].args[allowedIdx + 1];
-      for (const expected of [
-        'Bash(node preview.mjs)',
-        'Bash(node preview.mjs *)',
-        'Bash(node fetch_media.mjs *)',
-        'Bash(node cutout.mjs *)',
-        'Bash(node render_blender.mjs *)',
-        'Bash(node art/*)',
-        'Bash(python3 art/*)',
-        'Bash(ffmpeg *)',
-        'Bash(ffprobe *)',
-      ]) {
-        assert.ok(allowed.includes(expected), `Missing allowedTool: ${expected}`);
-      }
-      assert.equal(allowed.includes('generate_image.mjs'), false);
+      // v1.1.14 Cloud V2 parity: bypassPermissions drops narrow --allowedTools Bash prefix whitelist
+      assert.equal(calls[0].args.includes('--allowedTools'), false);
+      assert.equal(calls[0].args[calls[0].args.indexOf('--tools') + 1], 'Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Agent');
 
       // Prompt neutrally lists unlocked capabilities without topic bias
       const prompt = calls[0].input;
@@ -523,6 +510,7 @@ describe('F614 v1.0.8 FULL ULTRA Capabilities & P0 Style-Ref Isolation', () => {
               return { stdout: 'session_id: codex_sess_123456', stderr: '' };
             }
             writeFileSync(path.join(workDir, 'index.html'), '<!doctype html><html><body><script>window.__panfluenceSeek=()=>0;</script></body></html>');
+            writeFileSync(path.join(workDir, 'packaging.json'), JSON.stringify({ title: 'Clean', text: 'Ok', hashtags: [] }));
             return { stdout: 'session_id: codex_sess_123456', stderr: '' };
           },
           isResumableJobErrorFn: () => false,

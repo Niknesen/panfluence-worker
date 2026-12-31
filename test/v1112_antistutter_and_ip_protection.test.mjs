@@ -314,7 +314,7 @@ describe('v1.1.12 F640 anti-stutter, Cloud V2 parity, and full IP protection', (
       });
       assert.equal(calls.length, 1);
       const cArgs = calls[0].args;
-      assert.equal(cArgs[cArgs.indexOf('--tools') + 1], 'Bash,Read,Write,Edit,Glob,Grep,Agent');
+      assert.equal(cArgs[cArgs.indexOf('--tools') + 1], 'Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Agent');
       assert.equal(cArgs[cArgs.indexOf('--permission-mode') + 1], 'bypassPermissions');
       assert.equal(cArgs[cArgs.indexOf('--effort') + 1], 'high');
       assert.ok(cArgs.includes('--strict-mcp-config'));
@@ -322,7 +322,7 @@ describe('v1.1.12 F640 anti-stutter, Cloud V2 parity, and full IP protection', (
       assert.equal(calls[0].env.CLAUDE_CODE_MAX_OUTPUT_TOKENS, '64000');
       assert.equal(calls[0].env.BASH_DEFAULT_TIMEOUT_MS, '1200000');
       assert.equal(calls[0].env.ENABLE_PROMPT_CACHING_1H, '1');
-      assert.equal(calls[0].env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, '300000');
+      assert.equal(calls[0].env.CLAUDE_CODE_AUTO_COMPACT_WINDOW, undefined);
       assert.equal(calls[0].env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1');
 
       // 7. preview.mjs & render_blender.mjs parity checks
@@ -555,7 +555,7 @@ describe('v1.1.12 F640 anti-stutter, Cloud V2 parity, and full IP protection', (
     assert.match(licenseTxt, /PROPRIETARY/i);
 
     const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.1.13');
+    assert.equal(pkg.version, '1.1.14');
     assert.equal(pkg.license, 'UNLICENSED');
     assert.equal(pkg.scripts['build:dist'], 'node scripts/build-dist.mjs');
 
@@ -573,7 +573,7 @@ describe('v1.1.12 F640 anti-stutter, Cloud V2 parity, and full IP protection', (
     if (existsSync(distCli)) {
       const verRun = spawnSync(process.execPath, [distCli, '--version'], { input: '', encoding: 'utf8', timeout: 5000 });
       assert.equal(verRun.status, 0, `dist/cli.mjs --version failed: ${verRun.stderr}`);
-      assert.equal(verRun.stdout.trim(), '1.1.13');
+      assert.equal(verRun.stdout.trim(), '1.1.14');
       assert.equal(verRun.stdout.includes('__PF_WHISPER_ERROR__'), false);
     }
     if (existsSync(distVoice)) {

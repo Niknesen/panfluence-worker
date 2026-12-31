@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: LicenseRef-Panfluence-Proprietary — Copyright (c) Panfluence. All Rights Reserved. Unauthorized copying, reverse engineering, decompilation, modification, redistribution, or derivative works strictly prohibited.
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './checkpoint.mjs';
-import { abortErrorFromSignal, isPathInsideRoot, safeJobPath, WorkerInterruptedError } from './platform.mjs';
+import { abortErrorFromSignal, buildSpawnSpec, isPathInsideRoot, safeJobPath, WorkerInterruptedError } from './platform.mjs';
 import {
   assertNoStyleRefLeak,
   buildCutoutHelperScript,
@@ -176,7 +177,7 @@ try {
   }
   if (!appliedMixDur && !(typeof mixDoc?.voice_path === 'string' && mixDoc.voice_path.trim()) && Array.isArray(mixDoc?.voice_segments) && mixDoc.voice_segments.length > 0) {
     let segSum = 0;
-    for (const seg of mixDoc.voice_segments.slice(0, 64)) {
+    for (const seg of mixDoc.voice_segments.slice(0, 1024)) {
       if (!seg || typeof seg !== 'object' || typeof seg.start === 'boolean' || typeof seg.end === 'boolean') continue;
       const s = Number(seg.start);
       const e = Number(seg.end);
@@ -570,7 +571,7 @@ try {
       httpErrorUrls.push({ status: resp.status(), url: resp.url() });
     }
   });
-  await page.goto(\`\${baseUrl}/index.html\`, { waitUntil: 'load', timeout: 30_000 });
+  await page.goto(\`\${baseUrl}/index.html\`, { waitUntil: 'load', timeout: 120_000 });
   await page.evaluate(async () => {
     try {
       if (document.fonts?.ready) {
@@ -635,21 +636,75 @@ try {
           try { a.pause(); a.currentTime = timeSec * 1000; } catch {}
         }
       }
-      for (let vi = 0; vi < videos.length; vi += 1) {
-        const v = videos[vi];
+      const waitVideoFrameReady = (v, setTarget) => new Promise((res) => {
+        let done = false;
+        let timer = null;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          if (timer) clearTimeout(timer);
+          v.removeEventListener('seeked', onSeeked);
+          v.removeEventListener('loadeddata', onReady);
+          v.removeEventListener('canplay', onReady);
+          v.removeEventListener('error', onReady);
+          res();
+        };
+        const awaitDecodedFrameThenFinish = () => {
+          if (typeof v.requestVideoFrameCallback === 'function') {
+            let settledVfc = false;
+            const vfcFallback = setTimeout(() => {
+              if (!settledVfc) {
+                settledVfc = true;
+                finish();
+              }
+            }, 80);
+            try {
+              v.requestVideoFrameCallback(() => {
+                if (!settledVfc) {
+                  settledVfc = true;
+                  clearTimeout(vfcFallback);
+                  finish();
+                }
+              });
+              return;
+            } catch {
+              clearTimeout(vfcFallback);
+            }
+          }
+          finish();
+        };
+        const onReady = () => finish();
+        const onSeeked = () => {
+          if (v.readyState >= 2) {
+            awaitDecodedFrameThenFinish();
+          } else {
+            v.addEventListener('loadeddata', onReady, { once: true });
+            v.addEventListener('canplay', onReady, { once: true });
+          }
+        };
+        v.addEventListener('seeked', onSeeked, { once: true });
+        v.addEventListener('error', onReady, { once: true });
+        timer = setTimeout(finish, 1500);
+        if (setTarget !== null) {
+          try {
+            v.currentTime = setTarget;
+          } catch {
+            finish();
+          }
+        } else if (!v.seeking) {
+          onSeeked();
+        }
+      });
+      await Promise.all(videos.map((v, vi) => (async () => {
         try {
+          if (v.error || v.readyState < 1 || v.networkState === 3 || (!v.currentSrc && !v.src)) return;
           v.pause();
           const customMutated = handledVideo || v.seeking || Math.abs((v.currentTime || 0) - prevTimes[vi]) > 1e-4;
           if (customMutated) {
             if (v.seeking) {
-              await new Promise((res) => {
-                let done = false;
-                const finish = () => { if (!done) { done = true; res(); } };
-                v.addEventListener('seeked', finish, { once: true });
-                setTimeout(finish, 400);
-              });
+              await waitVideoFrameReady(v, null);
             }
-            continue;
+            return;
           }
           const start = Number(v.dataset.start || 0);
           const trim = Number(v.dataset.trimStart || 0);
@@ -658,16 +713,10 @@ try {
           const dur = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : rawTarget;
           const target = Math.min(Math.max(0, dur - 0.01), rawTarget);
           if (Math.abs((v.currentTime || 0) - target) > 0.012 && v.readyState >= 1) {
-            await new Promise((res) => {
-              let done = false;
-              const finish = () => { if (!done) { done = true; res(); } };
-              v.addEventListener('seeked', finish, { once: true });
-              setTimeout(finish, 400);
-              v.currentTime = target;
-            });
+            await waitVideoFrameReady(v, target);
           }
         } catch {}
-      }
+      })()));
       await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     }, t);
     const fp = path.join(previewDir, \`frame_\${i}.jpg\`);
@@ -880,7 +929,6 @@ export function stageDirectorWorkspace({
 
   const stagedAssets = {
     source: null,
-    source_contact: null,
     reference_contact: null,
     template_poster: null,
     template_preview: null,
@@ -1032,11 +1080,8 @@ export function stageDirectorWorkspace({
     stagedAssets.voice = `assets/voice${voiceExt}`;
   }
 
-  if (sourceContactPath && existsSync(sourceContactPath)) {
-    const scDest = path.join(assetsDir, 'source_contact.jpg');
-    linkOrCopyAsset(sourceContactPath, scDest);
-    stagedAssets.source_contact = 'assets/source_contact.jpg';
-  }
+  // Cloud V2 Parity (engine_v2.py:2039): do NOT stage 6-frame assets/source_contact.jpg shortcut.
+  void sourceContactPath;
 
   const isEditMode = Boolean(stagedAssets.source && brief.narration_input !== 'script_tts');
   const manifestDurationS = Number(wordsManifest?.duration_s);
@@ -1085,7 +1130,7 @@ export function stageDirectorWorkspace({
       assets: briefAssets,
       workspace_contract: {
         words_json: 'words.json (word-level timestamps, phrases, and silence_gaps >= 0.6s)',
-        mix_manifest_json: 'mix_manifest.json (music, sfx, optional duration_s, optional voice_path regular file inside workspace, or optional voice_segments [{start,end}])',
+        mix_manifest_json: 'mix_manifest.json (music, sfx, optional duration_s, optional voice_path inside workspace or staged assets, or optional voice_segments [{start,end}])',
       },
     }, null, 2) + '\n',
   );
@@ -1145,6 +1190,8 @@ export function stageDirectorWorkspace({
     path.join(workDir, 'listen_audio.mjs'),
     buildListenAudioHelperScript({
       ffmpegPath: runtime?.ffmpegPath || 'ffmpeg',
+      inputsDir: resolvedInputsDir,
+      blockedPaths: blockedStyleRefPaths,
     }),
   );
   atomicWriteFile(
@@ -1278,7 +1325,6 @@ export function buildV2DirectorPrompt({
 
   const runtimeFacts = [
     `Render target: ${width}x${height} @ ${fps} fps, duration ${durationS}s (${totalFrames} frames).`,
-    ...(stagedAssets.source_contact ? [`Source contact sheet: \`${stagedAssets.source_contact}\`.`] : []),
     ...(tools.three ? ['Offline Three.js r170: `/vendor/three/three.module.js` and `/vendor/three/addons/...` (.js/.mjs/.wasm/.json).'] : []),
     ...(tools.blender ? ['Local Blender 3D available: `node render_blender.mjs --scene=art/scene.py --mode=still --out=assets/rendered/frame.png` (or `--mode=clip --out=assets/rendered/clip.mp4`; auto-uses CYCLES + GPU).'] : []),
     ...(tools.python3 ? [`Local Python available: \`${tools.pythonCmd || 'python3'}\`${tools.pillow ? ' (with Pillow)' : ''}.`] : []),
@@ -1298,7 +1344,7 @@ ${runtimeFacts.map((l) => `- ${l}`).join('\n')}`,
     ];
     if (typeof extraDiagnostic === 'string' && extraDiagnostic.trim()) {
       parts.push(`PREVIOUS RENDER QUALITY DIAGNOSTIC (fix before finishing):
-${extraDiagnostic.trim().slice(0, 1200)}`);
+${extraDiagnostic.trim().slice(0, 6000)}`);
     }
     return parts.join('\n\n');
   }
@@ -1346,8 +1392,7 @@ ${extraDiagnostic.trim().slice(0, 1200)}`);
   if (stagedAssets.sfx.length > 0) {
     tplBullets.push(
       '- Staged SFX (`assets/sfx/`): '
-      + stagedAssets.sfx.slice(0, 24).map((sx) => `${sx.file} (${sx.category})`).join(', ')
-      + (stagedAssets.sfx.length > 24 ? ` (+${stagedAssets.sfx.length - 24} more)` : ''),
+      + stagedAssets.sfx.map((sx) => `${sx.file} (${sx.category})`).join(', '),
     );
   }
   if (stagedAssets.fonts.length > 0) {
@@ -1359,7 +1404,7 @@ ${extraDiagnostic.trim().slice(0, 1200)}`);
   blocks.push(['Template:', ...tplBullets].join('\n'));
 
   if (templateInstructions) {
-    blocks.push(`Template Instructions:\n${templateInstructions.slice(0, 6000)}`);
+    blocks.push(`Template Instructions:\n${templateInstructions}`);
   }
 
   const ctxLines = [];
@@ -1380,21 +1425,21 @@ ${extraDiagnostic.trim().slice(0, 1200)}`);
 
   const reelDetails = [];
   if (cleanHintTitle) reelDetails.push(`Title: ${cleanHintTitle}`);
-  if (brief.script_text) reelDetails.push(`Script:\n${flattenText(brief.script_text).slice(0, 3200)}`);
+  if (brief.script_text) reelDetails.push(`Script:\n${flattenText(brief.script_text)}`);
   if (heroSummary) reelDetails.push(`Hero:\n${heroSummary}`);
   if (reelDetails.length > 0) blocks.push(reelDetails.join('\n'));
-  if (wishes) blocks.push(`FOR THIS REEL:\n${wishes.slice(0, 1500)}`);
+  if (wishes) blocks.push(`FOR THIS REEL:\n${wishes}`);
 
   blocks.push(`Local Runtime Status:\n${runtimeFacts.map((l) => `- ${l}`).join('\n')}`);
   blocks.push([
     'Deliverables:',
     `1. \`index.html\` (${width}x${height} @ ${fps} fps, ${durationS}s) with \`window.__panfluenceSeek(timeSec)\` and zero external network calls.`,
     '2. `mix_manifest.json` (music, sfx, optional `master_audio_path` / `art/audio.wav`, optional `voice_path` or `voice_segments`, optional `duration_s`).',
-    '3. `packaging.json` (`{"title","text","hashtags"}`).',
+    '3. `packaging.json` (`{"title","text","hashtags","cover_time_s"}`).',
   ].join('\n'));
 
   if (typeof extraDiagnostic === 'string' && extraDiagnostic.trim()) {
-    blocks.push(`PREVIOUS RENDER QUALITY DIAGNOSTIC (fix before finishing):\n${extraDiagnostic.trim().slice(0, 1200)}`);
+    blocks.push(`PREVIOUS RENDER QUALITY DIAGNOSTIC (fix before finishing):\n${extraDiagnostic.trim().slice(0, 6000)}`);
   }
 
   return blocks.join('\n\n');
@@ -1652,7 +1697,7 @@ export function buildDefaultMixManifest(stagedAssets, durationS = 5) {
       ? {
           file: preferredMusic.file,
           volume_db: -16,
-          duck_db: -9,
+          duck_db: 0,
           fade_in_s: 0.35,
           fade_out_s: 0.9,
           start_offset_s: 0,
@@ -1705,6 +1750,7 @@ function isValidHtmlFile(filePath) {
 }
 
 function clampNum(val, min, max, fallback) {
+  if (val === null || val === undefined || val === '' || typeof val === 'boolean') return fallback;
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, n));
@@ -1807,11 +1853,11 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
         music = {
           file: doc.music.file.trim(),
           resolvedPath: realPath,
-          volume_db: clampNum(doc.music.volume_db, -36, -6, -16),
-          duck_db: clampNum(doc.music.duck_db, -24, 0, -9),
-          fade_in_s: clampNum(doc.music.fade_in_s, 0, 3, 0.35),
-          fade_out_s: clampNum(doc.music.fade_out_s, 0, 4, 0.9),
-          start_offset_s: clampNum(doc.music.start_offset_s, 0, 120, 0),
+          volume_db: clampNum(doc.music.volume_db, -48, 6, -16),
+          duck_db: clampNum(doc.music.duck_db, -24, 24, 0),
+          fade_in_s: clampNum(doc.music.fade_in_s, 0, 15, 0.35),
+          fade_out_s: clampNum(doc.music.fade_out_s, 0, 15, 0.9),
+          start_offset_s: clampNum(doc.music.start_offset_s, 0, 3600, 0),
         };
       }
     } catch {
@@ -1828,13 +1874,13 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
     }
   }
 
-  // Optional edited voice track (strictly regular non-symlink file inside workDir; blocks .., abs, symlinks, _style_ref/)
+  // Optional voice track (confined to workDir or inputsDir symlinks like assets/voice.wav; strictly blocks .., abs, external escapes, _style_ref/)
   let voicePathRel = null;
   let voiceResolvedPath = null;
   if (typeof doc.voice_path === 'string' && doc.voice_path.trim()) {
     try {
       const trimmedVoice = doc.voice_path.trim();
-      const realVoice = resolveConfinedWorkDirRegularFile(workDir, trimmedVoice, blockedReals);
+      const realVoice = resolveConfinedAudioFile(workDir, trimmedVoice, allowedRoots, blockedReals);
       if (realVoice) {
         voicePathRel = trimmedVoice;
         voiceResolvedPath = realVoice;
@@ -1850,7 +1896,7 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
   if (!voiceResolvedPath && Array.isArray(doc.voice_segments) && doc.voice_segments.length > 0) {
     const maxSegEnd = Math.max(Number(durationS) || 0, 3600);
     const cleanSegs = [];
-    for (const seg of doc.voice_segments.slice(0, 64)) {
+    for (const seg of doc.voice_segments.slice(0, 1024)) {
       if (!seg || typeof seg !== 'object') continue;
       if (typeof seg.start === 'boolean' || typeof seg.end === 'boolean') continue;
       const s = Number(seg.start);
@@ -1881,7 +1927,7 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
 
   const rawSfx = Array.isArray(doc.sfx) ? doc.sfx : fallback.sfx;
   const sfx = [];
-  for (const item of rawSfx.slice(0, 24)) {
+  for (const item of rawSfx.slice(0, 1024)) {
     if (!item || typeof item !== 'object' || typeof item.file !== 'string' || !item.file.trim()) continue;
     try {
       const realPath = resolveConfinedAudioFile(workDir, item.file.trim(), allowedRoots, blockedReals);
@@ -1891,7 +1937,7 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
         file: item.file.trim(),
         resolvedPath: realPath,
         at_s: Math.round(atS * 1000) / 1000,
-        volume_db: clampNum(item.volume_db, -36, 0, -10),
+        volume_db: clampNum(item.volume_db, -48, 12, -10),
       };
       if (item.trim_start_s !== undefined && item.trim_start_s !== null && item.trim_start_s !== '') {
         const ts = clampNum(item.trim_start_s, 0, 3600, 0);
@@ -1902,11 +1948,11 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
         if (ds >= 0.05) entry.duration_s = Math.round(ds * 1000) / 1000;
       }
       if (item.fade_in_s !== undefined && item.fade_in_s !== null && item.fade_in_s !== '') {
-        const fi = clampNum(item.fade_in_s, 0, 10, 0);
+        const fi = clampNum(item.fade_in_s, 0, 15, 0);
         if (fi > 0) entry.fade_in_s = Math.round(fi * 1000) / 1000;
       }
       if (item.fade_out_s !== undefined && item.fade_out_s !== null && item.fade_out_s !== '') {
-        const fo = clampNum(item.fade_out_s, 0, 10, 0);
+        const fo = clampNum(item.fade_out_s, 0, 15, 0);
         if (fo > 0) entry.fade_out_s = Math.round(fo * 1000) / 1000;
       }
       if (item.loop === true) entry.loop = true;
@@ -1943,6 +1989,127 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
     music,
     sfx,
   };
+}
+
+const MODEL_UNAVAILABLE_RE = /(?:model[\s_-]*not[\s_-]*found|unknown\s+model|invalid\s+model|unsupported\s+model|no\s+such\s+model|could\s+not\s+resolve\s+model|model\b[^\n]{0,80}\b(?:not\s+available|unavailable|does\s+not\s+exist|not\s+supported|not\s+found|is\s+not\s+accessible|access\s+denied))/i;
+
+export function sanitizePinnedModelId(raw) {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.startsWith('-')) return null;
+  if (!/^[A-Za-z0-9._:@/-]{1,120}$/.test(trimmed)) return null;
+  return trimmed;
+}
+
+export function isModelUnavailableError(err) {
+  if (!err) return false;
+  const kind = classifyProviderFailure(err);
+  if (kind === 'ai_login' || kind === 'ai_limit' || kind === 'disk_full') return false;
+  const blob = [err?.message, err?.stderr, err?.stdout].filter(Boolean).join('\n');
+  return MODEL_UNAVAILABLE_RE.test(blob);
+}
+
+const _codexIgnoreUserConfigCache = new Map();
+
+export function supportsCodexIgnoreUserConfig(codexPath, { subcommand = 'exec', platform = process.platform } = {}) {
+  if (!codexPath || typeof codexPath !== 'string') return false;
+  const sub = subcommand === 'resume' ? 'resume' : 'exec';
+  const cacheKey = `${platform}:${sub}:${codexPath}`;
+  if (_codexIgnoreUserConfigCache.has(cacheKey)) {
+    return _codexIgnoreUserConfigCache.get(cacheKey);
+  }
+  let supported = false;
+  try {
+    if (existsSync(codexPath)) {
+      const probeArgs = sub === 'resume' ? ['exec', 'resume', '--help'] : ['exec', '--help'];
+      const spec = buildSpawnSpec(codexPath, probeArgs, { platform });
+      const out = execFileSync(spec.command, spec.args, {
+        encoding: 'utf8',
+        timeout: 3_000,
+        windowsHide: spec.windowsHide,
+        windowsVerbatimArguments: spec.windowsVerbatimArguments,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      });
+      supported = /--ignore-user-config\b/.test(String(out || ''));
+    }
+  } catch (err) {
+    const combined = `${err?.stdout || ''}\n${err?.stderr || ''}`;
+    supported = /--ignore-user-config\b/.test(combined);
+  }
+  _codexIgnoreUserConfigCache.set(cacheKey, supported);
+  return supported;
+}
+
+/**
+ * Pre-Render Verification Gate (1:1 Cloud V2 parity):
+ * Inspect preview_qa.json (if present) for runtime JS errors, broken_images, broken_videos,
+ * or missing_mix_files, AND verify packaging.json exists and is valid JSON object.
+ */
+export function inspectPreRenderQaFailures(workDir, { pkgPath = null, htmlPath = null } = {}) {
+  const failures = [];
+  if (!workDir) return failures;
+  const qaPath = path.join(workDir, 'preview_qa.json');
+  if (existsSync(qaPath)) {
+    try {
+      const qa = JSON.parse(readFileSync(qaPath, 'utf8'));
+      if (!qa || typeof qa !== 'object' || Array.isArray(qa)) {
+        failures.push('preview_qa.json is not a valid JSON object — re-run node preview.mjs');
+      } else {
+        const errs = Array.isArray(qa.errors) ? qa.errors.filter((e) => typeof e === 'string' && e.trim()) : [];
+        if (errs.length > 0) {
+          failures.push(`preview_qa.json runtime errors (${errs.length}): ${errs.slice(0, 10).join(' | ')}`);
+        } else if (qa.ok === false) {
+          failures.push('preview_qa.json reported ok=false — re-run node preview.mjs and fix preview rendering');
+        }
+        const bi = Array.isArray(qa.broken_images) ? qa.broken_images.filter(Boolean) : [];
+        if (bi.length > 0) {
+          failures.push(`preview_qa.json broken_images (${bi.length}): ${bi.slice(0, 10).join(', ')}`);
+        }
+        const bv = Array.isArray(qa.broken_videos) ? qa.broken_videos.filter(Boolean) : [];
+        if (bv.length > 0) {
+          failures.push(`preview_qa.json broken_videos (${bv.length}): ${bv.slice(0, 10).join(', ')}`);
+        }
+        const mm = Array.isArray(qa.missing_mix_files) ? qa.missing_mix_files.filter(Boolean) : [];
+        if (mm.length > 0) {
+          failures.push(`preview_qa.json missing_mix_files (${mm.length}): ${mm.slice(0, 10).join(', ')}`);
+        }
+      }
+    } catch {
+      failures.push('preview_qa.json is invalid JSON — re-run node preview.mjs');
+    }
+  }
+  const effectivePkgPath = pkgPath || path.join(workDir, 'packaging.json');
+  const effectiveHtmlPath = htmlPath || path.join(workDir, 'index.html');
+  if (!existsSync(effectivePkgPath)) {
+    let hasValidEmbeddedPkg = false;
+    try {
+      if (existsSync(effectiveHtmlPath)) {
+        const htmlRaw = readFileSync(effectiveHtmlPath, 'utf8');
+        const m = htmlRaw.match(/<script\b[^>]*\bid\s*=\s*["']panfluence-packaging["'][^>]*>([\s\S]*?)<\/script>/i);
+        if (m) {
+          const parsed = JSON.parse(m[1].trim());
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            hasValidEmbeddedPkg = true;
+          }
+        }
+      }
+    } catch {
+      hasValidEmbeddedPkg = false;
+    }
+    if (!hasValidEmbeddedPkg) {
+      failures.push('packaging.json is missing — write valid packaging.json ({"title","text","hashtags","cover_time_s"})');
+    }
+  } else {
+    try {
+      const parsedPkg = JSON.parse(readFileSync(effectivePkgPath, 'utf8'));
+      if (!parsedPkg || typeof parsedPkg !== 'object' || Array.isArray(parsedPkg)) {
+        failures.push('packaging.json must be a valid JSON object');
+      }
+    } catch {
+      failures.push('packaging.json is invalid JSON — rewrite valid JSON object');
+    }
+  }
+  return failures;
 }
 
 export const DIRECTOR_IDLE_TIMEOUT_MS = 8 * 60_000;
@@ -2304,38 +2471,51 @@ export async function runV2Director({
       ].join('\n') + leakHint;
     };
 
-    const allowedToolItems = [
-      'Read', 'Write', 'Edit', 'Glob', 'Grep', 'Agent',
-      'Bash(node preview.mjs)', 'Bash(node preview.mjs *)',
-      'Bash(node ./preview.mjs)', 'Bash(node ./preview.mjs *)',
-      'Bash(node fetch_media.mjs *)', 'Bash(node ./fetch_media.mjs *)',
-      'Bash(node listen_audio.mjs)', 'Bash(node listen_audio.mjs *)',
-      'Bash(node ./listen_audio.mjs)', 'Bash(node ./listen_audio.mjs *)',
-      'Bash(node cutout.mjs *)', 'Bash(node ./cutout.mjs *)',
-      ...(staged?.tools?.generate_image ? ['Bash(node generate_image.mjs *)', 'Bash(node ./generate_image.mjs *)'] : []),
-      ...(staged?.tools?.blender ? ['Bash(node render_blender.mjs *)', 'Bash(node ./render_blender.mjs *)'] : []),
-      'Bash(node art/*)', 'Bash(node ./art/*)',
-      ...(hostInfo?.has_python3 || hostInfo?.python3_path
-        ? ['Bash(python3 art/*)', 'Bash(python3 ./art/*)', ...(platform === 'win32' ? ['Bash(python art/*)', 'Bash(python ./art/*)'] : [])]
-        : []),
-      'Bash(ffmpeg *)', 'Bash(ffprobe *)',
-      'Bash(mkdir -p assets/*)', 'Bash(mkdir -p art*)',
-      'Bash(ls *)', 'Bash(cat *)',
-    ];
-    const claudeAllowedTools = allowedToolItems.join(',');
-    const claudeBaseFlags = [
+    const pinnedClaudeModel = sanitizePinnedModelId(rawPrefs.claude_model);
+    const pinnedCodexModel = sanitizePinnedModelId(rawPrefs.codex_model);
+
+    // Full Cloud V2 Director CLI parity:
+    // - WebSearch + WebFetch unlocked alongside Bash/Read/Write/Edit/Glob/Grep/Agent
+    // - No narrow --allowedTools Bash prefix whitelist under --permission-mode bypassPermissions
+    // - Optional pinned model from bundle.ai_preferences.claude_model / codex_model with clean single fallback to CLI default
+    const buildClaudeFlags = (modelId = null) => [
       '--print',
-      '--tools', 'Bash,Read,Write,Edit,Glob,Grep,Agent',
+      '--tools', 'Bash,Read,Write,Edit,Glob,Grep,WebSearch,WebFetch,Agent',
       '--permission-mode', 'bypassPermissions',
       '--effort', 'high',
       '--strict-mcp-config',
       '--setting-sources', 'user',
-      '--allowedTools', claudeAllowedTools,
       '--disable-slash-commands',
+      ...(modelId ? ['--model', modelId] : []),
     ];
 
+    const codexIgnoreExec = supportsCodexIgnoreUserConfig(hostInfo?.codex_path, { subcommand: 'exec', platform });
+    const codexIgnoreResume = supportsCodexIgnoreUserConfig(hostInfo?.codex_path, { subcommand: 'resume', platform });
+    const buildCodexFlags = ({ resumeId = null, modelId = null } = {}) => [
+      ...(resumeId ? ['exec', 'resume'] : ['exec']),
+      ...((resumeId ? codexIgnoreResume : codexIgnoreExec) ? ['--ignore-user-config'] : []),
+      ...(modelId ? ['--model', modelId] : []),
+      '-c', 'model_reasoning_effort="high"',
+      '-c', 'default_exec_yield_time_ms=1200000',
+      '-c', 'approval_policy="never"',
+      '-c', 'sandbox_mode="workspace-write"',
+      '-c', 'sandbox_workspace_write.network_access=true',
+      '--skip-git-repo-check',
+      ...(resumeId ? [resumeId, '-'] : ['--cd', workDir, '-']),
+    ];
+
+    const buildQaFixPrompt = (qaFailures) => {
+      const needsPreview = qaFailures.some((f) => f.startsWith('preview_qa.json'));
+      return [
+        'PRE-RENDER VERIFICATION FAILED — fix every issue below in this exact session before finishing:',
+        ...qaFailures.map((f, i) => `${i + 1}. ${f}`),
+        ...(needsPreview ? ['After fixing, re-run `node preview.mjs` and verify `preview_qa.json` reports zero runtime errors, broken images/videos, or missing mix files.'] : []),
+        'Ensure `index.html`, `mix_manifest.json`, and valid `packaging.json` (`{"title","text","hashtags","cover_time_s"}`) are saved before exiting.',
+      ].join('\n');
+    };
+
     const clearDraftOutputs = () => {
-      for (const f of [htmlPath, mixPath, pkgPath]) {
+      for (const f of [htmlPath, mixPath, pkgPath, path.join(workDir, 'preview_qa.json')]) {
         try { unlinkSync(f); } catch {}
       }
     };
@@ -2404,9 +2584,9 @@ export async function runV2Director({
       BASH_DEFAULT_TIMEOUT_MS: '1200000',
       BASH_MAX_TIMEOUT_MS: '1200000',
       ENABLE_PROMPT_CACHING_1H: '1',
-      CLAUDE_CODE_AUTO_COMPACT_WINDOW: '300000',
       CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
     };
+    delete childEnv.CLAUDE_CODE_AUTO_COMPACT_WINDOW;
     delete childEnv.PANFLUENCE_WORKER_TOKEN;
 
     const buildProcOpts = (input, extra = {}) => ({
@@ -2462,15 +2642,41 @@ export async function runV2Director({
       };
 
       if (provider === 'claude') {
+        let activeClaudeModel = pinnedClaudeModel;
+        let claudeModelFallbackUsed = false;
+        const runClaudeWithModelFallback = async ({ mode, sessionId, input }) => {
+          const buildArgs = (sid, modelId) => [
+            ...buildClaudeFlags(modelId),
+            mode === 'resume' ? '--resume' : '--session-id',
+            sid,
+          ];
+          try {
+            return await runProcessFn(hostInfo.claude_path, buildArgs(sessionId, activeClaudeModel), buildProcOpts(input));
+          } catch (err) {
+            if (activeClaudeModel && !claudeModelFallbackUsed && isModelUnavailableError(err)) {
+              const rejected = activeClaudeModel;
+              claudeModelFallbackUsed = true;
+              activeClaudeModel = null;
+              log(`claude CLI rejected pinned model '${rejected}'; falling back once to CLI default model.`);
+              let retrySid = sessionId;
+              if (mode === 'fresh') {
+                retrySid = randomUUID();
+                activeSessionId = retrySid;
+                if (typeof onSessionId === 'function') {
+                  onSessionId({ provider: 'claude', session_id: retrySid });
+                }
+              }
+              return await runProcessFn(hostInfo.claude_path, buildArgs(retrySid, null), buildProcOpts(input));
+            }
+            throw err;
+          }
+        };
+
         const canResume = Boolean(resumeSessionId && (!resumeProvider || resumeProvider === 'claude'));
         let ranInitial = false;
         if (canResume) {
           try {
-            const res = await runProcessFn(
-              hostInfo.claude_path,
-              [...claudeBaseFlags, '--resume', resumeSessionId],
-              buildProcOpts(resumePrompt),
-            );
+            const res = await runClaudeWithModelFallback({ mode: 'resume', sessionId: resumeSessionId, input: resumePrompt });
             rawOut = res.stdout || '';
             activeSessionId = resumeSessionId;
             ranInitial = true;
@@ -2496,15 +2702,11 @@ export async function runV2Director({
               onSessionId({ provider: 'claude', session_id: freshSessionId });
             }
             try {
-              const res = await runProcessFn(
-                hostInfo.claude_path,
-                [...claudeBaseFlags, '--session-id', freshSessionId],
-                buildProcOpts(prompt),
-              );
+              const res = await runClaudeWithModelFallback({ mode: 'fresh', sessionId: freshSessionId, input: prompt });
               rawOut = res.stdout || '';
               ranInitial = true;
             } catch (err) {
-              const outcome = recordProviderError(err, { sessionId: freshSessionId });
+              const outcome = recordProviderError(err, { sessionId: activeSessionId });
               if (outcome.salvaged) {
                 ranInitial = true;
               } else {
@@ -2527,11 +2729,34 @@ export async function runV2Director({
           contPass += 1;
           log(`claude Director exited without a finalized index.html; auto-continuing session ${activeSessionId} (pass ${contPass}/${effectiveMaxContinuations})...`);
           try {
-            const res = await runProcessFn(
-              hostInfo.claude_path,
-              [...claudeBaseFlags, '--resume', activeSessionId],
-              buildProcOpts(buildContinuePrompt()),
-            );
+            const res = await runClaudeWithModelFallback({ mode: 'resume', sessionId: activeSessionId, input: buildContinuePrompt() });
+            rawOut = res.stdout || '';
+          } catch (err) {
+            const outcome = recordProviderError(err, { sessionId: activeSessionId });
+            if (outcome.salvaged) break;
+            rawOut = '';
+            if (providerBlockedKind) break;
+          }
+        }
+
+        // Pre-Render Verification Gate (Item 10): dedicated QA-fix budget so prior HTML continuations never starve QA checks.
+        let claudeQaPass = 0;
+        const maxQaPasses = effectiveMaxContinuations > 0 ? Math.min(2, effectiveMaxContinuations) : 0;
+        while (
+          !signal?.aborted
+          && !providerBlockedKind
+          && tryExtractHtml(rawOut)
+          && isValidHtmlFile(htmlPath)
+          && activeSessionId
+          && claudeQaPass < maxQaPasses
+          && !providerOuterCeiling
+        ) {
+          const qaFailures = inspectPreRenderQaFailures(workDir, { pkgPath, htmlPath });
+          if (qaFailures.length === 0) break;
+          claudeQaPass += 1;
+          log(`claude Director pre-render verification found ${qaFailures.length} issue(s); auto-continuing session ${activeSessionId} (QA pass ${claudeQaPass}/${maxQaPasses}): ${qaFailures.join(' ; ')}`);
+          try {
+            const res = await runClaudeWithModelFallback({ mode: 'resume', sessionId: activeSessionId, input: buildQaFixPrompt(qaFailures) });
             rawOut = res.stdout || '';
           } catch (err) {
             const outcome = recordProviderError(err, { sessionId: activeSessionId });
@@ -2541,6 +2766,8 @@ export async function runV2Director({
           }
         }
       } else if (provider === 'codex') {
+        let activeCodexModel = pinnedCodexModel;
+        let codexModelFallbackUsed = false;
         const canResume = Boolean(resumeSessionId && resumeProvider === 'codex');
         let codexTail = '';
         const captureCodexSession = (chunk) => {
@@ -2553,15 +2780,37 @@ export async function runV2Director({
             }
           }
         };
-        let ranInitial = false;
-        if (canResume) {
+        const runCodexWithModelFallback = async ({ resumeId = null, input }) => {
           try {
             const res = await runProcessFn(
               hostInfo.codex_path,
-              ['exec', 'resume', '-c', 'model_reasoning_effort="high"', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '-c', 'sandbox_workspace_write.network_access=true', '--skip-git-repo-check', resumeSessionId, '-'],
-              buildProcOpts(resumePrompt, { onOutput: captureCodexSession }),
+              buildCodexFlags({ resumeId, modelId: activeCodexModel }),
+              buildProcOpts(input, { onOutput: captureCodexSession }),
             );
             captureCodexSession(`${res.stdout || ''}\n${res.stderr || ''}`);
+            return res;
+          } catch (err) {
+            if (activeCodexModel && !codexModelFallbackUsed && isModelUnavailableError(err)) {
+              const rejected = activeCodexModel;
+              codexModelFallbackUsed = true;
+              activeCodexModel = null;
+              log(`codex CLI rejected pinned model '${rejected}'; falling back once to CLI default model.`);
+              const res = await runProcessFn(
+                hostInfo.codex_path,
+                buildCodexFlags({ resumeId, modelId: null }),
+                buildProcOpts(input, { onOutput: captureCodexSession }),
+              );
+              captureCodexSession(`${res.stdout || ''}\n${res.stderr || ''}`);
+              return res;
+            }
+            throw err;
+          }
+        };
+
+        let ranInitial = false;
+        if (canResume) {
+          try {
+            const res = await runCodexWithModelFallback({ resumeId: resumeSessionId, input: resumePrompt });
             rawOut = res.stdout || '';
             activeSessionId = activeSessionId || resumeSessionId;
             ranInitial = true;
@@ -2584,12 +2833,7 @@ export async function runV2Director({
             codexTail = '';
             activeSessionId = null;
             try {
-              const res = await runProcessFn(
-                hostInfo.codex_path,
-                ['exec', '-c', 'model_reasoning_effort="high"', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '-c', 'sandbox_workspace_write.network_access=true', '--skip-git-repo-check', '--cd', workDir, '-'],
-                buildProcOpts(prompt, { onOutput: captureCodexSession }),
-              );
-              captureCodexSession(`${res.stdout || ''}\n${res.stderr || ''}`);
+              const res = await runCodexWithModelFallback({ resumeId: null, input: prompt });
               rawOut = res.stdout || '';
               ranInitial = true;
             } catch (err) {
@@ -2616,12 +2860,34 @@ export async function runV2Director({
           contPass += 1;
           log(`codex Director exited without a finalized index.html; auto-continuing session ${activeSessionId} (pass ${contPass}/${effectiveMaxContinuations})...`);
           try {
-            const res = await runProcessFn(
-              hostInfo.codex_path,
-              ['exec', 'resume', '-c', 'model_reasoning_effort="high"', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"', '-c', 'sandbox_workspace_write.network_access=true', '--skip-git-repo-check', activeSessionId, '-'],
-              buildProcOpts(buildContinuePrompt(), { onOutput: captureCodexSession }),
-            );
-            captureCodexSession(`${res.stdout || ''}\n${res.stderr || ''}`);
+            const res = await runCodexWithModelFallback({ resumeId: activeSessionId, input: buildContinuePrompt() });
+            rawOut = res.stdout || '';
+          } catch (err) {
+            const outcome = recordProviderError(err, { sessionId: activeSessionId });
+            if (outcome.salvaged) break;
+            rawOut = '';
+            if (providerBlockedKind) break;
+          }
+        }
+
+        // Pre-Render Verification Gate (Item 10): dedicated QA-fix budget so prior HTML continuations never starve QA checks.
+        let codexQaPass = 0;
+        const maxQaPasses = effectiveMaxContinuations > 0 ? Math.min(2, effectiveMaxContinuations) : 0;
+        while (
+          !signal?.aborted
+          && !providerBlockedKind
+          && tryExtractHtml(rawOut)
+          && isValidHtmlFile(htmlPath)
+          && activeSessionId
+          && codexQaPass < maxQaPasses
+          && !providerOuterCeiling
+        ) {
+          const qaFailures = inspectPreRenderQaFailures(workDir, { pkgPath, htmlPath });
+          if (qaFailures.length === 0) break;
+          codexQaPass += 1;
+          log(`codex Director pre-render verification found ${qaFailures.length} issue(s); auto-continuing session ${activeSessionId} (QA pass ${codexQaPass}/${maxQaPasses}): ${qaFailures.join(' ; ')}`);
+          try {
+            const res = await runCodexWithModelFallback({ resumeId: activeSessionId, input: buildQaFixPrompt(qaFailures) });
             rawOut = res.stdout || '';
           } catch (err) {
             const outcome = recordProviderError(err, { sessionId: activeSessionId });

@@ -705,16 +705,16 @@ test('F586 R2/R3 regressions: failed Claude drafts clear before Codex fallback, 
         assert.equal(existsSync(path.join(workDir, 'index.html')), false, 'Stale draft HTML must be cleared before Codex fallback');
         assert.equal(existsSync(path.join(workDir, 'packaging.json')), false, 'Stale draft packaging.json must be cleared before Codex fallback');
         writeFileSync(path.join(workDir, 'index.html'), '<!doctype html><html><body>CODEX_FINAL</body></html>', 'utf8');
+        writeFileSync(path.join(workDir, 'packaging.json'), JSON.stringify({ title: 'Codex Final', text: 'Ok', hashtags: [] }), 'utf8');
         return { stdout: 'session_id: codex-fb-1234\n', stderr: '' };
       },
     });
     assert.equal(res.authoredBy, 'codex', 'Failed Claude with draft HTML must fall back to Codex');
     assert.equal(calls.length, 2);
     assert.ok(readFileSync(res.htmlPath, 'utf8').includes('CODEX_FINAL'));
-    const allowedIdx = calls[0].args.indexOf('--allowedTools');
-    assert.ok(allowedIdx >= 0);
-    assert.ok(!calls[0].args[allowedIdx + 1].includes('Bash(node *)'), 'Must not grant overly broad Bash(node *)');
-    assert.ok(calls[0].args[allowedIdx + 1].includes('Bash(node preview.mjs)'));
+    // v1.1.14 Cloud V2 parity: no narrow --allowedTools prefix whitelist under --permission-mode bypassPermissions
+    assert.equal(calls[0].args.includes('--allowedTools'), false);
+    assert.ok(calls[0].args.includes('bypassPermissions'));
 
     const workDir2 = path.join(tmp, 'work2');
     mkdirSync(workDir2, { recursive: true });
@@ -734,6 +734,7 @@ test('F586 R2/R3 regressions: failed Claude drafts clear before Codex fallback, 
       runProcessFn: async (cmd, args) => {
         resumeCalls.push(args);
         writeFileSync(path.join(workDir2, 'index.html'), '<!doctype html><html><body>RESUMED</body></html>', 'utf8');
+        writeFileSync(path.join(workDir2, 'packaging.json'), JSON.stringify({ title: 'Resumed', text: 'Ok', hashtags: [] }), 'utf8');
         return { stdout: 'ok', stderr: '' };
       },
     });

@@ -50,7 +50,7 @@ function tmpDir(prefix = 'pf-v030-') {
 
 describe('v0.3.0 CLI parsing & flags', () => {
   it('bumps worker version to 0.3.0 and supports management + foreground + max-renders flags', () => {
-    assert.equal(WORKER_VERSION, '1.1.13');
+    assert.equal(WORKER_VERSION, '1.1.14');
 
     const fg = parseArgs(['--foreground', '--token=pflw_test_token_123456', '--max-renders=2'], {});
     assert.equal(fg.foreground, true);
@@ -931,6 +931,7 @@ describe('v0.3.0 P0 authoring fallback & smart social packaging', () => {
             throw new Error('session expired');
           }
           opts.onOutput?.('session_id: 22222222-2222-4222-8222-222222222222\n');
+          writeFileSync(path.join(workDir3, 'packaging.json'), JSON.stringify({ title: 'Fresh Codex', text: 'Ok', hashtags: [] }));
           return { stdout: '<!doctype html><html><body>Fresh Codex</body></html>', stderr: '' };
         },
       });
@@ -952,6 +953,7 @@ describe('v0.3.0 P0 authoring fallback & smart social packaging', () => {
         runProcessFn: async (cmd) => {
           calledProviders.push(path.basename(cmd));
           if (cmd.includes('codex')) throw new Error('codex limit reached');
+          writeFileSync(path.join(workDir4, 'packaging.json'), JSON.stringify({ title: 'Claude Fallback', text: 'Ok', hashtags: [] }));
           return { stdout: '<!doctype html><html><body>Claude Fallback</body></html>', stderr: '' };
         },
       });

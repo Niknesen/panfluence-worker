@@ -694,6 +694,44 @@ export function buildMjpegEncodeArgs({
   ];
 }
 
+/**
+ * Build FFmpeg args for Stage 4 lossless PNG-to-H.264 video encoding (1:1 Cloud V2 parity).
+ * Converts sRGB PNG frames cleanly to standard TV-range BT.709 yuv420p for accurate
+ * IG/TikTok/YT/iOS playback across macOS, Windows, and Linux FFmpeg builds.
+ */
+export function buildPngEncodeArgs({
+  input = 'pipe:0',
+  targetWidth,
+  targetHeight,
+  targetFps,
+  threads,
+  videoOnlyPath,
+  videoEncoder = 'libx264',
+  vtRateControl = 'qscale',
+}) {
+  const encArgs = buildH264EncoderArgs({
+    encoder: videoEncoder || 'libx264',
+    mode: 'final',
+    gop: targetFps * 2,
+    targetFps,
+    threads,
+    vtRateControl,
+  });
+  return [
+    '-y',
+    '-f', 'image2pipe',
+    '-vcodec', 'png',
+    '-framerate', String(targetFps),
+    '-i', input,
+    '-threads', String(threads),
+    '-vf', `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease:out_range=tv:out_color_matrix=bt709:flags=lanczos,pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv`,
+    ...encArgs,
+    '-video_track_timescale', '90000',
+    '-an',
+    videoOnlyPath,
+  ];
+}
+
 function cleanLine(val) {
   return String(val || '').replace(/[\r\n\x00]+/g, ' ').replace(/\s+/g, ' ').trim();
 }
@@ -1155,7 +1193,7 @@ export function extractReferencedVideos(workDir, { htmlPath = null, platform = p
     'generate_image.mjs',
     'render_blender.mjs',
   ]);
-  const MAX_SCAN_BYTES = 2 * 1024 * 1024;
+  const MAX_SCAN_BYTES = 32 * 1024 * 1024;
   const refs = new Set();
   const basenames = new Set();
   let hasVideoElement = false;
@@ -1976,12 +2014,43 @@ function isRegularNonSymlinkInWorkDir(workDir, relFile, blockedReals = [], platf
   return real;
 }
 
+function isConfinedAudioInAllowedRoots(workDir, relFile, allowedRoots = [], blockedReals = [], platform = process.platform) {
+  if (typeof relFile !== 'string' || !relFile.trim()) return null;
+  if (isStyleRefBlockedRequest(relFile, null, blockedReals, platform)) return null;
+  let logical;
+  try {
+    logical = safeJobPath(workDir, relFile);
+  } catch {
+    return null;
+  }
+  if (!existsSync(logical)) return null;
+  let real;
+  try {
+    real = realpathSync(logical);
+  } catch {
+    return null;
+  }
+  let st;
+  try {
+    st = statSync(real);
+  } catch {
+    return null;
+  }
+  if (!st.isFile()) return null;
+  if (!allowedRoots.some((rootDir) => isPathInsideRoot(real, rootDir, platform))) return null;
+  if (isStyleRefBlockedRequest(relFile, real, blockedReals, platform)) return null;
+  return real;
+}
+
 /**
- * Strictly resolve optional edited voice_path or voice_segments from mixManifest.
- * Enforces workDir confinement, regular non-symlink files only, and _style_ref/ blocking.
+ * Resolve optional edited voice_path or voice_segments from mixManifest.
+ * Allows files inside workDir and symlinks into inputsDir (e.g. staged assets/voice.wav),
+ * while strictly blocking '..', external escapes, and _style_ref/ style references.
  */
 export function resolveEditedVoiceFromMixManifest(mixManifest, {
   workDir = null,
+  inputsDir = null,
+  allowedRoots = null,
   blockedPaths = null,
   platform = process.platform,
 } = {}) {
@@ -2005,13 +2074,38 @@ export function resolveEditedVoiceFromMixManifest(mixManifest, {
     } catch {}
   }
 
+  const effectiveAllowedRoots = [];
+  if (workDir) {
+    try {
+      effectiveAllowedRoots.push(realpathSync(workDir));
+    } catch {
+      effectiveAllowedRoots.push(path.resolve(workDir));
+    }
+    const candidateInputs = inputsDir || path.join(path.dirname(path.resolve(workDir)), 'inputs');
+    if (candidateInputs && existsSync(candidateInputs)) {
+      try {
+        const cr = realpathSync(candidateInputs);
+        if (!effectiveAllowedRoots.includes(cr)) effectiveAllowedRoots.push(cr);
+      } catch {}
+    }
+  }
+  for (const ar of (Array.isArray(allowedRoots) ? allowedRoots : [])) {
+    if (!ar) continue;
+    try {
+      if (existsSync(ar)) {
+        const cr = realpathSync(ar);
+        if (!effectiveAllowedRoots.includes(cr)) effectiveAllowedRoots.push(cr);
+      }
+    } catch {}
+  }
+
   let resolvedVoice = null;
   const rawRel = typeof mixManifest.voice_path === 'string' ? mixManifest.voice_path.trim() : '';
   const rawAbs = typeof mixManifest.voice_resolved_path === 'string' ? mixManifest.voice_resolved_path.trim() : '';
 
   if (workDir) {
     if (rawRel) {
-      resolvedVoice = isRegularNonSymlinkInWorkDir(workDir, rawRel, blockedReals, platform);
+      resolvedVoice = isConfinedAudioInAllowedRoots(workDir, rawRel, effectiveAllowedRoots, blockedReals, platform);
     } else if (rawAbs) {
       const hasControlChars = /[\x00-\x1f\x7f]/.test(rawAbs);
       const isWinPlatform = platform === 'win32';
@@ -2019,16 +2113,16 @@ export function resolveEditedVoiceFromMixManifest(mixManifest, {
         ? /^[a-zA-Z]:[\\/]/.test(rawAbs)
         : rawAbs.startsWith('/');
       const hasParentSeg = rawAbs.replace(/\\/g, '/').split('/').some((seg) => seg === '..');
-      if (!hasControlChars && isStrictAbs && !hasParentSeg) {
+      if (!hasControlChars && isStrictAbs && !hasParentSeg && existsSync(rawAbs)) {
         try {
-          const workReal = realpathSync(workDir);
-          const absResolved = path.resolve(rawAbs);
-          let relFromWork = path.relative(workReal, absResolved).split(path.sep).join('/');
-          if (!relFromWork || relFromWork.startsWith('..') || path.isAbsolute(relFromWork)) {
-            relFromWork = path.relative(path.resolve(workDir), absResolved).split(path.sep).join('/');
-          }
-          if (relFromWork && !relFromWork.startsWith('..') && !path.isAbsolute(relFromWork)) {
-            resolvedVoice = isRegularNonSymlinkInWorkDir(workDir, relFromWork, blockedReals, platform);
+          const realAbs = realpathSync(rawAbs);
+          const st = statSync(realAbs);
+          if (
+            st.isFile()
+            && effectiveAllowedRoots.some((rootDir) => isPathInsideRoot(realAbs, rootDir, platform))
+            && !isStyleRefBlockedRequest(rawAbs, realAbs, blockedReals, platform)
+          ) {
+            resolvedVoice = realAbs;
           }
         } catch {
           resolvedVoice = null;
@@ -2039,7 +2133,7 @@ export function resolveEditedVoiceFromMixManifest(mixManifest, {
 
   const voiceSegments = [];
   if (!resolvedVoice && Array.isArray(mixManifest.voice_segments) && mixManifest.voice_segments.length > 0) {
-    for (const seg of mixManifest.voice_segments.slice(0, 64)) {
+    for (const seg of mixManifest.voice_segments.slice(0, 1024)) {
       if (!seg || typeof seg !== 'object') continue;
       if (typeof seg.start === 'boolean' || typeof seg.end === 'boolean') continue;
       const s = Number(seg.start);
@@ -2066,6 +2160,7 @@ export async function mixMasterAudio({
   voicePath = null,
   mixManifest = null,
   workDir = null,
+  inputsDir = null,
   blockedPaths = null,
   durationS = 5.0,
   outPath,
@@ -2123,7 +2218,7 @@ export async function mixMasterAudio({
     }
   }
 
-  const editedVoice = resolveEditedVoiceFromMixManifest(mixManifest, { workDir, blockedPaths, platform });
+  const editedVoice = resolveEditedVoiceFromMixManifest(mixManifest, { workDir, inputsDir, blockedPaths, platform });
   const effectiveVoicePath = editedVoice.voicePath || voicePath;
   const activeVoiceSegments = (!editedVoice.voicePath && editedVoice.voiceSegments.length > 0)
     ? editedVoice.voiceSegments
@@ -2162,7 +2257,7 @@ export async function mixMasterAudio({
     voiceIdx = idx;
     inputs.push('-i', effectiveVoicePath);
     idx += 1;
-    const voiceCleanChain = 'highpass=f=75,equalizer=f=6800:width_type=q:w=2.0:g=-2.5';
+    const voiceCleanChain = 'highpass=f=75';
     if (activeVoiceSegments && activeVoiceSegments.length === 1) {
       const seg = activeVoiceSegments[0];
       filters.push(
@@ -2223,7 +2318,7 @@ export async function mixMasterAudio({
       `aformat=sample_rates=48000:channel_layouts=stereo`,
       `atrim=start=${startOff.toFixed(3)}:duration=${safeDur.toFixed(3)}`,
       `asetpts=PTS-STARTPTS`,
-      `highpass=f=120`,
+      `highpass=f=90`,
       `apad=whole_dur=${safeDur.toFixed(3)}`,
       `atrim=0:${safeDur.toFixed(3)}`,
       `asetpts=PTS-STARTPTS`,
@@ -2234,12 +2329,12 @@ export async function mixMasterAudio({
     filters.push(`[${mIdx}:a]${mFilters.join(',')}[m_bed]`);
 
     if (hasVoice) {
-      const duckDb = Math.abs(parseOptNum(musicSpec.duck_db, 9));
+      const duckDb = Math.abs(parseOptNum(musicSpec.duck_db, 0));
       if (duckDb > 0.01) {
         filters.push(`[v_raw]asplit=2[v_main][v_key]`);
-        const ratio = Math.max(2, Math.min(12, Math.round(duckDb * 0.65)));
+        const ratio = Math.max(1.5, Math.min(4, Number((1 + duckDb * 0.25).toFixed(2))));
         filters.push(
-          `[m_bed][v_key]sidechaincompress=threshold=0.025:ratio=${ratio}:attack=25:release=320:makeup=1[m_ducked]`,
+          `[m_bed][v_key]sidechaincompress=threshold=0.04:ratio=${ratio}:attack=40:release=400:makeup=1[m_ducked]`,
         );
         mixInputs.push('[v_main]', '[m_ducked]');
         musicLabel = '[m_ducked]';
@@ -2940,8 +3035,8 @@ export async function captureFrameWithRetry({
   const doCapture = async (useOptSpeed) => {
     if (cdp) {
       const captureParams = useOptSpeed
-        ? { format: 'jpeg', quality: 92, fromSurface: true, optimizeForSpeed: true }
-        : { format: 'jpeg', quality: 92, fromSurface: true };
+        ? { format: 'png', fromSurface: true, optimizeForSpeed: true }
+        : { format: 'png', fromSurface: true };
       const res = await withFrameTimeout(
         cdp.send('Page.captureScreenshot', captureParams),
         stepTimeoutMs,
@@ -2954,7 +3049,7 @@ export async function captureFrameWithRetry({
       return Buffer.from(res.data, 'base64');
     }
     const buf = await withFrameTimeout(
-      page.screenshot({ type: 'jpeg', quality: 92 }),
+      page.screenshot({ type: 'png' }),
       stepTimeoutMs,
       `frame ${frameNum}/${totalFrames} page.screenshot`,
       { signal: laneSignal },
@@ -3011,6 +3106,108 @@ function isHardwareEncodeFailure(err) {
   return /^ffmpeg video encode exited\b/i.test(msg);
 }
 
+/**
+ * Read optional valid finite cover_time_s (0 <= t <= durationS) from packaging.json.
+ * Returns null if absent, unreadable, or outside [0, durationS].
+ */
+export function resolveCoverTimeFromPackaging(workDir, durationS, { packaging = null } = {}) {
+  const maxDur = Number(durationS);
+  if (!Number.isFinite(maxDur) || maxDur <= 0) return null;
+  let doc = packaging && typeof packaging === 'object' ? packaging : null;
+  if (!doc && workDir) {
+    try {
+      const pkgPath = path.join(workDir, 'packaging.json');
+      if (existsSync(pkgPath)) {
+        const parsed = JSON.parse(readFileSync(pkgPath, 'utf8'));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) doc = parsed;
+      }
+    } catch {
+      doc = null;
+    }
+  }
+  if (!doc) return null;
+  const raw = doc.cover_time_s !== undefined && doc.cover_time_s !== null && doc.cover_time_s !== ''
+    ? doc.cover_time_s
+    : doc.hook_cover_time_s;
+  if (raw === undefined || raw === null || raw === '' || typeof raw === 'boolean') return null;
+  const t = Number(raw);
+  if (!Number.isFinite(t) || t < 0 || t > maxDur) return null;
+  return Math.round(t * 1000) / 1000;
+}
+
+/**
+ * Convert a captured PNG (or existing JPEG) frame buffer into a valid JPEG poster.jpg.
+ */
+async function writePosterJpegFromFrameBuffer(frameBuf, posterPath, { ffmpegPath, cwd, platform = process.platform, signal = null, timeoutMs = 30_000 } = {}) {
+  if (!frameBuf || frameBuf.length < 4) return false;
+  if (signal?.aborted) {
+    throw new WorkerInterruptedError('Poster JPEG conversion aborted');
+  }
+  if (frameBuf[0] === 0xff && frameBuf[1] === 0xd8 && frameBuf[2] === 0xff) {
+    writeFileSync(posterPath, frameBuf);
+    return true;
+  }
+  if (!ffmpegPath) return false;
+  const safeTimeoutMs = Math.max(1_000, Number(timeoutMs) || 30_000);
+  await new Promise((resolve, reject) => {
+    const child = spawnTool(
+      ffmpegPath,
+      ['-y', '-f', 'image2pipe', '-vcodec', 'png', '-i', 'pipe:0', '-frames:v', '1', '-q:v', '2', posterPath],
+      { cwd, platform, polite: true, stdio: ['pipe', 'ignore', 'pipe'] },
+    );
+    let stderr = '';
+    let settled = false;
+    let timer = null;
+    const cleanup = () => {
+      if (timer) { clearTimeout(timer); timer = null; }
+      if (signal) signal.removeEventListener('abort', onAbort);
+    };
+    const killChild = () => {
+      try { child.stdin?.destroy(); } catch {}
+      try { terminateProcessTree(child, { platform, graceMs: 500 }); } catch {}
+    };
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      killChild();
+      reject(new WorkerInterruptedError('Poster JPEG conversion aborted'));
+    };
+    child.stderr?.on('data', (d) => { if (stderr.length < 4096) stderr += d.toString(); });
+    child.stdin?.on('error', () => {});
+    child.once('error', (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    });
+    child.once('close', (code) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (code === 0 && existsSync(posterPath)) resolve();
+      else reject(new Error(`Poster JPEG conversion exited ${code}: ${stderr.slice(-300)}`));
+    });
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      killChild();
+      reject(new Error(`Poster JPEG conversion timed out after ${safeTimeoutMs}ms`));
+    }, safeTimeoutMs);
+    timer.unref?.();
+    child.stdin.end(frameBuf);
+  });
+  return true;
+}
+
 export async function renderV2Timeline({
   bundle = null,
   htmlPath,
@@ -3024,6 +3221,7 @@ export async function renderV2Timeline({
   audioPath = null,
   wordsManifest = null,
   mixManifest = null,
+  packaging = null,
   durationSeconds = null,
   width = null,
   height = null,
@@ -3084,6 +3282,7 @@ export async function renderV2Timeline({
 
   const editedVoice = resolveEditedVoiceFromMixManifest(mixManifest, {
     workDir: serveRoot,
+    inputsDir: candidateInputs,
     blockedPaths: styleBlocked,
     platform,
   });
@@ -3296,6 +3495,12 @@ export async function renderV2Timeline({
       log(`Stage 4 lane safety: forcing lanes=1 on <=18.5 GiB RAM after unproxied video fallback (videos=${candidateVideoCount}, proxies=0/${proxyNeededCount}).`);
     }
 
+    // Honor packaging.json.cover_time_s (0 <= t <= durationS) first; fall back cleanly to multi-point selection
+    const coverTimeS = resolveCoverTimeFromPackaging(serveRoot, durationS, { packaging });
+    const coverFrameIndex = coverTimeS !== null
+      ? Math.min(totalFrames - 1, Math.max(0, Math.round(coverTimeS * targetFps)))
+      : null;
+
     // Pick candidate poster frames around 1.5s-2.5s and midpoints (NEVER black frame 0)
     const posterCandidates = new Set([
       Math.min(totalFrames - 1, Math.max(1, Math.round(Math.min(2.0, durationS * 0.25) * targetFps))),
@@ -3314,7 +3519,7 @@ export async function renderV2Timeline({
         });
       } catch {}
     }
-    log(`Rendering ${totalFrames} deterministic frames (${targetWidth}x${targetHeight} @ ${targetFps}fps, ${durationS}s, lanes=${effectiveLanes}, proxies=${proxiesPrepared})...`);
+    log(`Rendering ${totalFrames} deterministic lossless PNG frames (${targetWidth}x${targetHeight} @ ${targetFps}fps, ${durationS}s, lanes=${effectiveLanes}, proxies=${proxiesPrepared}${coverTimeS !== null ? `, cover_time_s=${coverTimeS}s` : ''})...`);
 
     const runLaneCapture = async ({
       laneIndex,
@@ -3335,6 +3540,7 @@ export async function renderV2Timeline({
       let ffmpegChild = null;
       let bestPosterBuf = null;
       let bestPosterScore = -1;
+      let coverPosterBuf = null;
       const laneFrameCount = endFrame - startFrame;
       try {
         if (laneSignal?.aborted) {
@@ -3363,7 +3569,7 @@ export async function renderV2Timeline({
 
         ffmpegChild = spawnTool(
           runtime.ffmpegPath,
-          buildMjpegEncodeArgs({
+          buildPngEncodeArgs({
             targetWidth,
             targetHeight,
             targetFps,
@@ -3437,6 +3643,9 @@ export async function renderV2Timeline({
           cdpUseOptimizeForSpeed = cap.cdpUseOptimizeForSpeed;
           const frameBuf = cap.frameBuf;
 
+          if (coverFrameIndex !== null && f === coverFrameIndex) {
+            coverPosterBuf = frameBuf;
+          }
           if (posterCandidates.has(f) && frameBuf.length > bestPosterScore) {
             bestPosterScore = frameBuf.length;
             bestPosterBuf = frameBuf;
@@ -3453,7 +3662,7 @@ export async function renderV2Timeline({
         ffmpegChild.stdin.end();
         await withFrameTimeout(ffDone, 120_000, `ffmpeg finalize lane ${laneIndex}`, { signal: laneSignal });
         ffmpegChild = null;
-        return { laneIndex, bestPosterBuf, bestPosterScore, frames: laneFrameCount };
+        return { laneIndex, bestPosterBuf, bestPosterScore, coverPosterBuf, frames: laneFrameCount };
       } finally {
         if (cdp) {
           const sessionToDetach = cdp;
@@ -3523,7 +3732,7 @@ export async function renderV2Timeline({
           laneSignal: signal,
           onLaneFrame: handleLaneFrame,
         });
-        return { bestPosterBuf: res.bestPosterBuf };
+        return { bestPosterBuf: res.bestPosterBuf, coverPosterBuf: res.coverPosterBuf };
       }
 
       const lanesDir = mkdtempSync(path.join(outDir, '.render_lanes-'));
@@ -3564,7 +3773,11 @@ export async function renderV2Timeline({
 
         let bestPosterBuf = null;
         let bestPosterScore = -1;
+        let coverPosterBuf = null;
         for (const r of settled) {
+          if (r.value?.coverPosterBuf && !coverPosterBuf) {
+            coverPosterBuf = r.value.coverPosterBuf;
+          }
           if (r.value?.bestPosterBuf && r.value.bestPosterScore > bestPosterScore) {
             bestPosterScore = r.value.bestPosterScore;
             bestPosterBuf = r.value.bestPosterBuf;
@@ -3579,7 +3792,7 @@ export async function renderV2Timeline({
           platform,
           signal,
         });
-        return { bestPosterBuf };
+        return { bestPosterBuf, coverPosterBuf };
       } finally {
         linked.cleanup();
         try { rmSync(lanesDir, { recursive: true, force: true }); } catch {}
@@ -3612,8 +3825,14 @@ export async function renderV2Timeline({
       }
     }
 
-    if (captureResult?.bestPosterBuf) {
-      writeFileSync(posterPath, captureResult.bestPosterBuf);
+    const chosenPosterBuf = captureResult?.coverPosterBuf || captureResult?.bestPosterBuf;
+    if (chosenPosterBuf) {
+      await writePosterJpegFromFrameBuffer(chosenPosterBuf, posterPath, {
+        ffmpegPath: runtime.ffmpegPath,
+        cwd: outDir,
+        platform,
+        signal,
+      });
     }
 
     if (pageErrors.length > 0) {
@@ -3644,6 +3863,7 @@ export async function renderV2Timeline({
     voicePath: effectiveVoicePath,
     mixManifest: effectiveMixManifest,
     workDir: serveRoot,
+    inputsDir: candidateInputs,
     blockedPaths: styleBlocked,
     durationS,
     outPath: masterAudioPath,

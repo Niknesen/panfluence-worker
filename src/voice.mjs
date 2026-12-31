@@ -20,6 +20,15 @@ import { probeMedia } from './transcribe.mjs';
 export const KOKORO_MODEL_ID = 'onnx-community/Kokoro-82M-v1.0-ONNX';
 export const KOKORO_DEFAULT_DTYPE = 'q8';
 export const DEFAULT_KOKORO_TIMEOUT_MS = 180_000;
+
+/**
+ * Scale Kokoro-82M synthesis timeout dynamically with script length:
+ * minimum 180s (covers cold ONNX load/download), or 180ms/char for long scripts.
+ */
+export function computeKokoroTimeoutMs(text) {
+  const chars = String(text || '').trim().length;
+  return Math.max(DEFAULT_KOKORO_TIMEOUT_MS, chars * 180);
+}
 export const DEFAULT_VOICE_WORKER_SCRIPT = fileURLToPath(new URL('./voice-worker.mjs', import.meta.url));
 const VOICE_WORKER_LOG_PREFIX = '__PF_VOICE_LOG__:';
 const VOICE_WORKER_RESULT_PREFIX = '__PF_VOICE_RESULT__:';
@@ -853,7 +862,7 @@ export async function synthesizeWithKokoroSubprocess({
   cacheDir = modelsDir(home),
   modelId = KOKORO_MODEL_ID,
   dtype = KOKORO_DEFAULT_DTYPE,
-  timeoutMs = DEFAULT_KOKORO_TIMEOUT_MS,
+  timeoutMs = null,
   signal = null,
   platform = process.platform,
   workerScript = DEFAULT_VOICE_WORKER_SCRIPT,
@@ -963,7 +972,10 @@ export async function synthesizeWithKokoroSubprocess({
       signal.addEventListener('abort', onAbort, { once: true });
     }
 
-    const safeTimeoutMs = Math.max(50, Number(timeoutMs) || DEFAULT_KOKORO_TIMEOUT_MS);
+    const defaultScaledTimeoutMs = computeKokoroTimeoutMs(cleanText);
+    const safeTimeoutMs = (timeoutMs !== null && timeoutMs !== undefined && Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0)
+      ? Math.max(50, Number(timeoutMs))
+      : defaultScaledTimeoutMs;
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
@@ -1156,18 +1168,36 @@ function _toBuffer(data) {
 
 const _EDGE_DAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 const _EDGE_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+// Same-gender language fallbacks ONLY (default voice per language is Male; NEVER cross-gender flip!).
 const _EDGE_FALLBACK_VOICES = Object.freeze({
-  ru: 'ru-RU-DmitryNeural',
-  uk: 'uk-UA-PolinaNeural',
-  es: 'es-ES-ElviraNeural',
-  en: 'en-US-EmmaMultilingualNeural',
+  en: 'en-US-BrianNeural',
+  es: 'es-MX-JorgeNeural',
+  fr: 'fr-FR-RemyMultilingualNeural',
+  de: 'de-DE-KillianNeural',
+  pt: 'pt-BR-FabioNeural',
+  it: 'it-IT-GiuseppeMultilingualNeural',
 });
 
-// Explicit per-voice fallback when Microsoft transiently resets a specific voice endpoint.
-const _EDGE_VOICE_FALLBACKS = Object.freeze({
-  'ru-RU-DmitryNeural': 'ru-RU-SvetlanaNeural',
-  'ru-RU-SvetlanaNeural': 'ru-RU-DmitryNeural',
+// Same-gender per-voice fallbacks ONLY when Microsoft transiently resets a specific voice endpoint (ZERO cross-gender swaps).
+export const EDGE_VOICE_FALLBACKS = Object.freeze({
+  'en-US-AndrewNeural': 'en-US-BrianNeural',
+  'en-US-BrianNeural': 'en-US-GuyNeural',
+  'en-US-GuyNeural': 'en-US-AndrewNeural',
+  'en-GB-RyanNeural': 'en-US-AndrewNeural',
+  'en-US-EmmaMultilingualNeural': 'en-US-AvaNeural',
+  'en-US-AvaNeural': 'en-US-JennyNeural',
+  'en-US-JennyNeural': 'en-US-AriaNeural',
+  'en-GB-SoniaNeural': 'en-US-AvaNeural',
+  'ru-RU-SvetlanaNeural': 'ru-RU-DariyaNeural',
+  'ru-RU-DariyaNeural': 'ru-RU-SvetlanaNeural',
+  'es-ES-AlvaroNeural': 'es-MX-JorgeNeural',
+  'es-ES-ElviraNeural': 'es-MX-DaliaNeural',
+  'de-DE-ConradNeural': 'de-DE-KillianNeural',
+  'de-DE-KatjaNeural': 'de-DE-AmalaNeural',
+  'fr-FR-HenriNeural': 'fr-FR-RemyMultilingualNeural',
+  'fr-FR-DeniseNeural': 'fr-FR-VivienneMultilingualNeural',
 });
+const _EDGE_VOICE_FALLBACKS = EDGE_VOICE_FALLBACKS;
 
 const _TRANSIENT_EDGE_ERR_RE = /(?:ECONNRESET|ETIMEDOUT|EPIPE|ECONNABORTED|socket hang up|closed unexpectedly)/i;
 
@@ -1243,7 +1273,7 @@ async function _streamEdgeAudio({
             synthesis: {
               audio: {
                 metadataoptions: { sentenceBoundaryEnabled: 'false', wordBoundaryEnabled: 'true' },
-                outputFormat: 'audio-24khz-48kbitrate-mono-mp3',
+                outputFormat: 'audio-24khz-96kbitrate-mono-mp3',
               },
             },
           },
@@ -1753,6 +1783,7 @@ export async function prepareVoiceTrack({
         text: scriptText,
         outPath: outWav,
         voice: choice.voiceId,
+        timeoutMs: computeKokoroTimeoutMs(scriptText),
         home: runtime.home || panfluenceHome(),
         rtDir: runtime.runtimeDir || runtimeDir(runtime.home || panfluenceHome()),
         cacheDir: runtime.modelsDir || modelsDir(runtime.home || panfluenceHome()),

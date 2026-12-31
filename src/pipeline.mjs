@@ -32,7 +32,7 @@ import {
 import { abortErrorFromSignal, safeJobPath, spawnTool, terminateProcessTree, WorkerInterruptedError, WorkerJobAbortedError } from './platform.mjs';
 import { renderV2Timeline } from './render.mjs';
 import { computeFfmpegThreads } from './resources.mjs';
-import { buildWordsManifest, extractSourceContactSheet, probeMedia } from './transcribe.mjs';
+import { buildWordsManifest, probeMedia } from './transcribe.mjs';
 import { prepareVoiceTrack } from './voice.mjs';
 
 export function shouldRetryStage5UploadError(err) {
@@ -146,7 +146,7 @@ function _flattenBriefValue(val, out) {
     const s = _cleanLine(val);
     if (s) out.push(s);
   } else if (Array.isArray(val)) {
-    for (const item of val.slice(0, 32)) _flattenBriefValue(item, out);
+    for (const item of val) _flattenBriefValue(item, out);
   } else if (typeof val === 'object') {
     for (const v of Object.values(val)) _flattenBriefValue(v, out);
   }
@@ -500,7 +500,7 @@ export function buildHeroContextSummary(brief = {}) {
       cleanHero[k] = v;
     }
     const flat = JSON.stringify(cleanHero);
-    if (flat && flat !== '{}') lines.push(`Hero profile: ${flat.slice(0, 1400)}`);
+    if (flat && flat !== '{}') lines.push(`Hero profile: ${flat}`);
   }
   return lines.join('\n');
 }
@@ -513,7 +513,23 @@ export function buildSanitizedPackaging(aiPackaging, brief = {}) {
   const hasAiTags = (Array.isArray(pkg.hashtags) && pkg.hashtags.length > 0)
     || (typeof pkg.hashtags === 'string' && pkg.hashtags.trim().length > 0);
   const hashtags = sanitizeHashtags(hasAiTags ? pkg.hashtags : safeBrief.hashtags, safeBrief);
-  return { version: 1, title, text, hashtags };
+  const rawCover = pkg.cover_time_s !== undefined && pkg.cover_time_s !== null && pkg.cover_time_s !== ''
+    ? pkg.cover_time_s
+    : pkg.hook_cover_time_s;
+  let coverTimeS = null;
+  if (rawCover !== undefined && rawCover !== null && rawCover !== '' && typeof rawCover !== 'boolean') {
+    const parsedCover = Number(rawCover);
+    if (Number.isFinite(parsedCover) && parsedCover >= 0 && parsedCover <= 3600) {
+      coverTimeS = Math.round(parsedCover * 1000) / 1000;
+    }
+  }
+  return {
+    version: 1,
+    title,
+    text,
+    hashtags,
+    ...(coverTimeS !== null ? { cover_time_s: coverTimeS } : {}),
+  };
 }
 
 /**
@@ -883,7 +899,8 @@ export async function executeJob({
   let transientAttempt = 0;
   let lastQualityGateSig = null;
   let consecutiveSameQualityGate = 0;
-  let qualityGateReauthored = false;
+  let qualityGateReauthorCount = 0;
+  const MAX_QUALITY_GATE_REAUTHOR_RETRIES = 2;
   let qualityGateDiagnostic = '';
   const resetAttemptCounters = () => {
     pauseAttempt = 0;
@@ -1208,20 +1225,9 @@ export async function executeJob({
             }
           }
 
-          if (sourceAsset && runtime?.ffmpegPath && !dryRun) {
-            try {
-              sourceContactPath = await extractSourceContactSheet(
-                sourceAsset.localPath,
-                path.join(workDir, 'source_contact.jpg'),
-                { ffmpegPath: runtime.ffmpegPath, durationS: wordsManifest?.duration_s || 0, signal },
-              );
-            } catch (err) {
-              if (err instanceof WorkerInterruptedError || err?.interrupted || signal?.aborted) {
-                throw err;
-              }
-              log(`Source contact sheet warning: ${err?.message || String(err)}`);
-            }
-          }
+          // Cloud V2 Parity (engine_v2.py:2039): do NOT auto-generate 6-frame source_contact.jpg shortcut in Edit Mode;
+          // Director inspects raw source recording directly via ffmpeg.
+          sourceContactPath = null;
         } finally {
           if (releaseVoiceSlot) {
             releaseVoiceSlot();
@@ -1679,14 +1685,15 @@ export async function executeJob({
         throw err;
       }
       const isQualityGate = Boolean(err && (err.isQualityGateError || err.name === 'QualityGateError'));
-      if (isQualityGate && currentStage === 'render' && !qualityGateReauthored) {
-        qualityGateReauthored = true;
+      if (isQualityGate && currentStage === 'render' && qualityGateReauthorCount < MAX_QUALITY_GATE_REAUTHOR_RETRIES) {
+        qualityGateReauthorCount += 1;
         qualityGateDiagnostic = String(err?.message || diag || 'Render failed visual quality gate');
         lastQualityGateSig = null;
         consecutiveSameQualityGate = 0;
-        log(`Job ${jobId} hit Stage 4 QualityGateError; pruning author checkpoint and re-invoking Director once with diagnostic: ${qualityGateDiagnostic}`);
+        log(`Job ${jobId} hit Stage 4 QualityGateError; pruning author checkpoint and re-invoking Director (retry ${qualityGateReauthorCount}/${MAX_QUALITY_GATE_REAUTHOR_RETRIES}) with diagnostic: ${qualityGateDiagnostic}`);
         try {
           rmSync(path.join(workDir, 'index.html'), { force: true });
+          rmSync(path.join(workDir, 'preview_qa.json'), { force: true });
         } catch {}
         try {
           const curCkpt = readCheckpoint(jobRoot) || createEmptyCheckpoint(jobId, leaseToken);

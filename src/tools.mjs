@@ -227,8 +227,9 @@ export async function startDirectorMediaBridge({ client = null, jobId = null, le
         }
         const kind = parsed.searchParams.get('kind') || 'image';
         const q = parsed.searchParams.get('q') || '';
-        const limit = Number(parsed.searchParams.get('limit') || 8) || 8;
-        const data = await client.searchMedia({ kind, query: q, limit });
+        const limit = Math.max(1, Math.min(32, Number(parsed.searchParams.get('limit') || 8) || 8));
+        const offset = Math.max(0, Math.floor(Number(parsed.searchParams.get('offset') || 0) || 0));
+        const data = await client.searchMedia({ kind, query: q, limit, offset });
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify(data));
         return;
@@ -241,15 +242,16 @@ export async function startDirectorMediaBridge({ client = null, jobId = null, le
         }
         const q = parsed.searchParams.get('q') || '';
         const kind = parsed.searchParams.get('kind') || 'all';
-        const limit = Number(parsed.searchParams.get('limit') || 12) || 12;
-        const data = await client.searchLibrary(jobId, leaseToken, { query: q, kind, limit });
+        const limit = Math.max(1, Math.min(64, Number(parsed.searchParams.get('limit') || 12) || 12));
+        const offset = Math.max(0, Math.floor(Number(parsed.searchParams.get('offset') || 0) || 0));
+        const data = await client.searchLibrary(jobId, leaseToken, { query: q, kind, limit, offset });
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify(data));
         return;
       }
       if (req.method === 'GET' && parsed.pathname.startsWith('/library/')) {
         const assetId = decodeURIComponent(parsed.pathname.slice('/library/'.length));
-        if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,119}$/.test(assetId)) {
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$/.test(assetId) || assetId.includes('..')) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ error: 'Invalid library asset_id' }));
           return;
@@ -277,8 +279,9 @@ export async function startDirectorMediaBridge({ client = null, jobId = null, le
         const q = parsed.searchParams.get('q') || '';
         const energy = parsed.searchParams.get('energy') || '';
         const instrumental = parsed.searchParams.get('instrumental') === '1' || parsed.searchParams.get('instrumental') === 'true';
-        const limit = Number(parsed.searchParams.get('limit') || 16) || 16;
-        const data = await client.searchMusic({ query: q, energy, instrumental, limit });
+        const limit = Math.max(1, Math.min(64, Number(parsed.searchParams.get('limit') || 16) || 16));
+        const offset = Math.max(0, Math.floor(Number(parsed.searchParams.get('offset') || 0) || 0));
+        const data = await client.searchMusic({ query: q, energy, instrumental, limit, offset });
         res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
         res.end(JSON.stringify(data));
         return;
@@ -338,7 +341,9 @@ export async function startDirectorMediaBridge({ client = null, jobId = null, le
           prompt: String(body.prompt || ''),
           aspect: body.aspect || '9:16',
           size: body.size || 'fast',
-          steps: Number(body.steps || 8),
+          ...(body.width !== undefined && body.width !== null && Number.isFinite(Number(body.width)) ? { width: Number(body.width) } : {}),
+          ...(body.height !== undefined && body.height !== null && Number.isFinite(Number(body.height)) ? { height: Number(body.height) } : {}),
+          steps: Math.max(1, Math.min(30, Math.round(Number(body.steps || 8)))),
           seed: body.seed !== undefined && body.seed !== null ? Number(body.seed) : null,
           matte: Boolean(body.matte),
         });
@@ -700,8 +705,7 @@ async function fallbackSearchWikimedia(kind, query, limit) {
 async function fallbackSearchOpenverse(kind, query, limit) {
   const endpoint = kind === 'sfx' ? 'https://api.openverse.org/v1/audio/' : 'https://api.openverse.org/v1/images/';
   const params = new URLSearchParams({
-    q: query, mature: 'false', license: 'cc0,pdm,by,by-sa', page_size: '20',
-    ...(kind === 'image' ? { category: 'photograph' } : {}),
+    q: query, mature: 'false', license: 'cc0,pdm,by,by-sa', page_size: String(Math.max(20, Math.min(50, limit))),
   });
   try {
     const { buffer } = await fetchPublicBytes(\`\${endpoint}?\${params}\`, {
@@ -732,32 +736,58 @@ async function fallbackSearchOpenverse(kind, query, limit) {
   }
 }
 
-async function searchAll(kind, query, limit) {
+async function searchAll(kind, query, limit, offset = 0) {
+  const safeLimit = Math.max(1, Math.min(32, Number(limit) || 12));
+  const safeOffset = Math.max(0, Math.floor(Number(offset) || 0));
   let results = [];
+  let total = null;
+  let hasMore = null;
+  let respOffset = safeOffset;
+  let bridgeOk = false;
   if (BRIDGE_URL && BRIDGE_TOKEN) {
     try {
-      const qs = new URLSearchParams({ kind, q: query, limit: String(limit) });
+      const qs = new URLSearchParams({
+        kind,
+        q: query,
+        limit: String(safeLimit),
+        ...(safeOffset > 0 ? { offset: String(safeOffset) } : {}),
+      });
       const res = await fetchBridge(\`/media/search?\${qs}\`);
       if (res && res.ok) {
         const doc = await res.json();
-        if (Array.isArray(doc?.results)) results = doc.results;
+        if (Array.isArray(doc?.results)) {
+          bridgeOk = true;
+          results = doc.results;
+          if (Number.isFinite(Number(doc.total))) total = Number(doc.total);
+          if (typeof doc.has_more === 'boolean') hasMore = doc.has_more;
+          if (Number.isFinite(Number(doc.offset))) respOffset = Number(doc.offset);
+        }
       }
     } catch {}
   }
-  if (results.length === 0) {
+  if (!bridgeOk || (results.length === 0 && safeOffset === 0)) {
+    const fetchCap = safeOffset + safeLimit;
+    let combined = [];
     if (kind === 'image') {
       const [ov, wm] = await Promise.all([
-        fallbackSearchOpenverse('image', query, limit),
-        fallbackSearchWikimedia('image', query, limit),
+        fallbackSearchOpenverse('image', query, fetchCap),
+        fallbackSearchWikimedia('image', query, fetchCap),
       ]);
-      results = [...ov, ...wm].slice(0, limit);
+      combined = [...ov, ...wm];
     } else if (kind === 'video') {
-      results = await fallbackSearchWikimedia('video', query, limit);
+      combined = await fallbackSearchWikimedia('video', query, fetchCap);
     } else if (kind === 'sfx') {
-      results = await fallbackSearchOpenverse('sfx', query, limit);
+      combined = await fallbackSearchOpenverse('sfx', query, fetchCap);
     }
+    total = combined.length;
+    results = combined.slice(safeOffset, safeOffset + safeLimit);
+    hasMore = safeOffset + results.length < combined.length;
+  } else {
+    results = results.slice(0, safeLimit);
+    if (total === null) total = respOffset + results.length;
+    if (hasMore === null) hasMore = respOffset + results.length < total;
   }
-  return results.slice(0, limit);
+  return { results, total, offset: respOffset, has_more: Boolean(hasMore) };
 }
 
 function runFfmpeg(args) {
@@ -785,11 +815,12 @@ function verifyImageMagic(buf) {
 }
 
 function parseArgs(argv) {
-  const out = { search: false, type: 'image', query: '', out: '', url: '', sfxId: '', assetId: '', energy: '', instrumental: false, mediaKind: 'all', index: 1, limit: 8, trim: 0, start: 0 };
+  const out = { search: false, type: 'image', query: '', out: '', url: '', sfxId: '', assetId: '', energy: '', instrumental: false, keepAudio: false, mediaKind: 'all', index: 1, limit: null, offset: 0, trim: 0, start: 0 };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--search') { out.search = true; continue; }
     if (a === '--instrumental') { out.instrumental = true; continue; }
+    if (a === '--keep-audio') { out.keepAudio = true; continue; }
     const eq = a.indexOf('=');
     const k = eq >= 0 ? a.slice(0, eq) : a;
     const v = eq >= 0 ? a.slice(eq + 1) : (argv[i + 1] ?? '');
@@ -802,13 +833,23 @@ function parseArgs(argv) {
     else if (k === '--id' || k === '--asset-id') out.assetId = String(v);
     else if (k === '--energy') out.energy = String(v).toLowerCase();
     else if (k === '--instrumental') out.instrumental = v === '' || v === '1' || v === 'true';
+    else if (k === '--keep-audio') out.keepAudio = v === '' || v === '1' || v === 'true';
     else if (k === '--media-kind') out.mediaKind = String(v).toLowerCase();
     else if (k === '--index') out.index = Math.max(1, Number(v) || 1);
-    else if (k === '--limit') out.limit = Math.max(1, Math.min(12, Number(v) || 8));
+    else if (k === '--limit') { const n = Math.floor(Number(v)); out.limit = Number.isFinite(n) && n > 0 ? n : null; }
+    else if (k === '--offset') out.offset = Math.max(0, Math.floor(Number(v) || 0));
     else if (k === '--trim' || k === '--duration') out.trim = Math.max(0, Number(v) || 0);
     else if (k === '--start') out.start = Math.max(0, Number(v) || 0);
   }
   return out;
+}
+
+function withPaginationMeta(data, reqOffset) {
+  const rows = Array.isArray(data?.results) ? data.results : (Array.isArray(data?.items) ? data.items : []);
+  const offset = Number.isFinite(Number(data?.offset)) ? Number(data.offset) : reqOffset;
+  const total = Number.isFinite(Number(data?.total)) ? Number(data.total) : (offset + rows.length);
+  const has_more = typeof data?.has_more === 'boolean' ? data.has_more : (offset + rows.length < total);
+  return { ...data, total, offset, has_more };
 }
 
 async function main() {
@@ -835,30 +876,34 @@ async function main() {
       }, null, 2));
       return;
     }
+    const effLimit = Math.max(1, Math.min(64, args.limit || 24));
     const qs = new URLSearchParams({
       q: args.query.trim(),
       kind: args.mediaKind || 'all',
-      limit: String(Math.max(1, Math.min(24, args.limit || 12))),
+      limit: String(effLimit),
+      ...(args.offset > 0 ? { offset: String(args.offset) } : {}),
     });
     const res = await fetchBridge(\`/library/search?\${qs}\`);
     if (!res || !res.ok) throw new Error(\`Workspace library search failed (HTTP \${res?.status || 0})\`);
     const data = await res.json();
-    console.log(JSON.stringify({ ok: true, ...data }, null, 2));
+    console.log(JSON.stringify({ ok: true, ...withPaginationMeta(data, args.offset) }, null, 2));
     return;
   }
 
   if (args.type === 'music') {
+    const effLimit = Math.max(1, Math.min(64, args.limit || 24));
     const qs = new URLSearchParams({
       q: args.query.trim(),
       ...(args.energy ? { energy: args.energy } : {}),
       ...(args.instrumental ? { instrumental: '1' } : {}),
-      limit: String(Math.max(1, Math.min(32, args.limit || 16))),
+      limit: String(effLimit),
+      ...(args.offset > 0 ? { offset: String(args.offset) } : {}),
     });
     if (args.search || (!args.out && !args.assetId)) {
       const res = await fetchBridge(\`/media/music/search?\${qs}\`);
       if (!res || !res.ok) throw new Error(\`Music search failed (HTTP \${res?.status || 0})\`);
       const data = await res.json();
-      console.log(JSON.stringify({ ok: true, ...data }, null, 2));
+      console.log(JSON.stringify({ ok: true, ...withPaginationMeta(data, args.offset) }, null, 2));
       return;
     }
     const dest = safeConfinedOutPath(args.out);
@@ -887,8 +932,18 @@ async function main() {
 
   if (args.search) {
     if (!args.query.trim()) throw new Error('--query is required with --search');
-    const results = await searchAll(args.type, args.query.trim(), args.limit);
-    console.log(JSON.stringify({ ok: true, kind: args.type, query: args.query.trim(), count: results.length, results }, null, 2));
+    const effLimit = Math.max(1, Math.min(32, args.limit || 12));
+    const page = await searchAll(args.type, args.query.trim(), effLimit, args.offset);
+    console.log(JSON.stringify({
+      ok: true,
+      kind: args.type,
+      query: args.query.trim(),
+      count: page.results.length,
+      total: page.total,
+      offset: page.offset,
+      has_more: page.has_more,
+      results: page.results,
+    }, null, 2));
     return;
   }
 
@@ -902,7 +957,9 @@ async function main() {
     chosenUrl = \`/v1/local-worker/media/sfx/\${args.sfxId.trim().toLowerCase()}\`;
   } else if (!chosenUrl) {
     if (!args.query.trim()) throw new Error('Provide --query, --url, or --sfx-id');
-    const results = await searchAll(args.type, args.query.trim(), Math.max(args.limit, args.index));
+    const effLimit = Math.max(1, Math.min(32, Math.max(args.limit || 12, args.index)));
+    const page = await searchAll(args.type, args.query.trim(), effLimit, args.offset);
+    const results = page.results;
     if (results.length === 0) throw new Error(\`No \${args.type} results found for "\${args.query.trim()}"\`);
     chosenItem = results[Math.min(args.index - 1, results.length - 1)];
     chosenUrl = String(chosenItem.url || '').trim();
@@ -942,12 +999,14 @@ async function main() {
       const ffArgs = ['-nostdin', '-y', '-protocol_whitelist', 'file'];
       if (args.start > 0) ffArgs.push('-ss', String(args.start));
       ffArgs.push('-i', tmpRaw);
-      if (args.trim > 0) ffArgs.push('-t', String(Math.min(30, args.trim)));
+      if (args.trim > 0) ffArgs.push('-t', String(args.trim));
       ffArgs.push(
         '-vf', 'scale=trunc(min(1080\\\\,iw)/2)*2:-2:flags=lanczos,format=yuv420p',
         '-c:v', 'libx264', '-preset', 'fast', '-tune', 'fastdecode', '-crf', '20',
-        '-g', '15', '-keyint_min', '15', '-sc_threshold', '0', '-bf', '0', '-pix_fmt', 'yuv420p',
-        '-movflags', '+faststart', '-an', '-f', 'mp4', tmpOut,
+        '-g', '1', '-keyint_min', '1', '-sc_threshold', '0', '-bf', '0', '-pix_fmt', 'yuv420p',
+        '-movflags', '+faststart',
+        ...(args.keepAudio ? ['-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2'] : ['-an']),
+        '-f', 'mp4', tmpOut,
       );
       const enc = runFfmpeg(ffArgs);
       if (enc.status !== 0 || !existsSync(tmpOut) || statSync(tmpOut).size < 1024) {
@@ -970,7 +1029,7 @@ async function main() {
     const ext = path.extname(dest.full).toLowerCase();
     const isWav = ext === '.wav';
     const ffArgs = ['-nostdin', '-y', '-protocol_whitelist', 'file', '-i', tmpRaw];
-    if (args.trim > 0) ffArgs.push('-t', String(Math.min(20, args.trim)));
+    if (args.trim > 0) ffArgs.push('-t', String(args.trim));
     if (isWav) {
       ffArgs.push('-vn', '-ac', '2', '-ar', '48000', '-c:a', 'pcm_s16le', '-f', 'wav', tmpOut);
     } else {
@@ -1266,7 +1325,7 @@ const IS_WIN = process.platform === 'win32';
 ${SHARED_HELPER_SNIPPET}
 
 function parseArgs(argv) {
-  const out = { prompt: '', out: '', aspect: '9:16', size: 'fast', steps: 8, seed: null, matte: false };
+  const out = { prompt: '', out: '', aspect: '9:16', size: 'fast', width: null, height: null, steps: 8, seed: null, matte: false };
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--matte') { out.matte = true; continue; }
@@ -1278,7 +1337,9 @@ function parseArgs(argv) {
     else if (k === '--out' || k === '-o') out.out = String(v);
     else if (k === '--aspect') out.aspect = String(v);
     else if (k === '--size') out.size = String(v).toLowerCase();
-    else if (k === '--steps') out.steps = Number(v) || 8;
+    else if (k === '--width') { const n = Math.round(Number(v)); out.width = Number.isFinite(n) && n > 0 ? Math.max(256, Math.min(2048, n)) : null; }
+    else if (k === '--height') { const n = Math.round(Number(v)); out.height = Number.isFinite(n) && n > 0 ? Math.max(256, Math.min(2048, n)) : null; }
+    else if (k === '--steps') out.steps = Math.max(1, Math.min(30, Math.round(Number(v) || 8)));
     else if (k === '--seed') out.seed = Number(v);
   }
   return out;
@@ -1300,7 +1361,9 @@ async function main() {
       prompt: args.prompt.trim(),
       aspect: args.aspect,
       size: args.size,
-      steps: args.steps,
+      ...(args.width !== null ? { width: args.width } : {}),
+      ...(args.height !== null ? { height: args.height } : {}),
+      steps: Math.max(1, Math.min(30, Math.round(Number(args.steps) || 8))),
       ...(Number.isFinite(args.seed) ? { seed: args.seed } : {}),
       matte: Boolean(args.matte),
     }),
@@ -1380,9 +1443,9 @@ function parseArgs(argv) {
     else if (k === '--mode') out.mode = String(v).toLowerCase();
     else if (k === '--width') out.width = Math.max(256, Math.min(2160, Number(v) || 1080));
     else if (k === '--height') out.height = Math.max(256, Math.min(3840, Number(v) || 1920));
-    else if (k === '--frames') out.frames = Math.max(2, Math.min(300, Number(v) || 30));
+    else if (k === '--frames') out.frames = Math.max(2, Math.min(900, Number(v) || 30));
     else if (k === '--fps') out.fps = Math.max(12, Math.min(60, Number(v) || 30));
-    else if (k === '--samples') out.samples = Math.max(4, Math.min(128, Number(v) || 16));
+    else if (k === '--samples') out.samples = Math.max(4, Math.min(512, Number(v) || 16));
   }
   return out;
 }
@@ -1440,8 +1503,11 @@ function main() {
     ].join('\\n') + '\\n';
     writeFileSync(runnerPy, pySrc, 'utf8');
 
+    const blenderTimeoutMs = args.mode === 'clip'
+      ? Math.max(900_000, Math.min(3_600_000, Math.round((args.frames / Math.max(1, args.fps)) * 60_000)))
+      : 900_000;
     const res = runBinSync(BLENDER_PATH, ['--background', '--factory-startup', '--python', runnerPy], {
-      cwd: WORK_REAL, timeout: 240_000,
+      cwd: WORK_REAL, timeout: blenderTimeoutMs,
     });
     if (res.status !== 0) {
       throw new Error(\`Blender failed (exit \${res.status}): \${String(res.stderr || res.stdout || '').slice(-400)}\`);
@@ -1453,7 +1519,7 @@ function main() {
         '-nostdin', '-y', '-framerate', String(args.fps), '-i', pattern,
         ...(isWebm
           ? ['-c:v', 'libvpx-vp9', '-pix_fmt', args.transparent ? 'yuva420p' : 'yuv420p', '-b:v', '2M']
-          : ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '15', '-keyint_min', '15', '-sc_threshold', '0', '-bf', '0', '-movflags', '+faststart']),
+          : ['-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-g', '1', '-keyint_min', '1', '-sc_threshold', '0', '-bf', '0', '-movflags', '+faststart']),
         '-an', dest.full,
       ];
       const enc = runBinSync(FFMPEG_PATH, ffArgs, { timeout: 120_000 });
@@ -1482,18 +1548,28 @@ try {
  * Lightweight audio self-QA helper staged as listen_audio.mjs inside Director workDir (P1-1 parity with Cloud V2 ./bin/rf listen).
  * Measures integrated LUFS, LRA, true peak (TPK), clipping risk, duration, and silence gaps via ffmpeg.
  */
-export function buildListenAudioHelperScript({ ffmpegPath = 'ffmpeg' } = {}) {
+export function buildListenAudioHelperScript({
+  ffmpegPath = 'ffmpeg',
+  inputsDir = '',
+  blockedPaths = [],
+} = {}) {
   const ffPathJson = JSON.stringify(ffmpegPath || 'ffmpeg');
+  const inputsJson = JSON.stringify(inputsDir ? path.resolve(inputsDir) : '');
+  const blockedJson = JSON.stringify(Array.isArray(blockedPaths) ? blockedPaths.map((p) => path.resolve(p)) : []);
   return `#!/usr/bin/env node
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import os from 'node:os';
 import path from 'node:path';
 
 const WORK_REAL = realpathSync(process.cwd());
 const FFMPEG_PATH = ${ffPathJson};
+const INPUTS_DIR = ${inputsJson};
+const BLOCKED_PATHS = ${blockedJson};
 const IS_WIN = process.platform === 'win32';
 
 function isInsideRoot(targetPath, rootPath) {
+  if (!targetPath || !rootPath) return false;
   const norm = (v) => (IS_WIN ? String(v).toLowerCase() : String(v));
   const t = norm(path.resolve(targetPath));
   const r = norm(path.resolve(rootPath));
@@ -1501,69 +1577,381 @@ function isInsideRoot(targetPath, rootPath) {
   return t === r || t.startsWith(prefix);
 }
 
+const ALLOWED_ROOTS = [WORK_REAL];
+const candidateInputs = INPUTS_DIR || path.join(path.dirname(WORK_REAL), 'inputs');
+if (candidateInputs && existsSync(candidateInputs)) {
+  try {
+    const r = realpathSync(candidateInputs);
+    if (!ALLOWED_ROOTS.includes(r)) ALLOWED_ROOTS.push(r);
+  } catch {}
+}
+
+const BLOCKED_REALS = [];
+const srDir = path.join(WORK_REAL, '_style_ref');
+if (existsSync(srDir)) {
+  try { BLOCKED_REALS.push(realpathSync(srDir)); } catch {}
+}
+for (const bp of BLOCKED_PATHS) {
+  try {
+    if (bp && existsSync(bp)) {
+      const r = realpathSync(bp);
+      if (!BLOCKED_REALS.includes(r)) BLOCKED_REALS.push(r);
+    }
+  } catch {}
+}
+
+function resolveConfinedAudioInput(relInput) {
+  const raw = String(relInput || '').trim();
+  if (!raw || raw.includes('\\0')) throw new Error('Audio path is empty or invalid');
+  const norm = raw.replace(/\\\\/g, '/');
+  const parts = norm.split('/').filter(Boolean);
+  if (parts.some((s) => s === '..')) throw new Error('Audio path escapes workspace: ' + raw);
+  const BLOCKED_BASENAME_RE = /^(?:template_preview|reference_contact|template_poster)(?:\.[a-z0-9]+)?$|^reference\.mp4$/i;
+  if (
+    parts.some((s) => s.toLowerCase() === '_style_ref')
+    || /(?:template_preview|reference_contact|template_poster)/i.test(raw)
+    || BLOCKED_BASENAME_RE.test(parts[parts.length - 1] || '')
+  ) {
+    throw new Error('Cannot access blocked template style reference: ' + raw);
+  }
+  const target = path.resolve(WORK_REAL, raw);
+  if (!isInsideRoot(target, WORK_REAL)) {
+    throw new Error('Audio path escapes workspace: ' + raw);
+  }
+  if (!existsSync(target)) {
+    throw new Error('Audio file not found inside workspace: ' + raw);
+  }
+  const realTarget = realpathSync(target);
+  if (
+    BLOCKED_REALS.some((br) => isInsideRoot(realTarget, br))
+    || BLOCKED_BASENAME_RE.test(path.basename(realTarget))
+  ) {
+    throw new Error('Cannot access blocked template style reference: ' + raw);
+  }
+  if (!ALLOWED_ROOTS.some((rootDir) => isInsideRoot(realTarget, rootDir))) {
+    throw new Error('Audio path escapes workspace');
+  }
+  if (!statSync(realTarget).isFile()) {
+    throw new Error('Audio path is not a file: ' + raw);
+  }
+  return {
+    logical: target,
+    real: realTarget,
+    rel: path.relative(WORK_REAL, target).split(path.sep).join('/'),
+  };
+}
+
+function probeDurationViaFfmpeg(filePath) {
+  const p = spawnSync(FFMPEG_PATH, ['-nostdin', '-hide_banner', '-i', filePath], {
+    encoding: 'utf8', timeout: 20_000, windowsHide: true,
+  });
+  const m = String(p.stderr || '').match(/Duration:\\s*(\\d+):(\\d+):(\\d+(?:\\.\\d+)?)/);
+  if (!m) return null;
+  const s = Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]);
+  return Number.isFinite(s) && s > 0 ? s : null;
+}
+
+function renderMixManifestPreviewWav(manifestPath, outWav) {
+  const doc = JSON.parse(readFileSync(manifestPath, 'utf8'));
+  if (!doc || typeof doc !== 'object') throw new Error('mix_manifest.json is not a valid JSON object');
+
+  const safeResolveOpt = (rel) => {
+    if (typeof rel !== 'string' || !rel.trim()) return null;
+    try { return resolveConfinedAudioInput(rel.trim()); } catch { return null; }
+  };
+
+  if (typeof doc.master_audio_path === 'string' && doc.master_audio_path.trim()) {
+    const master = safeResolveOpt(doc.master_audio_path);
+    if (master && statSync(master.real).size > 44) {
+      return { directPath: master.real, displayFile: master.rel, source: 'mix_manifest.json' };
+    }
+  }
+
+  const parseOptNum = (v, fallback) => {
+    if (v === null || v === undefined || v === '' || typeof v === 'boolean') return fallback;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+  };
+
+  const explicitVoice = safeResolveOpt(doc.voice_path);
+  let voice = explicitVoice;
+  if (!voice) {
+    for (const candidate of ['assets/voice.wav', 'assets/voice.mp3', 'assets/voice.m4a', 'assets/voice.ogg']) {
+      const found = safeResolveOpt(candidate);
+      if (found) { voice = found; break; }
+    }
+  }
+  const activeVoiceSegments = (!explicitVoice && Array.isArray(doc.voice_segments))
+    ? doc.voice_segments.slice(0, 1024).reduce((acc, s) => {
+      if (!s || typeof s !== 'object' || typeof s.start === 'boolean' || typeof s.end === 'boolean') return acc;
+      const st = parseOptNum(s.start, NaN);
+      const en = parseOptNum(s.end, NaN);
+      if (Number.isFinite(st) && Number.isFinite(en) && st >= 0 && en > st + 0.02 && en <= 3601) {
+        acc.push({ start: Math.round(st * 1000) / 1000, end: Math.round(en * 1000) / 1000 });
+      }
+      return acc;
+    }, [])
+    : [];
+  const music = doc.music && typeof doc.music === 'object' ? safeResolveOpt(doc.music.file) : null;
+  const rawSfx = Array.isArray(doc.sfx) ? doc.sfx.slice(0, 1024) : [];
+  const sfxItems = [];
+  for (const item of rawSfx) {
+    if (!item || typeof item !== 'object') continue;
+    const resolved = safeResolveOpt(item.file);
+    if (resolved) sfxItems.push({ ...item, resolvedPath: resolved.real });
+  }
+
+  let durationS = null;
+  const rawDur = doc.duration_s ?? doc.duration_seconds;
+  if (rawDur !== null && rawDur !== undefined && rawDur !== '' && typeof rawDur !== 'boolean') {
+    const n = Number(rawDur);
+    if (Number.isFinite(n) && n >= 0.5 && n <= 3600) durationS = n;
+  }
+  if (!durationS && activeVoiceSegments.length > 0) {
+    const segSum = Math.round(activeVoiceSegments.reduce((acc, seg) => acc + (seg.end - seg.start), 0) * 1000) / 1000;
+    if (segSum >= 0.5 && segSum <= 3600) durationS = segSum;
+  }
+  if (!durationS) {
+    try {
+      const wordsPath = path.join(WORK_REAL, 'words.json');
+      if (existsSync(wordsPath)) {
+        const wd = JSON.parse(readFileSync(wordsPath, 'utf8'));
+        const wn = Number(wd?.duration_s);
+        if (Number.isFinite(wn) && wn >= 0.5 && wn <= 3600) durationS = wn;
+      }
+    } catch {}
+  }
+  if (!durationS && voice) {
+    const vd = probeDurationViaFfmpeg(voice.real);
+    if (vd && vd >= 0.5) durationS = vd;
+  }
+  if (!durationS && music) {
+    const md = probeDurationViaFfmpeg(music.real);
+    if (md && md >= 0.5) durationS = Math.min(60, md);
+  }
+  const safeDur = Math.max(1.0, Number(durationS) || 5.0);
+
+  const inputs = [];
+  const filters = [];
+  const mixInputs = [];
+  let idx = 0;
+
+  const hasVoice = Boolean(voice);
+  if (hasVoice) {
+    const vIdx = idx++;
+    inputs.push('-i', voice.real);
+    if (activeVoiceSegments.length === 1) {
+      filters.push(\`[\${vIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,atrim=start=\${activeVoiceSegments[0].start.toFixed(3)}:end=\${activeVoiceSegments[0].end.toFixed(3)},asetpts=PTS-STARTPTS,highpass=f=75,apad=whole_dur=\${safeDur.toFixed(3)},atrim=0:\${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[v_raw]\`);
+    } else if (activeVoiceSegments.length > 1) {
+      const splitLabels = activeVoiceSegments.map((_, k) => \`[vs_\${k}]\`).join('');
+      filters.push(\`[\${vIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,asplit=\${activeVoiceSegments.length}\${splitLabels}\`);
+      for (let k = 0; k < activeVoiceSegments.length; k += 1) {
+        filters.push(\`[vs_\${k}]atrim=start=\${activeVoiceSegments[k].start.toFixed(3)}:end=\${activeVoiceSegments[k].end.toFixed(3)},asetpts=PTS-STARTPTS[vc_\${k}]\`);
+      }
+      const concatIn = activeVoiceSegments.map((_, k) => \`[vc_\${k}]\`).join('');
+      filters.push(\`\${concatIn}concat=n=\${activeVoiceSegments.length}:v=0:a=1,highpass=f=75,apad=whole_dur=\${safeDur.toFixed(3)},atrim=0:\${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[v_raw]\`);
+    } else {
+      filters.push(\`[\${vIdx}:a]aformat=sample_rates=48000:channel_layouts=stereo,highpass=f=75,apad=whole_dur=\${safeDur.toFixed(3)},atrim=0:\${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[v_raw]\`);
+    }
+  }
+
+  if (music) {
+    const mIdx = idx++;
+    inputs.push('-stream_loop', '-1', '-i', music.real);
+    const startOff = Math.max(0, Math.min(3600, parseOptNum(doc.music?.start_offset_s, 0)));
+    const volDb = Math.max(-48, Math.min(6, parseOptNum(doc.music?.volume_db, -16)));
+    const fadeIn = Math.max(0, Math.min(15, safeDur * 0.4, parseOptNum(doc.music?.fade_in_s, 0.35)));
+    const fadeOut = Math.max(0, Math.min(15, safeDur * 0.45, parseOptNum(doc.music?.fade_out_s, 0.9)));
+    const fadeOutStart = Math.max(0, safeDur - fadeOut);
+    const mf = [
+      'aformat=sample_rates=48000:channel_layouts=stereo',
+      \`atrim=start=\${startOff.toFixed(3)}:duration=\${safeDur.toFixed(3)}\`,
+      'asetpts=PTS-STARTPTS',
+      'highpass=f=90',
+      \`apad=whole_dur=\${safeDur.toFixed(3)}\`,
+      \`atrim=0:\${safeDur.toFixed(3)}\`,
+      'asetpts=PTS-STARTPTS',
+      \`volume=\${volDb}dB\`,
+    ];
+    if (fadeIn > 0.01) mf.push(\`afade=t=in:st=0:d=\${fadeIn.toFixed(3)}\`);
+    if (fadeOut > 0.01) mf.push(\`afade=t=out:st=\${fadeOutStart.toFixed(3)}:d=\${fadeOut.toFixed(3)}\`);
+    filters.push(\`[\${mIdx}:a]\${mf.join(',')}[m_bed]\`);
+    if (hasVoice) {
+      const duckDb = Math.abs(parseOptNum(doc.music?.duck_db, 0));
+      if (duckDb > 0.01) {
+        const ratio = Math.max(1.5, Math.min(4, Number((1 + duckDb * 0.25).toFixed(2))));
+        filters.push('[v_raw]asplit=2[v_main][v_key]');
+        filters.push(\`[m_bed][v_key]sidechaincompress=threshold=0.04:ratio=\${ratio}:attack=40:release=400:makeup=1[m_ducked]\`);
+        mixInputs.push('[v_main]', '[m_ducked]');
+      } else {
+        mixInputs.push('[v_raw]', '[m_bed]');
+      }
+    } else {
+      mixInputs.push('[m_bed]');
+    }
+  } else if (hasVoice) {
+    mixInputs.push('[v_raw]');
+  }
+
+  for (let s = 0; s < sfxItems.length; s += 1) {
+    const item = sfxItems[s];
+    const sIdx = idx++;
+    if (item.loop === true) inputs.push('-stream_loop', '-1', '-i', item.resolvedPath);
+    else inputs.push('-i', item.resolvedPath);
+    const atS = Math.max(0, parseOptNum(item.at_s, 0));
+    const delayMs = Math.max(0, Math.round(atS * 1000));
+    const sVol = Math.max(-48, Math.min(12, parseOptNum(item.volume_db, -10)));
+    const trimStart = Math.max(0, parseOptNum(item.trim_start_s, 0));
+    const maxRemDur = Math.max(0.05, safeDur - atS);
+    const rawSfxDur = parseOptNum(item.duration_s, 0);
+    const durOpt = rawSfxDur > 0 ? Math.min(maxRemDur, rawSfxDur) : (item.loop === true ? maxRemDur : null);
+    const sFadeIn = Math.max(0, Math.min(15, parseOptNum(item.fade_in_s, 0)));
+    const sFadeOut = Math.max(0, Math.min(15, parseOptNum(item.fade_out_s, 0)));
+    const sf = ['aformat=sample_rates=48000:channel_layouts=stereo'];
+    if (trimStart > 0 && durOpt !== null) {
+      sf.push(\`atrim=start=\${trimStart.toFixed(3)}:duration=\${durOpt.toFixed(3)}\`, 'asetpts=PTS-STARTPTS');
+    } else if (trimStart > 0) {
+      sf.push(\`atrim=start=\${trimStart.toFixed(3)}\`, 'asetpts=PTS-STARTPTS');
+    } else if (durOpt !== null) {
+      sf.push(\`atrim=0:\${durOpt.toFixed(3)}\`, 'asetpts=PTS-STARTPTS');
+    }
+    if (sFadeIn > 0.005) sf.push(\`afade=t=in:st=0:d=\${sFadeIn.toFixed(3)}\`);
+    if (sFadeOut > 0.005 && durOpt !== null) {
+      const foSt = Math.max(0, durOpt - sFadeOut);
+      sf.push(\`afade=t=out:st=\${foSt.toFixed(3)}:d=\${sFadeOut.toFixed(3)}\`);
+    }
+    sf.push(
+      \`volume=\${sVol}dB\`,
+      \`adelay=\${delayMs}|\${delayMs}\`,
+      \`apad=whole_dur=\${safeDur.toFixed(3)}\`,
+      \`atrim=0:\${safeDur.toFixed(3)}\`,
+      'asetpts=PTS-STARTPTS',
+    );
+    filters.push(\`[\${sIdx}:a]\${sf.join(',')}[sfx_\${s}]\`);
+    mixInputs.push(\`[sfx_\${s}]\`);
+  }
+
+  if (mixInputs.length === 0) {
+    const sil = spawnSync(FFMPEG_PATH, [
+      '-nostdin', '-y', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo',
+      '-t', safeDur.toFixed(3), '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le', outWav,
+    ], { encoding: 'utf8', timeout: 60_000, windowsHide: true });
+    if (sil.status !== 0) throw new Error('Preview mix render failed: ' + String(sil.stderr || '').slice(-300));
+    return { directPath: outWav, displayFile: 'mix_manifest.json (preview mix)', source: 'mix_manifest.json' };
+  }
+
+  if (mixInputs.length === 1) {
+    filters.push(\`\${mixInputs[0]}apad=whole_dur=\${safeDur.toFixed(3)},atrim=0:\${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[a_out]\`);
+  } else {
+    filters.push(\`\${mixInputs.join('')}amix=inputs=\${mixInputs.length}:duration=first:dropout_transition=0:normalize=0,apad=whole_dur=\${safeDur.toFixed(3)},atrim=0:\${safeDur.toFixed(3)},asetpts=PTS-STARTPTS[a_out]\`);
+  }
+
+  const mixRes = spawnSync(FFMPEG_PATH, [
+    '-nostdin', '-y',
+    ...inputs,
+    '-filter_complex', filters.join(';'),
+    '-map', '[a_out]',
+    '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le',
+    outWav,
+  ], { encoding: 'utf8', timeout: 120_000, windowsHide: true });
+  if (mixRes.status !== 0 || !existsSync(outWav)) {
+    throw new Error('Preview mix render failed: ' + String(mixRes.stderr || '').slice(-300));
+  }
+  return { directPath: outWav, displayFile: 'mix_manifest.json (preview mix)', source: 'mix_manifest.json' };
+}
+
 let rawArg = '';
+let explicitManifest = false;
 for (let i = 2; i < process.argv.length; i += 1) {
   const a = process.argv[i];
+  if (a === '--manifest') { explicitManifest = true; continue; }
   if (a.startsWith('--in=')) { rawArg = a.slice(5); break; }
   if (a.startsWith('--file=')) { rawArg = a.slice(7); break; }
   if ((a === '--in' || a === '--file') && process.argv[i + 1]) { rawArg = process.argv[i + 1]; break; }
   if (!a.startsWith('--')) { rawArg = a; break; }
 }
-if (!rawArg) rawArg = 'art/audio.wav';
-const target = path.resolve(WORK_REAL, rawArg);
-if (!isInsideRoot(target, WORK_REAL) || !existsSync(target)) {
-  console.error(JSON.stringify({ ok: false, error: 'Audio file not found inside workspace: ' + rawArg }));
-  process.exit(1);
-}
-const realTarget = realpathSync(target);
-if (!isInsideRoot(realTarget, WORK_REAL)) {
-  console.error(JSON.stringify({ ok: false, error: 'Audio path escapes workspace' }));
-  process.exit(1);
-}
 
-const ln = spawnSync(FFMPEG_PATH, [
-  '-nostdin', '-hide_banner', '-i', realTarget,
-  '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json,silencedetect=noise=-42dB:d=0.6',
-  '-f', 'null', '-',
-], { encoding: 'utf8', timeout: 60_000, windowsHide: true });
+let tmpDir = null;
+try {
+  let analyzePath = '';
+  let displayFile = '';
+  let source = 'file';
 
-const stderr = String(ln.stderr || '');
-const durMatch = stderr.match(/Duration:\\s*(\\d+):(\\d+):(\\d+(?:\\.\\d+)?)/);
-const duration_s = durMatch
-  ? Math.round((Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3])) * 1000) / 1000
-  : null;
+  const manifestPath = path.join(WORK_REAL, 'mix_manifest.json');
+  const wantManifest = explicitManifest
+    || rawArg === 'mix_manifest.json'
+    || rawArg === './mix_manifest.json'
+    || (!rawArg && !existsSync(path.join(WORK_REAL, 'art', 'audio.wav')) && existsSync(manifestPath));
 
-let loudnorm = null;
-const jsonBlocks = stderr.match(/\\{[\\s\\S]*?"input_i"[\\s\\S]*?\\}/g);
-if (jsonBlocks && jsonBlocks.length > 0) {
-  try { loudnorm = JSON.parse(jsonBlocks[jsonBlocks.length - 1]); } catch {}
-}
+  if (wantManifest) {
+    if (!existsSync(manifestPath)) {
+      throw new Error('mix_manifest.json not found inside workspace');
+    }
+    tmpDir = mkdtempSync(path.join(os.tmpdir(), 'pf-listen-'));
+    const previewWav = path.join(tmpDir, 'preview_mix.wav');
+    const rendered = renderMixManifestPreviewWav(manifestPath, previewWav);
+    analyzePath = rendered.directPath;
+    displayFile = rendered.displayFile;
+    source = rendered.source;
+  } else {
+    const resolved = resolveConfinedAudioInput(rawArg || 'art/audio.wav');
+    analyzePath = resolved.real;
+    displayFile = resolved.rel;
+  }
 
-const silence_gaps = [];
-const silRe = /silence_end:\\s*([\\d.]+)\\s*\\|\\s*silence_duration:\\s*([\\d.]+)/g;
-let sm;
-while ((sm = silRe.exec(stderr)) !== null) {
-  const end = Number(sm[1]);
-  const dur = Number(sm[2]);
-  if (Number.isFinite(end) && Number.isFinite(dur)) {
-    silence_gaps.push({ start: Math.round((end - dur) * 1000) / 1000, end: Math.round(end * 1000) / 1000, duration: Math.round(dur * 1000) / 1000 });
+  const ln = spawnSync(FFMPEG_PATH, [
+    '-nostdin', '-hide_banner', '-i', analyzePath,
+    '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json,silencedetect=noise=-42dB:d=0.6',
+    '-f', 'null', '-',
+  ], { encoding: 'utf8', timeout: 60_000, windowsHide: true });
+
+  const stderr = String(ln.stderr || '');
+  const durMatch = stderr.match(/Duration:\\s*(\\d+):(\\d+):(\\d+(?:\\.\\d+)?)/);
+  const duration_s = durMatch
+    ? Math.round((Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3])) * 1000) / 1000
+    : null;
+
+  let loudnorm = null;
+  const jsonBlocks = stderr.match(/\\{[\\s\\S]*?"input_i"[\\s\\S]*?\\}/g);
+  if (jsonBlocks && jsonBlocks.length > 0) {
+    try { loudnorm = JSON.parse(jsonBlocks[jsonBlocks.length - 1]); } catch {}
+  }
+
+  const silence_gaps = [];
+  const silRe = /silence_end:\\s*([\\d.]+)\\s*\\|\\s*silence_duration:\\s*([\\d.]+)/g;
+  let sm;
+  while ((sm = silRe.exec(stderr)) !== null) {
+    const end = Number(sm[1]);
+    const dur = Number(sm[2]);
+    if (Number.isFinite(end) && Number.isFinite(dur)) {
+      silence_gaps.push({ start: Math.round((end - dur) * 1000) / 1000, end: Math.round(end * 1000) / 1000, duration: Math.round(dur * 1000) / 1000 });
+    }
+  }
+
+  const inputI = loudnorm ? Number(loudnorm.input_i) : null;
+  const inputTp = loudnorm ? Number(loudnorm.input_tp) : null;
+  const inputLra = loudnorm ? Number(loudnorm.input_lra) : null;
+  const clipping = Number.isFinite(inputTp) && inputTp > -0.2;
+
+  console.log(JSON.stringify({
+    ok: ln.status === 0,
+    file: displayFile,
+    ...(source !== 'file' ? { source } : {}),
+    duration_s,
+    integrated_lufs: Number.isFinite(inputI) ? inputI : null,
+    true_peak_dbtp: Number.isFinite(inputTp) ? inputTp : null,
+    lra_lu: Number.isFinite(inputLra) ? inputLra : null,
+    clipping,
+    silence_gaps,
+  }, null, 2));
+  if (ln.status !== 0) process.exitCode = 1;
+} catch (err) {
+  console.error(JSON.stringify({ ok: false, error: String(err?.message || err) }));
+  process.exitCode = 1;
+} finally {
+  if (tmpDir) {
+    try { rmSync(tmpDir, { recursive: true, force: true }); } catch {}
   }
 }
-
-const inputI = loudnorm ? Number(loudnorm.input_i) : null;
-const inputTp = loudnorm ? Number(loudnorm.input_tp) : null;
-const inputLra = loudnorm ? Number(loudnorm.input_lra) : null;
-const clipping = Number.isFinite(inputTp) && inputTp > -0.2;
-
-console.log(JSON.stringify({
-  ok: ln.status === 0,
-  file: path.relative(WORK_REAL, realTarget).split(path.sep).join('/'),
-  duration_s,
-  integrated_lufs: Number.isFinite(inputI) ? inputI : null,
-  true_peak_dbtp: Number.isFinite(inputTp) ? inputTp : null,
-  lra_lu: Number.isFinite(inputLra) ? inputLra : null,
-  clipping,
-  silence_gaps,
-}, null, 2));
 `;
 }

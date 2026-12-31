@@ -80,7 +80,7 @@ function mkMockClient(bundle, { onProgress, onFail } = {}) {
 
 describe("F592 v1.0.3: Zero-Fail Self-Healing Local Worker", () => {
   it("exports v1.0.3 constants (8m idle watchdog, 45m outer ceiling, 3 continuations, 10m provider cooldown, 60/120/300s pause backoff)", () => {
-    assert.equal(WORKER_VERSION, '1.1.13');
+    assert.equal(WORKER_VERSION, '1.1.14');
     assert.equal(DIRECTOR_IDLE_TIMEOUT_MS, 8 * 60_000);
     assert.equal(DIRECTOR_MAX_TIMEOUT_MS, 45 * 60_000);
     assert.equal(MAX_DIRECTOR_CONTINUATIONS, 3);
@@ -431,6 +431,7 @@ describe("F592 v1.0.3: Zero-Fail Self-Healing Local Worker", () => {
             return { stdout: "step 1 done", stderr: "session id: codex_sess_abc12345\n" };
           }
           writeFileSync(path.join(tmpCodex, "index.html"), VALID_HTML, "utf8");
+          writeFileSync(path.join(tmpCodex, "packaging.json"), JSON.stringify({ title: "Continued Codex" }), "utf8");
           return { stdout: "finalized", stderr: "" };
         },
         ...directorHelpers(),
@@ -636,6 +637,7 @@ describe("F592 v1.0.3: Zero-Fail Self-Healing Local Worker", () => {
           }
           assert.ok(args.includes("--resume"), "must auto-continue session after initial idle timeout");
           writeFileSync(path.join(contWork, "index.html"), VALID_HTML, "utf8");
+          writeFileSync(path.join(contWork, "packaging.json"), JSON.stringify({ title: "Resumed" }), "utf8");
           return { stdout: "", stderr: "" };
         },
         ...directorHelpers(),

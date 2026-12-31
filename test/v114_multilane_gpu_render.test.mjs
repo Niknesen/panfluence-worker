@@ -134,8 +134,8 @@ export const chromium = {
 describe('F625 v1.1.4: Universal GPU + HW Encoders + Multi-Lane Capture + Proxy/Seek Fixes + Autopilot Hooks', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.4', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.13');
-    assert.equal(WORKER_VERSION, '1.1.13');
+    assert.equal(pkg.version, '1.1.14');
+    assert.equal(WORKER_VERSION, '1.1.14');
   });
 
   it('buildChromiumLaunchArgs, buildChromiumLaunchOptions, and launchRenderBrowser enable native Metal/D3D11 GPU with automatic software fallback', async () => {
@@ -810,9 +810,9 @@ if (args.includes('pipe:0')) {
       assert.equal(spaced.refs.has('assets/unused_source_5min.mov'), false, 'must ignore brief.json videos');
       assert.equal(spaced.refs.has('assets/unused_helper.mp4'), false, 'must ignore preview.mjs videos');
 
-      // 3. Oversized entryHtml (> 2 MB) is NOT read unboundedly
+      // 3. Oversized entryHtml (> 32 MiB) is NOT read unboundedly (v1.1.14 raised cap 2 MiB -> 32 MiB)
       const bigHtml = path.join(workDir, 'huge.html');
-      writeFileSync(bigHtml, '<!doctype html><html><body>' + 'a'.repeat(2 * 1024 * 1024 + 512) + '<video src="assets/big.mp4"></video></body></html>', 'utf8');
+      writeFileSync(bigHtml, '<!doctype html><html><body>' + 'a'.repeat(32 * 1024 * 1024 + 512) + '<video src="assets/big.mp4"></video></body></html>', 'utf8');
       const over = extractReferencedVideos(workDir, { htmlPath: bigHtml });
       assert.equal(over.refs.has('assets/big.mp4'), false);
     } finally {

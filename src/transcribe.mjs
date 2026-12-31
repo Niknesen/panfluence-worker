@@ -600,27 +600,51 @@ export function alignWordsToSpeech({
   };
 }
 
+export const DEFAULT_CLI_WHISPER_MODEL = 'small';
+
+const SAFE_CLI_WHISPER_MODEL_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+
+export function resolveLocalWhisperCliModel(model = null, env = process.env) {
+  const explicit = String(model || '').trim();
+  if (explicit && SAFE_CLI_WHISPER_MODEL_RE.test(explicit)) return explicit;
+  const cliEnv = String(env?.PANFLUENCE_WHISPER_CLI_MODEL || '').trim();
+  if (cliEnv && SAFE_CLI_WHISPER_MODEL_RE.test(cliEnv)) return cliEnv;
+  const genericEnv = String(env?.PANFLUENCE_WHISPER_MODEL || '').trim();
+  if (genericEnv && SAFE_CLI_WHISPER_MODEL_RE.test(genericEnv)) return genericEnv;
+  return DEFAULT_CLI_WHISPER_MODEL;
+}
+
 export async function tryLocalWhisper({
   audioPath,
   language = null,
+  model = null,
+  audioDurationS = null,
+  timeoutMs = null,
   workDir,
   platform = process.platform,
   signal = null,
+  detectCommandFn = detectCommand,
+  runToolCaptureFn = runToolCapture,
   log = () => {},
 } = {}) {
   if (signal?.aborted) {
     throw new WorkerInterruptedError('Local Whisper aborted by worker shutdown');
   }
   if (!audioPath || !existsSync(audioPath)) return null;
-  const whisperBin = await detectCommand('whisper', { platform });
+  const whisperBin = await detectCommandFn('whisper', { platform });
   if (!whisperBin) return null;
+
+  const effectiveModel = resolveLocalWhisperCliModel(model);
+  const effectiveTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Math.max(MIN_ONNX_WHISPER_TIMEOUT_MS, Number(timeoutMs))
+    : computeWhisperTimeoutMs(audioDurationS);
 
   const outDir = path.join(workDir, '.whisper_tmp');
   mkdirSync(outDir, { recursive: true });
   try {
     const args = [
       audioPath,
-      '--model', 'tiny',
+      '--model', effectiveModel,
       '--output_format', 'json',
       '--word_timestamps', 'True',
       '--output_dir', outDir,
@@ -628,9 +652,9 @@ export async function tryLocalWhisper({
     if (language && /^[a-z]{2,3}$/i.test(String(language).trim())) {
       args.push('--language', String(language).trim().toLowerCase());
     }
-    const res = await runToolCapture(whisperBin, args, {
+    const res = await runToolCaptureFn(whisperBin, args, {
       cwd: workDir,
-      timeoutMs: 120_000,
+      timeoutMs: effectiveTimeoutMs,
       platform,
       polite: true,
       signal,
@@ -653,6 +677,7 @@ export async function tryLocalWhisper({
     log(`Local Whisper extracted ${words.length} exact word timestamps.`);
     return {
       method: 'whisper_local',
+      model: effectiveModel,
       text: String(parsed.text || '').trim() || words.map((w) => w.word).join(' '),
       words,
     };
@@ -1248,7 +1273,7 @@ export async function buildWordsManifest({
   }
 
   if (!aligned && audioPath && existsSync(audioPath) && typeof tryWhisperFn === 'function') {
-    const asr = await tryWhisperFn({ audioPath, language, workDir, platform, signal, log });
+    const asr = await tryWhisperFn({ audioPath, language, audioDurationS: probedDurationS, workDir, platform, signal, log });
     if (asr && Array.isArray(asr.words) && asr.words.length > 0) {
       const norm = normalizeTimedWords(asr.words, durationS);
       if (norm.length > 0) {
