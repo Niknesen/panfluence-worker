@@ -695,6 +695,35 @@ export function stageDirectorWorkspace({
       });
       continue;
     }
+    if (a.kind === 'template_sfx') {
+      // P0-4: stage template SFX safely into assets/sfx/ BEFORE general staging so collisions never overwrite/unlink existing SFX
+      const sfxDir = path.join(assetsDir, 'sfx');
+      mkdirSync(sfxDir, { recursive: true });
+      const rawBase = path.posix.basename(String(a.name || path.basename(a.localPath)).replace(/\\/g, '/'))
+        .replace(/[^A-Za-z0-9._-]+/g, '_')
+        .replace(/^[._-]+/, '')
+        .slice(0, 96) || `tpl_sfx_${stagedAssets.sfx.length + 1}${path.extname(a.localPath) || '.wav'}`;
+      let safeSfxBase = rawBase;
+      const existingLower = new Set(stagedAssets.sfx.map((x) => path.posix.basename(String(x.file || '')).toLowerCase()));
+      const isTaken = (cand) => existingLower.has(cand.toLowerCase()) || existsSync(safeJobPath(sfxDir, cand));
+      if (isTaken(safeSfxBase)) {
+        const ext = path.extname(safeSfxBase);
+        const stem = ext ? safeSfxBase.slice(0, -ext.length) : safeSfxBase;
+        let idxN = 2;
+        while (isTaken(`${stem}_${idxN}${ext}`)) idxN += 1;
+        safeSfxBase = `${stem}_${idxN}${ext}`;
+      }
+      const sfxDest = safeJobPath(sfxDir, safeSfxBase);
+      linkOrCopyAsset(a.localPath, sfxDest);
+      stagedAssets.sfx.push({
+        file: `assets/sfx/${safeSfxBase}`,
+        category: a.category || 'template_sfx',
+        title: a.title || safeSfxBase,
+        duration_s: a.duration_s || null,
+        source: 'template',
+      });
+      continue;
+    }
     const dest = safeJobPath(assetsDir, relName);
     linkOrCopyAsset(a.localPath, dest);
     const relFromWork = `assets/${relName}`;
@@ -729,36 +758,7 @@ export function stageDirectorWorkspace({
         title: a.title || path.basename(relName),
         duration_s: a.duration_s || null,
       });
-    } else if (a.kind === 'template_sfx') {
-      // P0-4: stage template SFX safely into assets/sfx/ with collision-safe basename
-      const sfxDir = path.join(assetsDir, 'sfx');
-      mkdirSync(sfxDir, { recursive: true });
-      const rawBase = path.posix.basename(String(a.name || path.basename(a.localPath)).replace(/\\/g, '/'))
-        .replace(/[^A-Za-z0-9._-]+/g, '_')
-        .replace(/^[._-]+/, '')
-        .slice(0, 96) || `tpl_sfx_${stagedAssets.sfx.length + 1}${path.extname(a.localPath) || '.wav'}`;
-      let safeSfxBase = rawBase;
-      const existingLower = new Set(stagedAssets.sfx.map((x) => path.posix.basename(String(x.file || '')).toLowerCase()));
-      if (existingLower.has(safeSfxBase.toLowerCase())) {
-        const ext = path.extname(safeSfxBase);
-        const stem = ext ? safeSfxBase.slice(0, -ext.length) : safeSfxBase;
-        let idxN = 2;
-        while (existingLower.has(`${stem}_${idxN}${ext}`.toLowerCase())) idxN += 1;
-        safeSfxBase = `${stem}_${idxN}${ext}`;
-      }
-      const sfxDest = safeJobPath(sfxDir, safeSfxBase);
-      linkOrCopyAsset(a.localPath, sfxDest);
-      // Remove duplicate raw staging outside assets/sfx/ if relName was template/sfx/...
-      if (dest !== sfxDest) {
-        try { unlinkSync(dest); } catch {}
-      }
-      stagedAssets.sfx.push({
-        file: `assets/sfx/${safeSfxBase}`,
-        category: a.category || 'template_sfx',
-        title: a.title || safeSfxBase,
-        duration_s: a.duration_s || null,
-        source: 'template',
-      });
+
     } else if (a.kind === 'template_font') {
       stagedAssets.fonts.push({
         file: relFromWork,
@@ -1008,7 +1008,7 @@ export function buildV2DirectorPrompt({
     `Render target: ${width}x${height} @ ${fps} fps, duration ${durationS}s (${totalFrames} frames).`,
     ...(stagedAssets.source_contact ? [`Source contact sheet: \`${stagedAssets.source_contact}\`.`] : []),
     ...(tools.three ? ['Offline Three.js r170: `/vendor/three/three.module.js` and `/vendor/three/addons/...` (.js/.mjs/.wasm/.json).'] : []),
-    ...(tools.blender ? ['Local Blender 3D available: `node render_blender.mjs --script=art/scene.py --out=assets/rendered/clip.mp4` (auto-uses CYCLES + GPU).'] : []),
+    ...(tools.blender ? ['Local Blender 3D available: `node render_blender.mjs --scene=art/scene.py --mode=still --out=assets/rendered/frame.png` (or `--mode=clip --out=assets/rendered/clip.mp4`; auto-uses CYCLES + GPU).'] : []),
     ...(tools.python3 ? [`Local Python available: \`${tools.pythonCmd || 'python3'}\`${tools.pillow ? ' (with Pillow)' : ''}.`] : []),
     ...(tools.generate_image ? ['Bespoke image generation available: `node generate_image.mjs --prompt="..." --out=assets/generated/img.png`.'] : []),
     'Local media & library bridge: `node fetch_media.mjs --kind=library --query="..."` (user own videos/photos), `--kind=video|image|sfx --query="..."`, `--type=music --query="..."`.',
@@ -1037,9 +1037,9 @@ ${extraDiagnostic.trim().slice(0, 1200)}`);
     if (typeof val === 'string') return val.trim();
     return '';
   };
-  const heroSummary = typeof buildHeroContextSummaryFn === 'function' ? buildHeroContextSummaryFn(brief.hero) : '';
+  const heroSummary = typeof buildHeroContextSummaryFn === 'function' ? buildHeroContextSummaryFn(brief) : '';
   const rawTitle = cleanLine(brief.title || '');
-  const cleanHintTitle = typeof sanitizeSocialTitleFn === 'function' ? sanitizeSocialTitleFn(rawTitle, '') : rawTitle;
+  const cleanHintTitle = typeof sanitizeSocialTitleFn === 'function' ? sanitizeSocialTitleFn(rawTitle, brief) : rawTitle;
   const wishes = [
     flattenText(brief.notes),
     flattenText(brief.director_notes),

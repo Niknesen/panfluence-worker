@@ -110,6 +110,9 @@ export function classifyWorkerError(err) {
   if (err instanceof WorkerInterruptedError || err.interrupted || err.name === 'AbortError') {
     return { kind: 'interrupted', pausedReason: null, message: 'Interrupted' };
   }
+  if (err.isCloneVoiceFailed) {
+    return { kind: 'policy_rejected', pausedReason: null, message: String(err.message || 'Your own voice did not come out clear on this script.').slice(0, 240) };
+  }
   if (err instanceof WorkerApiError && !err.storage && err.status === 422) {
     return { kind: 'policy_rejected', pausedReason: null, message: err.body || 'Upload verification failed' };
   }
@@ -538,6 +541,7 @@ export async function runLocalAuthoring({
   idleTimeoutMs = DIRECTOR_IDLE_TIMEOUT_MS,
   maxTimeoutMs = DIRECTOR_MAX_TIMEOUT_MS,
   signal = null,
+  extraDiagnostic = '',
   runProcessFn = runProcess,
   log = () => {},
 }) {
@@ -569,6 +573,7 @@ export async function runLocalAuthoring({
     extractAndStripPackagingFn: extractAndStripPackaging,
     buildHeroContextSummaryFn: buildHeroContextSummary,
     sanitizeSocialTitleFn: sanitizeSocialTitle,
+    extraDiagnostic,
     log,
   });
 }
@@ -925,7 +930,8 @@ export async function executeJob({
       ? abortErrorFromSignal(signal, err?.message || 'Job aborted remotely')
       : err;
     if (classifyWorkerError(effective).kind === 'cancelled') {
-      log(`Job ${jobId} was cancelled or removed on server; cleaning up local checkpoint.`);
+      log(`Job ${jobId} was cancelled or removed on server; wiping sensitive files and cleaning up local checkpoint.`);
+      wipeSensitiveJobFiles(jobRoot);
       safeRemoveDir(jobRoot);
     }
     return effective;
@@ -1679,6 +1685,9 @@ export async function executeJob({
         lastQualityGateSig = null;
         consecutiveSameQualityGate = 0;
         log(`Job ${jobId} hit Stage 4 QualityGateError; pruning author checkpoint and re-invoking Director once with diagnostic: ${qualityGateDiagnostic}`);
+        try {
+          rmSync(path.join(workDir, 'index.html'), { force: true });
+        } catch {}
         try {
           const curCkpt = readCheckpoint(jobRoot) || createEmptyCheckpoint(jobId, leaseToken);
           pruneDownstreamStages(curCkpt, 'voice');

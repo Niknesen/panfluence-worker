@@ -789,6 +789,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const a = argv[i];
     if (a === '--search') { out.search = true; continue; }
+    if (a === '--instrumental') { out.instrumental = true; continue; }
     const eq = a.indexOf('=');
     const k = eq >= 0 ? a.slice(0, eq) : a;
     const v = eq >= 0 ? a.slice(eq + 1) : (argv[i + 1] ?? '');
@@ -1527,7 +1528,7 @@ const ln = spawnSync(FFMPEG_PATH, [
 ], { encoding: 'utf8', timeout: 60_000, windowsHide: true });
 
 const stderr = String(ln.stderr || '');
-const durMatch = stderr.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/);
+const durMatch = stderr.match(/Duration:\\s*(\\d+):(\\d+):(\\d+(?:\\.\\d+)?)/);
 const duration_s = durMatch
   ? Math.round((Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3])) * 1000) / 1000
   : null;

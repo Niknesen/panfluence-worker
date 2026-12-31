@@ -14,7 +14,10 @@ import {
   stageDirectorWorkspace,
 } from '../src/director.mjs';
 import {
+  buildHeroContextSummary,
+  classifyWorkerError,
   executeJob,
+  runLocalAuthoring,
   sanitizeSocialDescription,
   sweepStaleJobDirs,
   wipeSensitiveJobFiles,
@@ -30,6 +33,7 @@ import {
   WEBGL_PRESERVE_DRAWING_BUFFER_INIT_SCRIPT,
 } from '../src/render.mjs';
 import {
+  buildFetchMediaHelperScript,
   buildListenAudioHelperScript,
   buildRenderBlenderHelperScript,
   findStyleRefLeak,
@@ -375,6 +379,7 @@ describe('v1.1.12 F640 anti-stutter, Cloud V2 parity, and full IP protection', (
       const qaDoc = JSON.parse(qaRun.stdout);
       assert.equal(qaDoc.ok, true);
       assert.equal(typeof qaDoc.integrated_lufs, 'number');
+      assert.ok(typeof qaDoc.duration_s === 'number' && qaDoc.duration_s >= 1.8, `Expected numeric duration_s, got ${qaDoc.duration_s}`);
 
       // 3. Confined art/audio.wav passthrough
       const masterWav = path.join(workDir, 'art', 'audio.wav');
@@ -562,6 +567,19 @@ describe('v1.1.12 F640 anti-stutter, Cloud V2 parity, and full IP protection', (
       const head = readFileSync(f, 'utf8').split('\n').slice(0, 3).join('\n');
       assert.match(head, /SPDX-License-Identifier:\s*LicenseRef-Panfluence-Proprietary/, `Missing SPDX header in ${f}`);
     }
+    // Verify minified dist/cli.mjs exits 0 cleanly without triggering bundled whisper-worker stdin hang
+    const distCli = path.join(repoRoot, 'dist', 'cli.mjs');
+    const distVoice = path.join(repoRoot, 'dist', 'voice-worker.mjs');
+    if (existsSync(distCli)) {
+      const verRun = spawnSync(process.execPath, [distCli, '--version'], { input: '', encoding: 'utf8', timeout: 5000 });
+      assert.equal(verRun.status, 0, `dist/cli.mjs --version failed: ${verRun.stderr}`);
+      assert.equal(verRun.stdout.trim(), '1.1.12');
+      assert.equal(verRun.stdout.includes('__PF_WHISPER_ERROR__'), false);
+    }
+    if (existsSync(distVoice)) {
+      const vwRun = spawnSync(process.execPath, [distVoice], { input: '{}', encoding: 'utf8', timeout: 5000 });
+      assert.equal(vwRun.stdout.includes('__PF_WHISPER_ERROR__'), false, 'dist/voice-worker.mjs must never trigger whisper-worker');
+    }
   });
 
   it('sweepStaleJobDirs refuses os.tmpdir() and unrelated folders; executeJob polls pending /voice and refuses silent downgrade of failed clone:* voice', async () => {
@@ -680,6 +698,94 @@ describe('v1.1.12 F640 anti-stutter, Cloud V2 parity, and full IP protection', (
         /did not come out clear/i,
       );
       assert.equal(voiceFnCalled, false, 'Must NEVER silently fall back to local TTS when explicit clone:* voice failed');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('R1 fixes: runLocalAuthoring forwards extraDiagnostic, colliding template_sfx preserves existing SFX, isCloneVoiceFailed -> policy_rejected, Blender --scene/--mode flags, and bare --instrumental flag', async () => {
+    const tmp = makeTmpDir('pf-v1112-r1-');
+    try {
+      const inputsDir = path.join(tmp, 'inputs');
+      const workDir = path.join(tmp, 'work');
+      mkdirSync(path.join(inputsDir, 'sfx'), { recursive: true });
+      mkdirSync(path.join(inputsDir, 'template', 'sfx'), { recursive: true });
+
+      const houseWhoosh = path.join(inputsDir, 'sfx', 'whoosh.wav');
+      const tplWhoosh = path.join(inputsDir, 'template', 'sfx', 'whoosh.wav');
+      writeFileSync(houseWhoosh, Buffer.from('HOUSE_WHOOSH_BYTES'));
+      writeFileSync(tplWhoosh, Buffer.from('TEMPLATE_WHOOSH_BYTES'));
+
+      // 1. Colliding template_sfx preserves original assets/sfx/whoosh.wav AND stages whoosh_2.wav
+      const staged = stageDirectorWorkspace({
+        bundle: {
+          brief: { title: 'Collision Test', brand_name: 'Solstice', hero: { creator_name: 'Alex', niche: 'Design' } },
+          render_profile: { width: 1080, height: 1920, fps: 30 },
+        },
+        downloadedAssets: [
+          { kind: 'sfx', name: 'sfx/whoosh.wav', category: 'whoosh', localPath: houseWhoosh },
+          { kind: 'template_sfx', name: 'sfx/whoosh.wav', category: 'template_sfx', localPath: tplWhoosh },
+        ],
+        wordsManifest: { duration_s: 8.0, duration_probed: true, words: [] },
+        workDir,
+        inputsDir,
+        hostInfo: { blender_path: '/usr/bin/blender' },
+      });
+      assert.equal(staged.stagedAssets.sfx.length, 2);
+      assert.equal(staged.stagedAssets.sfx[0].file, 'assets/sfx/whoosh.wav');
+      assert.equal(staged.stagedAssets.sfx[1].file, 'assets/sfx/whoosh_2.wav');
+      assert.equal(readFileSync(path.join(workDir, 'assets', 'sfx', 'whoosh.wav'), 'utf8'), 'HOUSE_WHOOSH_BYTES');
+      assert.equal(readFileSync(path.join(workDir, 'assets', 'sfx', 'whoosh_2.wav'), 'utf8'), 'TEMPLATE_WHOOSH_BYTES');
+
+      // 2. Fallback buildV2DirectorPrompt passes full brief to buildHeroContextSummary & uses valid Blender --scene/--mode flags
+      const fallbackPrompt = buildV2DirectorPrompt({
+        bundle: {
+          brief: { title: 'Collision Test', brand_name: 'Solstice', hero: { creator_name: 'Alex', niche: 'Design' } },
+          render_profile: { width: 1080, height: 1920, fps: 30 },
+        },
+        staged,
+        wordsManifest: { duration_s: 8.0, words: [] },
+        buildHeroContextSummaryFn: buildHeroContextSummary,
+        sanitizeSocialTitleFn: (raw, b) => raw || b?.brand_name || '',
+      });
+      assert.match(fallbackPrompt, /Solstice/);
+      assert.match(fallbackPrompt, /--scene=art\/scene\.py/);
+      assert.match(fallbackPrompt, /--mode=clip/);
+
+      // 3. runLocalAuthoring forwards extraDiagnostic all the way to Claude prompt
+      let capturedPrompt = '';
+      await runLocalAuthoring({
+        bundle: {
+          job_id: 'j_r1_diag',
+          director_brief: 'SERVER BRIEF',
+          brief: { title: 'Diag' },
+          render_profile: { width: 1080, height: 1920, fps: 30 },
+        },
+        downloadedAssets: [],
+        wordsManifest: { duration_s: 5.0, duration_probed: true, words: [] },
+        workDir,
+        inputsDir,
+        hostInfo: { claude_path: '/usr/bin/claude' },
+        extraDiagnostic: 'QualityGateError: mean luma 0.2',
+        runProcessFn: async (_bin, _args, opts) => {
+          capturedPrompt = opts.input || '';
+          writeFileSync(path.join(workDir, 'index.html'), '<!doctype html><html><body>fixed</body></html>');
+          writeFileSync(path.join(workDir, 'packaging.json'), JSON.stringify({ title: 'T', text: 'B', hashtags: [] }));
+          return { stdout: '', stderr: '' };
+        },
+      });
+      assert.match(capturedPrompt, /QualityGateError: mean luma 0\.2/);
+
+      // 4. classifyWorkerError classifies isCloneVoiceFailed as policy_rejected (clean terminal /fail)
+      const cErr = new Error('Your own voice did not come out clear on this script.');
+      cErr.isCloneVoiceFailed = true;
+      const cls = classifyWorkerError(cErr);
+      assert.equal(cls.kind, 'policy_rejected');
+      assert.match(cls.message, /did not come out clear/i);
+
+      // 5. Bare --instrumental flag in fetch_media.mjs does not swallow following --limit=5
+      const fmSrc = buildFetchMediaHelperScript({ bridgeUrl: 'http://127.0.0.1:1', bridgeToken: 't' });
+      assert.match(fmSrc, /if \(a === '--instrumental'\) \{ out\.instrumental = true; continue; \}/);
     } finally {
       rmSync(tmp, { recursive: true, force: true });
     }

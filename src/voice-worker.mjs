@@ -70,6 +70,7 @@ export async function runVoiceWorkerMain() {
 function isMainModule() {
   if (!process.argv[1]) return false;
   const selfPath = fileURLToPath(import.meta.url);
+  if (path.basename(selfPath).toLowerCase() !== 'voice-worker.mjs') return false;
   try {
     return realpathSync(process.argv[1]) === realpathSync(selfPath);
   } catch {

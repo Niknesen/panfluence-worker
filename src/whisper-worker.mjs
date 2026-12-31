@@ -583,6 +583,7 @@ export async function runWhisperWorkerMain(argv = process.argv.slice(2)) {
 function isMainModule() {
   if (!process.argv[1]) return false;
   const selfPath = fileURLToPath(import.meta.url);
+  if (path.basename(selfPath).toLowerCase() !== 'whisper-worker.mjs') return false;
   try {
     return realpathSync(process.argv[1]) === realpathSync(selfPath);
   } catch {
