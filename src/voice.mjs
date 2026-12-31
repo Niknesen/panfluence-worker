@@ -1105,13 +1105,30 @@ function buildEdgeSsml({ text, voice, rate = '+0%', pitch = '+0Hz' }) {
   );
 }
 
+const FFMPEG_BANNER_LINE_RE = /^(?:ffmpeg version |\s*built with |\s*configuration:|\s*lib(?:av|sw|postproc)\w+\s+\d+\.|\s*Copyright \(c\))/i;
+
+export function formatFfmpegStderrTail(stderr, maxChars = 400) {
+  const raw = String(stderr || '').trim();
+  if (!raw) return '';
+  const filtered = raw
+    .split(/\r?\n/)
+    .filter((line) => !FFMPEG_BANNER_LINE_RE.test(line))
+    .join('\n')
+    .trim();
+  const body = filtered || raw;
+  return body.length > maxChars ? body.slice(-maxChars).trim() : body;
+}
+
 function runFfmpeg(ffmpegPath, args, { cwd, platform = process.platform, timeoutMs = 120_000, signal = null } = {}) {
   if (signal?.aborted) {
     return Promise.reject(new WorkerInterruptedError('ffmpeg aborted by worker shutdown'));
   }
-  const fullArgs = args.includes('-threads') || args.length === 0
-    ? args
-    : [...args.slice(0, -1), '-threads', String(computeFfmpegThreads()), args[args.length - 1]];
+  const baseArgs = args.length > 0 && !args.includes('-hide_banner')
+    ? ['-hide_banner', ...args]
+    : args;
+  const fullArgs = baseArgs.includes('-threads') || baseArgs.length === 0
+    ? baseArgs
+    : [...baseArgs.slice(0, -1), '-threads', String(computeFfmpegThreads()), baseArgs[baseArgs.length - 1]];
   return new Promise((resolve, reject) => {
     const child = spawnTool(ffmpegPath, fullArgs, {
       cwd,
@@ -1142,7 +1159,10 @@ function runFfmpeg(ffmpegPath, args, { cwd, platform = process.platform, timeout
       terminateProcessTree(child, { platform });
       reject(new Error(`ffmpeg timed out after ${timeoutMs}ms`));
     }, timeoutMs);
-    child.stderr?.on('data', (d) => { stderr += d.toString(); });
+    child.stderr?.on('data', (d) => {
+      stderr += d.toString();
+      if (stderr.length > 32_768) stderr = stderr.slice(-16_384);
+    });
     child.on('error', (err) => {
       if (settled) return;
       settled = true;
@@ -1154,7 +1174,7 @@ function runFfmpeg(ffmpegPath, args, { cwd, platform = process.platform, timeout
       settled = true;
       cleanup();
       if (code === 0) resolve({ stderr });
-      else reject(new Error(`ffmpeg exited ${code}: ${stderr.slice(0, 300)}`));
+      else reject(new Error(`ffmpeg exited ${code}: ${formatFfmpegStderrTail(stderr, 400)}`));
     });
   });
 }

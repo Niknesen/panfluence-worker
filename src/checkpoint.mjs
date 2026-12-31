@@ -274,6 +274,18 @@ export async function verifyCheckpointArtifacts(jobRoot, checkpoint, { currentLe
             allAssetsOk = false;
             break;
           }
+          const expectedBytes = Number(a.expected_bytes ?? a.size_bytes);
+          if (Number.isSafeInteger(expectedBytes) && expectedBytes > 0 && v.bytes !== expectedBytes) {
+            allAssetsOk = false;
+            break;
+          }
+          const expectedSha = typeof a.expected_sha256 === 'string' && /^[0-9a-f]{64}$/i.test(a.expected_sha256.trim())
+            ? a.expected_sha256.trim().toLowerCase()
+            : null;
+          if (expectedSha && v.sha256 !== expectedSha) {
+            allAssetsOk = false;
+            break;
+          }
           verifiedAssets.push({
             ...a,
             localPath: v.fullPath,

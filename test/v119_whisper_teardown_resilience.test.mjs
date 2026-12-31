@@ -32,8 +32,8 @@ function makeToneWav(outPath, freqHz = 440, durationS = 1.5, sampleRate = 16000)
 describe('v1.1.9: Local ONNX Whisper atomic --out & macOS C++ teardown SIGABRT resilience', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.9', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.16');
-    assert.equal(WORKER_VERSION, '1.1.16');
+    assert.equal(pkg.version, '1.1.17');
+    assert.equal(WORKER_VERSION, '1.1.17');
   });
 
   it('parseWhisperWorkerOutArg and writeAtomicWhisperResult write valid atomic JSON', () => {

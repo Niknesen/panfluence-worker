@@ -44,12 +44,12 @@ function directorHelpers() {
 describe('v1.1.16 Claude --output-format stream-json --verbose & Idle Watchdog Fix', () => {
   it('bumps package.json, WORKER_VERSION, and dist/cli.mjs --version to 1.1.16', () => {
     const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.1.16');
-    assert.equal(WORKER_VERSION, '1.1.16');
+    assert.equal(pkg.version, '1.1.17');
+    assert.equal(WORKER_VERSION, '1.1.17');
     const distCli = path.join(REPO_ROOT, 'dist', 'cli.mjs');
     if (existsSync(distCli)) {
       const out = execFileSync(process.execPath, [distCli, '--version'], { encoding: 'utf8' }).trim();
-      assert.equal(out, '1.1.16');
+      assert.equal(out, '1.1.17');
     }
   });
 

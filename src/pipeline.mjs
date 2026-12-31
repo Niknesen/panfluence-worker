@@ -75,6 +75,7 @@ export { WorkerInterruptedError, WorkerJobAbortedError };
 export const DEFAULT_PAUSE_DELAYS_MS = Object.freeze([60_000, 120_000, 300_000]);
 export const DEFAULT_TRANSIENT_DELAYS_MS = Object.freeze([5_000, 15_000, 30_000, 60_000, 120_000]);
 export const DEFAULT_QUALITY_GATE_BACKOFF_MS = 60_000;
+export const DEFAULT_VOICE_POLL_TIMEOUT_MS = 25 * 60_000;
 export const MAX_DETERMINISTIC_QUALITY_GATE_RETRIES = 2;
 
 export { PAUSED_MESSAGES, WorkerPauseError, classifyProviderFailure };
@@ -903,6 +904,8 @@ export async function executeJob({
   maxPauseCycles = Infinity,
   maxTransientRetries = 3,
   maxDeterministicQualityGateRetries = MAX_DETERMINISTIC_QUALITY_GATE_RETRIES,
+  voicePollTimeoutMs = DEFAULT_VOICE_POLL_TIMEOUT_MS,
+  nowFn = () => Date.now(),
   onStateChange = null,
   log = () => {},
 }) {
@@ -924,6 +927,7 @@ export async function executeJob({
   let qualityGateReauthorCount = 0;
   const MAX_QUALITY_GATE_REAUTHOR_RETRIES = 2;
   let qualityGateDiagnostic = '';
+  let bundleRevalidateCount = 0;
   const resetAttemptCounters = () => {
     pauseAttempt = 0;
     transientAttempt = 0;
@@ -1007,6 +1011,7 @@ export async function executeJob({
     }
 
     let currentStage = 'bundle';
+    let usedCachedBundle = false;
 
     try {
       // ---- Stage 1: bundle (download source, template visuals/fonts, curated music/SFX, user assets)
@@ -1014,6 +1019,7 @@ export async function executeJob({
       let bundle;
       let downloadedAssets;
       if (verified.bundleValid) {
+        usedCachedBundle = true;
         bundle = verified.bundle;
         downloadedAssets = verified.downloadedAssets;
         log(`Resuming job ${jobId}: skipping completed stage 'bundle' (checksums verified)`);
@@ -1032,8 +1038,38 @@ export async function executeJob({
           }
           const dest = safeJobPath(inputsDir, asset.name);
           mkdirSync(path.dirname(dest), { recursive: true });
-          const bytes = await client.downloadFile(asset.url, dest, { leaseToken, ...(signal ? { signal } : {}) });
+          const expectedBytes = Number.isSafeInteger(Number(asset.size_bytes ?? asset.expected_bytes))
+            && Number(asset.size_bytes ?? asset.expected_bytes) > 0
+            ? Number(asset.size_bytes ?? asset.expected_bytes)
+            : null;
+          const expectedSha256 = typeof asset.sha256 === 'string' && /^[0-9a-f]{64}$/i.test(asset.sha256.trim())
+            ? asset.sha256.trim().toLowerCase()
+            : null;
+          const bytes = await client.downloadFile(asset.url, dest, {
+            leaseToken,
+            ...(expectedBytes !== null ? { expectedBytes } : {}),
+            ...(expectedSha256 ? { expectedSha256 } : {}),
+            ...(signal ? { signal } : {}),
+          });
           const digest = await computeFileSha256(dest);
+          if (expectedBytes !== null && digest.bytes !== expectedBytes) {
+            try { rmSync(dest, { force: true }); } catch {}
+            const truncErr = new Error(
+              `Downloaded asset '${asset.name}' size mismatch: got ${digest.bytes} bytes, expected ${expectedBytes} bytes`,
+            );
+            truncErr.code = 'ERR_DOWNLOAD_TRUNCATED';
+            truncErr.isDownloadTruncated = true;
+            throw truncErr;
+          }
+          if (expectedSha256 && digest.sha256 !== expectedSha256) {
+            try { rmSync(dest, { force: true }); } catch {}
+            const shaErr = new Error(
+              `Downloaded asset '${asset.name}' SHA-256 mismatch (expected ${expectedSha256}, got ${digest.sha256})`,
+            );
+            shaErr.code = 'ERR_DOWNLOAD_CHECKSUM_MISMATCH';
+            shaErr.isDownloadChecksumMismatch = true;
+            throw shaErr;
+          }
           const { url: _dropUrl, ...metaWithoutUrl } = asset;
           downloadedAssets.push({ ...metaWithoutUrl, localPath: dest, downloadedBytes: bytes });
           assetCheckpoints.push({
@@ -1042,6 +1078,8 @@ export async function executeJob({
             rel_path: toRelPosix(jobRoot, dest),
             sha256: digest.sha256,
             bytes: digest.bytes,
+            ...(expectedBytes !== null ? { expected_bytes: expectedBytes } : {}),
+            ...(expectedSha256 ? { expected_sha256: expectedSha256 } : {}),
           });
         }
         const bundleFilePath = path.join(jobRoot, 'bundle.json');
@@ -1117,11 +1155,14 @@ export async function executeJob({
           const requestedVoiceSpec = String(bundle?.brief?.voice || bundle?.template?.voice || '').trim();
           const isExplicitCloneVoice = /^clone:/i.test(requestedVoiceSpec);
 
-          // P0-2: Poll decoupled async /voice endpoint up to 10m when Qwen3-TTS clone synthesis is still pending
+          // P0-2 / F655: Poll decoupled async /voice endpoint up to 25m (covers cold-start + 2 full Qwen3-TTS clone attempts)
           if (!dryRun && !serverVoiceAsset && bundle.voice_status === 'pending' && client && typeof client.getJobVoice === 'function') {
-            const voicePollDeadline = Date.now() + 10 * 60_000;
+            const effectiveVoicePollTimeoutMs = Number.isFinite(Number(voicePollTimeoutMs)) && Number(voicePollTimeoutMs) > 0
+              ? Number(voicePollTimeoutMs)
+              : DEFAULT_VOICE_POLL_TIMEOUT_MS;
+            const voicePollDeadline = nowFn() + effectiveVoicePollTimeoutMs;
             let pollCount = 0;
-            while (Date.now() < voicePollDeadline) {
+            while (nowFn() < voicePollDeadline) {
               if (signal?.aborted) {
                 throw new WorkerInterruptedError('Worker shutdown aborted Stage 2 async voice poll');
               }
@@ -1701,11 +1742,28 @@ export async function executeJob({
       // Transient / unexpected error (network drop, HTTP 5xx, storage hiccup, Chromium/ffmpeg crash, timeout, Director stall):
       // ZERO-FAIL SELF-HEALING: NEVER call /fail! Preserve checkpoint and retry with exponential backoff.
       const diag = err?.diagnostic || err?.message || String(err);
+      const isCorruptSourceVoiceErr = (
+        currentStage === 'voice'
+        && usedCachedBundle
+        && bundleRevalidateCount < 1
+        && /Edit Mode audio\/duration check failed|moov atom not found|Invalid data found when processing input|ffmpeg exited \d+|empty or missing WAV|probed audio\/source duration is invalid/i.test(String(diag || ''))
+      );
+      if (isCorruptSourceVoiceErr) {
+        bundleRevalidateCount += 1;
+        log(`Job ${jobId} failed stage 'voice' on cached bundle asset (${diag}); invalidating bundle checkpoint and re-downloading source once.`);
+        try {
+          const curCkpt = readCheckpoint(jobRoot, jobId) || createEmptyCheckpoint(jobId);
+          pruneCheckpointFrom(curCkpt, 'bundle', { keepAuthorSession: false });
+          writeCheckpoint(jobRoot, curCkpt);
+        } catch {}
+        continue;
+      }
       if (isTransientNetworkError(err)) {
         // Network requests already retried with backoff in client.mjs; preserve checkpoint and let WorkerRunner reclaim/retry with backoff.
         log(`Preserving local checkpoint for job ${jobId} after recoverable network interruption (${diag})`);
         throw err;
       }
+
       const isQualityGate = Boolean(err && (err.isQualityGateError || err.name === 'QualityGateError'));
       if (isQualityGate && currentStage === 'render' && qualityGateReauthorCount < MAX_QUALITY_GATE_REAUTHOR_RETRIES) {
         qualityGateReauthorCount += 1;

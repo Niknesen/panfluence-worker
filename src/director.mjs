@@ -2114,6 +2114,7 @@ export function inspectPreRenderQaFailures(workDir, { pkgPath = null, htmlPath =
 
 export const DIRECTOR_IDLE_TIMEOUT_MS = 8 * 60_000;
 export const DIRECTOR_MAX_TIMEOUT_MS = 45 * 60_000;
+export const DIRECTOR_QA_MAX_TIMEOUT_MS = 12 * 60_000;
 export const DIRECTOR_TIMEOUT_MS = DIRECTOR_MAX_TIMEOUT_MS;
 export const MAX_DIRECTOR_CONTINUATIONS = 3;
 export const PROVIDER_DEGRADED_TTL_MS = 10 * 60_000;
@@ -2606,6 +2607,7 @@ export async function runV2Director({
   timeoutMs = null,
   idleTimeoutMs = DIRECTOR_IDLE_TIMEOUT_MS,
   maxTimeoutMs = DIRECTOR_MAX_TIMEOUT_MS,
+  qaTimeoutMs = DIRECTOR_QA_MAX_TIMEOUT_MS,
   maxContinuations = MAX_DIRECTOR_CONTINUATIONS,
   progressPollMs = 15_000,
   progressHeartbeatMs = DIRECTOR_PROGRESS_HEARTBEAT_MS,
@@ -2826,6 +2828,16 @@ export async function runV2Director({
       ? Number(idleTimeoutMs)
       : DIRECTOR_IDLE_TIMEOUT_MS;
     const effectiveIdleTimeoutMs = Math.min(rawIdleMs, effectiveMaxTimeoutMs);
+    const rawQaMaxMs = Number.isFinite(Number(qaTimeoutMs)) && Number(qaTimeoutMs) > 0
+      ? Number(qaTimeoutMs)
+      : DIRECTOR_QA_MAX_TIMEOUT_MS;
+    const effectiveQaMaxTimeoutMs = Math.min(rawQaMaxMs, effectiveMaxTimeoutMs);
+    const effectiveQaIdleTimeoutMs = Math.min(effectiveIdleTimeoutMs, effectiveQaMaxTimeoutMs);
+    const qaTimeoutOverrides = {
+      timeoutMs: effectiveQaMaxTimeoutMs,
+      maxTimeoutMs: effectiveQaMaxTimeoutMs,
+      idleTimeoutMs: effectiveQaIdleTimeoutMs,
+    };
     const effectiveMaxContinuations = Math.max(0, Math.min(10, Number.isFinite(Number(maxContinuations)) ? Number(maxContinuations) : MAX_DIRECTOR_CONTINUATIONS));
 
     const trySalvageOnExit = (provider, err, { sessionId = null, failureKind = 'transient' } = {}) => {
@@ -2977,7 +2989,7 @@ export async function runV2Director({
           }
         };
 
-        const invokeClaudeAttempt = async ({ mode, sessionId, modelId, input }) => {
+        const invokeClaudeAttempt = async ({ mode, sessionId, modelId, input, timeoutOverrides = null }) => {
           const parser = createClaudeStreamParser({
             onSessionId: emitClaudeSessionId,
             onActivity: markStreamActivity,
@@ -2991,6 +3003,7 @@ export async function runV2Director({
             onOutput: (chunk, stream) => parser.push(chunk, stream),
             maxStdoutBytes: CLAUDE_STREAM_MAX_STDOUT_BYTES,
             maxStderrBytes: CLAUDE_STREAM_MAX_STDERR_BYTES,
+            ...(timeoutOverrides || {}),
           });
 
           let res;
@@ -3067,9 +3080,9 @@ export async function runV2Director({
           };
         };
 
-        const runClaudeWithModelFallback = async ({ mode, sessionId, input }) => {
+        const runClaudeWithModelFallback = async ({ mode, sessionId, input, timeoutOverrides = null }) => {
           try {
-            return await invokeClaudeAttempt({ mode, sessionId, modelId: activeClaudeModel, input });
+            return await invokeClaudeAttempt({ mode, sessionId, modelId: activeClaudeModel, input, timeoutOverrides });
           } catch (err) {
             if (activeClaudeModel && !claudeModelFallbackUsed && isModelUnavailableError(err)) {
               const rejected = activeClaudeModel;
@@ -3081,7 +3094,7 @@ export async function runV2Director({
                 retrySid = randomUUID();
                 emitClaudeSessionId(retrySid);
               }
-              return await invokeClaudeAttempt({ mode, sessionId: retrySid, modelId: null, input });
+              return await invokeClaudeAttempt({ mode, sessionId: retrySid, modelId: null, input, timeoutOverrides });
             }
             throw err;
           }
@@ -3168,7 +3181,7 @@ export async function runV2Director({
           claudeQaPass += 1;
           log(`claude Director pre-render verification found ${qaFailures.length} issue(s); auto-continuing session ${activeSessionId} (QA pass ${claudeQaPass}/${maxQaPasses}): ${qaFailures.join(' ; ')}`);
           try {
-            const res = await runClaudeWithModelFallback({ mode: 'resume', sessionId: activeSessionId, input: buildQaFixPrompt(qaFailures) });
+            const res = await runClaudeWithModelFallback({ mode: 'resume', sessionId: activeSessionId, input: buildQaFixPrompt(qaFailures), timeoutOverrides: qaTimeoutOverrides });
             rawOut = res.stdout || '';
           } catch (err) {
             const outcome = recordProviderError(err, { sessionId: activeSessionId });
@@ -3193,12 +3206,12 @@ export async function runV2Director({
             }
           }
         };
-        const runCodexWithModelFallback = async ({ resumeId = null, input }) => {
+        const runCodexWithModelFallback = async ({ resumeId = null, input, timeoutOverrides = null }) => {
           try {
             const res = await runProcessFn(
               hostInfo.codex_path,
               buildCodexFlags({ resumeId, modelId: activeCodexModel }),
-              buildProcOpts(input, { onOutput: captureCodexSession }),
+              buildProcOpts(input, { onOutput: captureCodexSession, ...(timeoutOverrides || {}) }),
             );
             captureCodexSession(`${res.stdout || ''}\n${res.stderr || ''}`);
             return res;
@@ -3211,7 +3224,7 @@ export async function runV2Director({
               const res = await runProcessFn(
                 hostInfo.codex_path,
                 buildCodexFlags({ resumeId, modelId: null }),
-                buildProcOpts(input, { onOutput: captureCodexSession }),
+                buildProcOpts(input, { onOutput: captureCodexSession, ...(timeoutOverrides || {}) }),
               );
               captureCodexSession(`${res.stdout || ''}\n${res.stderr || ''}`);
               return res;
@@ -3300,7 +3313,7 @@ export async function runV2Director({
           codexQaPass += 1;
           log(`codex Director pre-render verification found ${qaFailures.length} issue(s); auto-continuing session ${activeSessionId} (QA pass ${codexQaPass}/${maxQaPasses}): ${qaFailures.join(' ; ')}`);
           try {
-            const res = await runCodexWithModelFallback({ resumeId: activeSessionId, input: buildQaFixPrompt(qaFailures) });
+            const res = await runCodexWithModelFallback({ resumeId: activeSessionId, input: buildQaFixPrompt(qaFailures), timeoutOverrides: qaTimeoutOverrides });
             rawOut = res.stdout || '';
           } catch (err) {
             const outcome = recordProviderError(err, { sessionId: activeSessionId });
