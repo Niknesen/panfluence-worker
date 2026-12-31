@@ -1463,6 +1463,7 @@ export class WorkerRunner {
           const slot = canClaimJobSlot({
             activeCount: this._activeJobs.size,
             maxConcurrentJobs: this.maxConcurrentJobs,
+            activeRenderCount: this.renderSemaphore.activeCount,
             memoryPressure: mem,
             maxRamUsageRatio: this.claimRamUsageRatio,
           });
@@ -1475,6 +1476,15 @@ export class WorkerRunner {
                 const pct = Math.round(slot.usedRatio * 100);
                 const capPct = Math.round(slot.maxRamUsageRatio * 100);
                 this.log(`Memory at ${pct}% (>= ${capPct}% OOM safety ceiling; active=${slot.activeCount}/${slot.maxConcurrentJobs}); leaving RAM headroom before claiming next job.`);
+              }
+            } else if (slot.reason === 'render_ram_pressure' || slot.reason === 'low_available_ram') {
+              const now = Date.now();
+              if (now - this._lastRamLogAt >= 15_000) {
+                this._lastRamLogAt = now;
+                const availGb = (slot.availableBytes / (1024 ** 3)).toFixed(2);
+                const reqGb = (slot.requiredAvailableBytes / (1024 ** 3)).toFixed(1);
+                const ctx = slot.reason === 'render_ram_pressure' ? 'Stage 4 render active, ' : '';
+                this.log(`Live RAM guard: ${availGb} GiB available (< ${reqGb} GiB required; ${ctx}active=${slot.activeCount}/${slot.maxConcurrentJobs}); deferring additional job claim until memory frees up.`);
               }
             }
             if (this.once && this._activeJobs.size === 0) break;

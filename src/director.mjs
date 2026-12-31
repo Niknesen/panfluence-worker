@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, symlinkSync, unlinkSync } from 'node:fs';
 import path from 'node:path';
 import { atomicWriteFile } from './checkpoint.mjs';
-import { abortErrorFromSignal, isPathInsideRoot, safeJobPath } from './platform.mjs';
+import { abortErrorFromSignal, isPathInsideRoot, safeJobPath, WorkerInterruptedError } from './platform.mjs';
+import { extractSourceContactSheet } from './transcribe.mjs';
 import {
   assertNoStyleRefLeak,
   buildCutoutHelperScript,
@@ -480,6 +481,23 @@ try {
 `;
 }
 
+/**
+ * Sanitize a template HTML graphic name down to a strict safe basename (never path traversal,
+ * never hidden dotfile, never subdirectories) for read-only staging under _style_ref/html_graphics/.
+ */
+export function sanitizeTemplateGraphicBasename(rawName, fallbackIndex = 0) {
+  const normalized = String(rawName || '').replace(/\\/g, '/');
+  const rawBase = path.posix.basename(normalized).trim();
+  const cleaned = rawBase
+    .replace(/^\.+/, '')
+    .replace(/[^a-zA-Z0-9._-]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return `graphic_${fallbackIndex + 1}.html`;
+  }
+  return cleaned.slice(0, 120);
+}
+
 export function stageDirectorWorkspace({
   bundle,
   downloadedAssets = [],
@@ -491,6 +509,7 @@ export function stageDirectorWorkspace({
   runtime = null,
   hostInfo = null,
   bridge = null,
+  dryRun = false,
 }) {
   mkdirSync(workDir, { recursive: true });
   const assetsDir = path.join(workDir, 'assets');
@@ -512,6 +531,7 @@ export function stageDirectorWorkspace({
     reference_contact: null,
     template_poster: null,
     template_preview: null,
+    template_html_graphics: [],
     voice: null,
     music: [],
     sfx: [],
@@ -519,6 +539,7 @@ export function stageDirectorWorkspace({
     user_assets: [],
   };
   const blockedStyleRefPaths = [];
+  const usedHtmlGraphicNames = new Set();
 
   for (const a of (downloadedAssets || [])) {
     if (!a?.localPath || !existsSync(a.localPath)) continue;
@@ -539,6 +560,29 @@ export function stageDirectorWorkspace({
       if (a.kind === 'template_contact') stagedAssets.reference_contact = relRef;
       else if (a.kind === 'template_poster') stagedAssets.template_poster = relRef;
       else if (a.kind === 'template_preview') stagedAssets.template_preview = relRef;
+      continue;
+    }
+    if (a.kind === 'template_html_graphic') {
+      const htmlGraphicsDir = path.join(styleRefDir, 'html_graphics');
+      mkdirSync(htmlGraphicsDir, { recursive: true });
+      let safeBase = sanitizeTemplateGraphicBasename(a.name || path.basename(a.localPath), stagedAssets.template_html_graphics.length);
+      if (usedHtmlGraphicNames.has(safeBase.toLowerCase())) {
+        const ext = path.extname(safeBase);
+        const stem = ext ? safeBase.slice(0, -ext.length) : safeBase;
+        let suffix = 2;
+        while (usedHtmlGraphicNames.has(`${stem}_${suffix}${ext}`.toLowerCase())) suffix += 1;
+        safeBase = `${stem}_${suffix}${ext}`;
+      }
+      usedHtmlGraphicNames.add(safeBase.toLowerCase());
+      const refDest = safeJobPath(htmlGraphicsDir, safeBase);
+      linkOrCopyAsset(a.localPath, refDest);
+      blockedStyleRefPaths.push(a.localPath);
+      stagedAssets.template_html_graphics.push({
+        file: `${STYLE_REF_DIR_NAME}/html_graphics/${safeBase}`,
+        name: safeBase,
+        ...(a.title ? { title: a.title } : {}),
+        ...(a.description ? { description: a.description } : {}),
+      });
       continue;
     }
     const dest = safeJobPath(assetsDir, relName);
@@ -594,7 +638,28 @@ export function stageDirectorWorkspace({
   }
 
   const isEditMode = Boolean(stagedAssets.source && brief.narration_input !== 'script_tts');
-  const durationS = Number(wordsManifest?.duration_s) || 6.0;
+  const manifestDurationS = Number(wordsManifest?.duration_s);
+  const manifestProbed = wordsManifest?.duration_probed !== false;
+  const voiceDurationS = Number(voiceResult?.durationS);
+  const sourceDurationS = Number(stagedAssets.source?.duration_s);
+  const validManifestDur = (manifestProbed && Number.isFinite(manifestDurationS) && manifestDurationS > 0.2)
+    ? manifestDurationS
+    : null;
+  const validFallbackEditDur = (Number.isFinite(voiceDurationS) && voiceDurationS > 0.2)
+    ? voiceDurationS
+    : ((Number.isFinite(sourceDurationS) && sourceDurationS > 0.2) ? sourceDurationS : null);
+  const isEditModeGuardTarget = isEditMode && (
+    voiceResult?.engine === 'edit_mode'
+    || voiceResult?.engine === 'edit_mode_silent'
+    || !String(brief.script_text || '').trim()
+  );
+  if (!dryRun && isEditModeGuardTarget && wordsManifest !== null && !validManifestDur && !validFallbackEditDur) {
+    throw new Error('Edit Mode requires a valid probed duration (> 0.2s); refusing to fall back to 6.0s');
+  }
+  const durationS = validManifestDur
+    || (isEditMode ? validFallbackEditDur : null)
+    || (Number.isFinite(manifestDurationS) && manifestDurationS > 0.2 ? manifestDurationS : null)
+    || 6.0;
 
   atomicWriteFile(
     path.join(workDir, 'brief.json'),
@@ -610,9 +675,15 @@ export function stageDirectorWorkspace({
     }, null, 2) + '\n',
   );
 
+  const templateSpecPayload = {
+    ...(bundle?.template && typeof bundle.template === 'object' ? bundle.template : {}),
+    ...(stagedAssets.template_html_graphics.length > 0
+      ? { staged_html_graphics: stagedAssets.template_html_graphics }
+      : {}),
+  };
   atomicWriteFile(
     path.join(workDir, 'template_spec.json'),
-    JSON.stringify(bundle?.template || {}, null, 2) + '\n',
+    JSON.stringify(templateSpecPayload, null, 2) + '\n',
   );
 
   const resolvedInputsDir = inputsDir || path.join(path.dirname(path.resolve(workDir)), 'inputs');
@@ -700,6 +771,63 @@ export function stageDirectorWorkspace({
   };
 }
 
+/**
+ * Pure mechanical parity with Cloud V2: if a template ships template_preview.mp4 with NO
+ * reference_contact.jpg, automatically extract a crisp 3x3 (9-frame) visual contact sheet
+ * into _style_ref/reference_contact.jpg via fast input-seek (-ss) ffmpeg (<= 10s), strictly
+ * inside _style_ref/ so it can NEVER leak into assets/ or index.html.
+ */
+export async function ensureTemplateReferenceContactSheet({
+  staged,
+  workDir,
+  ffmpegPath = null,
+  platform = process.platform,
+  signal = null,
+  extractContactSheetFn = extractSourceContactSheet,
+  log = () => {},
+} = {}) {
+  if (!staged?.stagedAssets) return null;
+  if (staged.stagedAssets.reference_contact) return staged.stagedAssets.reference_contact;
+  if (!staged.stagedAssets.template_preview || !ffmpegPath || !workDir) return null;
+  const previewPath = path.join(workDir, staged.stagedAssets.template_preview);
+  if (!existsSync(previewPath)) return null;
+
+  const styleRefDir = path.join(workDir, STYLE_REF_DIR_NAME);
+  mkdirSync(styleRefDir, { recursive: true });
+  const contactAbsPath = safeJobPath(styleRefDir, 'reference_contact.jpg');
+  try {
+    const out = await extractContactSheetFn(previewPath, contactAbsPath, {
+      ffmpegPath,
+      count: 9,
+      tileWidth: 360,
+      perFrameTimeoutMs: 4_000,
+      totalTimeoutMs: 10_000,
+      platform,
+      signal,
+    });
+    if (out && existsSync(contactAbsPath) && statSync(contactAbsPath).size > 0) {
+      const relRef = `${STYLE_REF_DIR_NAME}/reference_contact.jpg`;
+      staged.stagedAssets.reference_contact = relRef;
+      const briefPath = path.join(workDir, 'brief.json');
+      if (existsSync(briefPath)) {
+        try {
+          const briefDoc = JSON.parse(readFileSync(briefPath, 'utf8'));
+          if (briefDoc && typeof briefDoc === 'object') {
+            briefDoc.assets = { ...(briefDoc.assets || {}), reference_contact: relRef };
+            atomicWriteFile(briefPath, JSON.stringify(briefDoc, null, 2) + '\n');
+          }
+        } catch {}
+      }
+      log(`Auto-extracted 3x3 template visual contact sheet from ${staged.stagedAssets.template_preview} -> ${relRef}`);
+      return relRef;
+    }
+  } catch (err) {
+    if (err instanceof WorkerInterruptedError || err?.interrupted || signal?.aborted) throw err;
+    log(`Template reference contact sheet warning: ${err?.message || String(err)}`);
+  }
+  return null;
+}
+
 export function buildV2DirectorPrompt({
   bundle,
   staged,
@@ -716,81 +844,152 @@ export function buildV2DirectorPrompt({
     .map((v) => cleanLine(v))
     .filter(Boolean)
     .join('\n');
+  const templateInstructions = typeof bundle?.template?.instructions === 'string'
+    ? bundle.template.instructions.trim()
+    : '';
 
-  const lines = [
+  const blocks = [];
+
+  // 1. Opening (1:1 Cloud V2 build_v2_brief voice)
+  blocks.push(
     isEditMode
-      ? 'Edit the user recording in `assets/` into a studio-grade animated reel matching the exact visual grammar, typography, palette, lighting, pacing, and sound feel of the selected template.'
-      : 'Create a studio-grade animated reel matching the exact visual grammar, typography, palette, lighting, pacing, and sound feel of the selected template. Every frame on screen is yours.',
-    '',
-    'Workspace files (all relative to current directory):',
-    '- `brief.json`: full user brief, Hero/brand identity, wishes, render dimensions, and asset manifest.',
-    '- `template_spec.json`: selected template style_table, style_config, palette, accent, and spec.',
-    `- \`words.json\`: exact word-level timestamps, caption phrases, and detected \`silence_gaps\` (\`[{start, end, duration}]\` >= 0.6s) (${durationS}s, ${totalFrames} frames @ ${fps} fps).`,
-  ];
+      ? "Edit the user's recording into a reel in the exact style, motion and sound feel of the template and its reference."
+      : 'Create a new reel in the exact style, motion and sound feel of the template and its reference. Every picture on screen is yours.',
+  );
 
+  // 2. Template block
+  const tplBullets = [];
   if (stagedAssets.reference_contact) {
-    lines.push(`- \`${stagedAssets.reference_contact}\`: read-only template visual reference contact sheet (inspect via Read; blocked from HTTP/index.html).`);
-  }
-  if (stagedAssets.template_poster) {
-    lines.push(`- \`${stagedAssets.template_poster}\`: read-only template cover reference (inspect via Read; blocked from HTTP/index.html).`);
+    tplBullets.push(`- Reference contact sheet: \`${stagedAssets.reference_contact}\` (inspect via Read; blocked from HTTP/index.html).`);
   }
   if (stagedAssets.template_preview) {
-    lines.push(`- \`${stagedAssets.template_preview}\`: read-only template pacing reference (inspect via ffprobe; blocked from HTTP/index.html).`);
+    tplBullets.push(`- Reference video: \`${stagedAssets.template_preview}\` (inspect pacing via ffprobe; blocked from HTTP/index.html).`);
   }
-  if (stagedAssets.source) {
-    lines.push(`- \`${stagedAssets.source.file}\`: user's source footage (use via <video muted playsinline preload="auto" src="${stagedAssets.source.file}"> synced inside window.__panfluenceSeek(t)).`);
+  if (stagedAssets.template_poster) {
+    tplBullets.push(`- Reference poster: \`${stagedAssets.template_poster}\` (inspect via Read; blocked from HTTP/index.html).`);
   }
-  if (stagedAssets.source_contact) {
-    lines.push(`- \`${stagedAssets.source_contact}\`: contact sheet of the user's source footage — inspect it to plan overlays, framing, and cuts.`);
-  }
-  if (stagedAssets.fonts.length > 0) {
-    lines.push(`- Custom template fonts (load via @font-face): ${stagedAssets.fonts.map((f) => `${f.family} (${f.file})`).join(', ')}`);
-  }
-  if (stagedAssets.music.length > 0) {
-    lines.push('- Music tracks in `assets/music/`: ' + stagedAssets.music.map((m) => `${m.file} ("${m.title}"${m.has_vocals ? ', vocals' : ', instrumental'})`).join('; '));
+  tplBullets.push('- Template notes & spec: `template_spec.json` (lean instructions, notes, refinements, tech_meta, palette, accent, style_table, style_config).');
+  if (Array.isArray(stagedAssets.template_html_graphics) && stagedAssets.template_html_graphics.length > 0) {
+    tplBullets.push(
+      '- Template HTML assets: `_style_ref/html_graphics/` (free to inspect via Read, adapt, or build new ones if needed; blocked from HTTP/index.html): '
+      + stagedAssets.template_html_graphics.map((g) => `\`${g.file}\`${g.title ? ` (${g.title})` : ''}`).join(', '),
+    );
   }
   if (stagedAssets.sfx.length > 0) {
-    lines.push('- Motion SFX in `assets/sfx/`: ' + stagedAssets.sfx.map((s) => `${s.file} (${s.category})`).join(', '));
+    tplBullets.push(
+      '- Template sounds: `assets/sfx/` (SFX, foley & ambient/real-world beds — free to use, pull real ones via `node fetch_media.mjs`, or create new ones if needed): '
+      + stagedAssets.sfx.map((s) => `${s.file} (${s.category})`).join(', '),
+    );
   }
-  if (stagedAssets.user_assets.length > 0) {
-    lines.push('- User workspace assets: ' + stagedAssets.user_assets.map((u) => `${u.file} (${u.media_kind}: ${u.title})`).join(', '));
+  if (stagedAssets.fonts.length > 0) {
+    tplBullets.push(
+      '- Template fonts in `assets/fonts/` (load via `@font-face { font-family: "<family>"; src: url("<file>"); }`): '
+      + stagedAssets.fonts.map((f) => `${f.family} (${f.file})`).join(', '),
+    );
+  }
+  blocks.push(['Template:', ...tplBullets].join('\n'));
+
+  if (templateInstructions) {
+    blocks.push(`Template Instructions:\n${templateInstructions.slice(0, 6000)}`);
   }
 
-  lines.push(
-    '',
+  // 3. Inputs & Creator context block
+  const ctxLines = [];
+  if (isEditMode && stagedAssets.source) {
+    ctxLines.push(`Raw recording: \`${stagedAssets.source.file}\` (use via <video muted playsinline preload="auto" src="${stagedAssets.source.file}"> synced inside window.__panfluenceSeek(t)).`);
+    if (stagedAssets.source_contact) {
+      ctxLines.push(`Source contact sheet: \`${stagedAssets.source_contact}\` — inspect it to plan overlays, framing, and cuts.`);
+    }
+  } else if (stagedAssets.voice || brief.script_text) {
+    const voiceRef = stagedAssets.voice ? `\`${stagedAssets.voice}\`` : '`assets/voice.wav`';
+    ctxLines.push(`Input: ${voiceRef} (generated voice from the creator's script/prompt — every picture on screen is yours).`);
+  }
+  ctxLines.push(`Timing & transcript: \`words.json\` — exact word-level timestamps, caption phrases, and detected \`silence_gaps\` (\`[{start, end, duration}]\` >= 0.6s) (${durationS}s, ${totalFrames} frames @ ${fps} fps).`);
+  if (stagedAssets.music.length > 0) {
+    ctxLines.push('Authorized music tracks in `assets/music/`: ' + stagedAssets.music.map((m) => `${m.file} ("${m.title}"${m.has_vocals ? ', vocals' : ', instrumental'})`).join('; '));
+  }
+  if (stagedAssets.user_assets.length > 0) {
+    ctxLines.push('User library assets in `assets/`: ' + stagedAssets.user_assets.map((u) => `${u.file} (${u.media_kind}: ${u.title})`).join(', '));
+  }
+  ctxLines.push(
+    "Creator context: `brief.json` — the creator's real identity, product, offer, handles, CTA, tone, and user vocabulary (exact brand/term spellings — use it to catch and autocorrect any speech/Whisper transcription mistakes and never invent copy).",
+  );
+  blocks.push(ctxLines.join('\n'));
+
+  const reelDetails = [];
+  if (cleanHintTitle) reelDetails.push(`Topic / Hook: ${cleanHintTitle}`);
+  if (brief.script_text) reelDetails.push(`Script:\n${String(brief.script_text).slice(0, 3200)}`);
+  if (heroSummary) reelDetails.push(`Creator Hero Context:\n${heroSummary}`);
+  if (brief.promo_only) reelDetails.push('Promo Mode: Naturally credit or feature Panfluence in the reel and social caption.');
+  if (reelDetails.length > 0) {
+    blocks.push(reelDetails.join('\n'));
+  }
+
+  if (wishes) {
+    blocks.push(`FOR THIS REEL (overrides defaults if anything conflicts):\n${wishes.slice(0, 1500)}`);
+  }
+
+  // 4. The bar (1:1 Cloud V2 craft standard)
+  const noVoiceLine = isEditMode
+    ? "No-voice reels: distill the logical meaning and story structure of the reference, then express that same idea through the user's footage and `brief.json`."
+    : "No-voice reels: distill the logical meaning and story structure of the reference, then generate that same idea for this creator's brand, offer and message from `brief.json`.";
+  blocks.push([
+    "The bar: world-class. Next to the reference, nobody can tell it wasn't made by the same creator, and it is one step better.",
+    "No visible mistakes, no rounded pill badges or circular number bubbles. If it isn't there yet, keep going.",
+    'Make the reel meaning-led: where it hits harder, open a brief pause in the voiceover and let the visual deliver the point (for example, a before-and-after reveal or proof shot).',
+    noVoiceLine,
+  ].join('\n'));
+
+  // 5. Full freedom & local tools (1:1 Cloud V2 mapped cleanly to local-worker tools)
+  const toolLines = [
+    'Full freedom on this machine — you have internet, local tools (`ffmpeg`, `ffprobe`, Chromium, Python, Node), and sub-agents.',
+    'Do NOT grind everything manually in one solo pass — spawn specialist subagents, especially for image-heavy reference and QA inspections so raw preview images stay out of your main context (you keep the findings and can still open any frame yourself when needed).',
+    'Local creative & media tools (available in this directory):',
+    '- Real-world archive footage/photos/SFX & user library: `node fetch_media.mjs --type=video|image|sfx --query="..." --out=assets/fetched/<name>` (or `--search --type=... --query="..."` to browse; `--trim=6` for video clips).',
+    '- Speaker rotoscoping / transparent RGBA PNG cutouts: `node cutout.mjs --in=assets/... --out=assets/cutouts/<name>.png [--mode=auto|rembg|edge|white|dark|chroma]`.',
+    ...(staged?.tools?.three ? ['- Offline Three.js r170: `/vendor/three/three.module.js` & `/vendor/three/addons/...` (importmap `{"imports":{"three":"/vendor/three/three.module.js","three/addons/":"/vendor/three/addons/"}}`).'] : []),
+    '- Custom graphics & video processing: WebGL/GLSL shaders, HTML5 Canvas, SVG, `ffmpeg` / `ffprobe`, and local generator scripts in `art/` (`node art/<script>.mjs`' + (staged?.tools?.python3 ? `, \`${staged.tools.pythonCmd || 'python3'} art/<script>.py\``: '') + ').',
+    ...(staged?.tools?.blender ? ['- Local Blender 3D renderer: `node render_blender.mjs --scene=art/<scene>.py --out=assets/3d/<name>.png [--mode=still|clip] [--frames=30] [--transparent]`.'] : []),
+    ...(staged?.tools?.generate_image ? ['- Bespoke AI image plate generator: `node generate_image.mjs --prompt="..." --out=assets/generated/<name>.png [--aspect=9:16] [--size=lean|fast|hd] [--steps=8] [--matte]`.'] : []),
+  ];
+  blocks.push(toolLines.join('\n'));
+
+  // 6. Asset priority order (1:1 Cloud V2)
+  const blenderHint = staged?.tools?.blender ? ', Blender via `node render_blender.mjs`' : '';
+  const genImageHint = staged?.tools?.generate_image ? ' (`node generate_image.mjs`)' : '';
+  blocks.push([
+    'Use, in this order:',
+    "1. The user's own library — videos first, then photos/images (`assets/` + `node fetch_media.mjs` — also has our music & SFX in `assets/music/` & `assets/sfx/`, which are authorized for all social reels; NEVER synthesize or write music in code — always use real music tracks from the library; full freedom to synthesize custom SFX if needed).",
+    '2. Graphics and real-world archive media — use whichever fits the reel smartly (never force real photos into graphic-led reels):',
+    `   - Graphics: free to inspect/adapt \`_style_ref/html_graphics/\` HTML assets or build new ones (HTML, CSS, SVG, Canvas, WebGL, Three.js, Python${blenderHint}).`,
+    '   - Real-world archive photos & footage (`node fetch_media.mjs`): when a real-world shot fits, prefer graded/treated real photos or footage over AI images.',
+    `3. AI-generated pictures last${genImageHint}, only when the first two can't do it.`,
+  ].join('\n'));
+
+  // 7. Cinema-grade sound design (1:1 Cloud V2)
+  blocks.push(
+    'Sound design: aim for cinema-grade sound — where it fits and improves the reel, layer real-world ambient beds and action/foley sounds (planes, metro/U-Bahn, pouring or leaking water, objects hitting surfaces/walls, room or street ambience via `node fetch_media.mjs --type=sfx`, `assets/sfx/`, or custom SFX) with clean transitions across cuts. Handle pauses like cinema — let music, ambience, or room tone breathe smoothly through gaps instead of abrupt volume drops or dead silence.',
+  );
+
+  // 8. Deliverables & mandatory visual self-check
+  blocks.push([
     'Deliverables to write in this directory:',
     `1. \`index.html\` (${width}x${height} @ ${fps} fps, duration ${durationS}s):`,
     '   - Self-contained animated HTML5/CSS/JS/SVG/Canvas/WebGL composition with ZERO external network calls (use local `assets/fonts/*` or system fonts, local `assets/*` media).',
-    '   - Expose `window.__panfluenceSeek(timeSec)` (deterministic pure seek function for any `timeSec` in `[0, duration_s]`) so every frame `0 .. totalFrames-1` animates smoothly in exact lockstep with `words.json` (kinetic scene beats, camera/parallax motion, visual transitions, and word-timed captions when `brief.captions` is true). If `window.__panfluenceSeek(timeSec)` sets `<video>.currentTime` directly (for jump cuts, B-roll timing, or speed ramps), return `"video-handled"` so the compositor preserves your exact video seek.',
-    '   - NEVER use rounded pill bubbles, chip badges, bordered eyebrow pills, or circular number bubbles around text labels or captions; use clean typographic hierarchy.',
+    '   - Expose `window.__panfluenceSeek(timeSec)` (deterministic pure seek function for any `timeSec` in `[0, duration_s]`) so every frame `0 .. totalFrames-1` animates smoothly in exact lockstep with `words.json` (word-timed captions when `brief.captions` is true). If `window.__panfluenceSeek(timeSec)` sets `<video>.currentTime` directly (for jump cuts, B-roll timing, or speed ramps), return `"video-handled"` so the compositor preserves your exact video seek.',
     '2. `mix_manifest.json`:',
-    '   - Choose one fitting track from `assets/music/` (when available) with ducking + fade settings, plus timestamped SFX hits from `assets/sfx/` aligned to visual cuts/beats:',
+    '   - Choose one fitting real track from `assets/music/` (when available) with ducking + fade settings, plus timestamped SFX/foley hits from `assets/sfx/` aligned to visual cuts/beats:',
     '     `{"music":{"file":"assets/music/...","volume_db":-16,"duck_db":-8,"fade_in_s":0.35,"fade_out_s":0.9,"start_offset_s":0},"sfx":[{"file":"assets/sfx/whoosh.wav","at_s":0.0,"volume_db":-10}]}`',
     '   - Optional edited voice/cut fields: `"voice_path":"assets/voice_cut.wav"` (regular non-symlink media file with audio inside this workspace) or `"voice_segments":[{"start":0.0,"end":4.5}]` plus `"duration_s":12.5` to mix an edited voice track and set the final render duration.',
     '3. `packaging.json`:',
     '   - Platform-adapted social marketing metadata: `{"title":"<=90 chars scroll-stopping hook","text":"punchy caption grounded in reel content, Hero profile, and user wishes","hashtags":["#tag1","#tag2"]}` (NEVER include internal instructions or "// template" suffixes).',
     '',
-    '',
-    'Local creative & media tools (available in this directory):',
-    '- Media & SFX fetcher: `node fetch_media.mjs --type=video|image|sfx --query="..." --out=assets/fetched/<name>` (or `--search --type=... --query="..."` to browse stock video/image/Panfluence SFX library; `--trim=6` for video clips).',
-    '- Subject cutout (transparent RGBA PNG): `node cutout.mjs --in=assets/... --out=assets/cutouts/<name>.png [--mode=auto|rembg|edge|white|dark|chroma]`.',
-    ...(staged?.tools?.three ? ['- Offline Three.js r170: `/vendor/three/three.module.js` & `/vendor/three/addons/...` (importmap `{"imports":{"three":"/vendor/three/three.module.js","three/addons/":"/vendor/three/addons/"}}`).'] : []),
-    '- Custom graphics & video processing: WebGL/GLSL shaders, HTML5 Canvas, SVG, `ffmpeg` / `ffprobe`, and local generator scripts in `art/` (`node art/<script>.mjs`' + (staged?.tools?.python3 ? `, \`${staged.tools.pythonCmd || 'python3'} art/<script>.py\`` : '') + ').',
-    ...(staged?.tools?.generate_image ? ['- Bespoke image plate generator: `node generate_image.mjs --prompt="..." --out=assets/generated/<name>.png [--aspect=9:16] [--size=lean|fast|hd] [--steps=8] [--matte]`.'] : []),
-    ...(staged?.tools?.blender ? ['- Local Blender 3D renderer: `node render_blender.mjs --scene=art/<scene>.py --out=assets/3d/<name>.png [--mode=still|clip] [--frames=30] [--transparent]`.'] : []),
-    '',
     'Visual self-check (mandatory when `preview.mjs` is present):',
     '- Run `node preview.mjs` (or `node preview.mjs --at 0.5,2.0,4.5`) to render timestamped frames and generate `preview_sheet.jpg`.',
-    '- Inspect `preview_sheet.jpg` to verify composition, contrast, legibility, safe margins, motion across frames, and zero runtime errors. Iterate on `index.html` if anything looks off before finishing.',
-    '',
-    `Topic / Hook: ${cleanHintTitle}`,
-    ...(brief.script_text ? [`Script:\n${String(brief.script_text).slice(0, 3200)}`] : []),
-    ...(heroSummary ? [`Creator Hero Context:\n${heroSummary}`] : []),
-    ...(wishes ? [`User Wishes / Notes:\n${wishes.slice(0, 1500)}`] : []),
-    ...(brief.promo_only ? ['Promo Mode: Naturally credit or feature Panfluence in the reel and social caption.'] : []),
-  );
+    '- Inspect `preview_sheet.jpg` to verify composition, contrast, legibility, safe margins, motion across frames, and zero runtime errors. Iterate on `index.html` until it meets the bar.',
+  ].join('\n'));
 
-  return lines.join('\n');
+  return blocks.join('\n\n');
 }
 
 export function buildAnimatedDryRunHtml({ bundle, wordsManifest, staged }) {
@@ -1552,7 +1751,19 @@ export async function runV2Director({
       runtime,
       hostInfo,
       bridge: mediaBridge,
+      dryRun,
     });
+
+    if (!dryRun) {
+      await ensureTemplateReferenceContactSheet({
+        staged,
+        workDir,
+        ffmpegPath: runtime?.ffmpegPath || null,
+        platform,
+        signal,
+        log,
+      });
+    }
 
     if (dryRun) {
       const html = buildAnimatedDryRunHtml({ bundle, wordsManifest, staged });

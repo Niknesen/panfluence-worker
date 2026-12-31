@@ -14,6 +14,7 @@ import {
   KOKORO_MODEL_ID,
   KOKORO_VOICES,
   prepareVoiceTrack,
+  writeSilentWav,
   resolveEdgeVoice,
   resolveKokoroVoice,
   selectVoiceEngine,
@@ -227,8 +228,8 @@ test('Edit Mode uses recorded source audio via extractAudioFn with ZERO TTS call
       edgeTtsFn: async () => { ttsCalled = true; throw new Error('must not call edge-tts'); },
       extractAudioFn: async (opts) => {
         extracted = opts;
-        writeFileSync(opts.outPath, Buffer.from('RIFF....WAVE'));
-        return { engine: 'edit_mode', voiceId: 'recorded_audio', language: 'source', audioPath: opts.outPath };
+        writeSilentWav(opts.outPath, 1.0, 24000);
+        return { engine: 'edit_mode', voiceId: 'recorded_audio', language: 'source', audioPath: opts.outPath, durationS: 1.0 };
       },
     });
     assert.equal(ttsCalled, false);
@@ -627,7 +628,8 @@ test('F604 v1.0.6: bundle.voice_audio_url downloads server voice + uses words_ma
       workDir: tmp,
       extractAudioFn: async ({ outPath }) => {
         editCalled += 1;
-        return { engine: 'edit_mode', voiceId: 'recorded_audio', audioPath: outPath };
+        writeSilentWav(outPath, 1.0, 24000);
+        return { engine: 'edit_mode', voiceId: 'recorded_audio', audioPath: outPath, durationS: 1.0 };
       },
     });
     assert.equal(editCalled, 1);

@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, rmSync } from 'node:fs';
+import { createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, rmSync, statSync } from 'node:fs';
 import path from 'node:path';
 import {
   atomicWriteFile,
@@ -30,7 +30,7 @@ import {
 import { abortErrorFromSignal, safeJobPath, spawnTool, terminateProcessTree, WorkerInterruptedError, WorkerJobAbortedError } from './platform.mjs';
 import { renderV2Timeline } from './render.mjs';
 import { computeFfmpegThreads } from './resources.mjs';
-import { buildWordsManifest, extractSourceContactSheet } from './transcribe.mjs';
+import { buildWordsManifest, extractSourceContactSheet, probeMedia } from './transcribe.mjs';
 import { prepareVoiceTrack } from './voice.mjs';
 
 export function shouldRetryStage5UploadError(err) {
@@ -1004,6 +1004,52 @@ export async function executeJob({
             log,
           });
           wordsManifest = wordsRes?.manifest || null;
+
+          const isEditModeVoice = voiceResult?.engine === 'edit_mode' || voiceResult?.engine === 'edit_mode_silent';
+          const isEditModeJob = Boolean(sourceAsset && bundle?.brief?.narration_input !== 'script_tts' && (isEditModeVoice || !scriptText));
+          if (isEditModeJob && !dryRun) {
+            if (voiceResult?.engine !== 'edit_mode_silent') {
+              const voiceBytesCheck = voiceResult?.audioPath && existsSync(voiceResult.audioPath)
+                ? statSync(voiceResult.audioPath).size
+                : 0;
+              if (voiceBytesCheck <= 44) {
+                throw new Error(`Edit Mode Stage 2 guard: extracted audio missing or empty (${voiceBytesCheck} bytes) for ${path.basename(sourceAsset.localPath)}`);
+              }
+            }
+            let effectiveDurS = Number(wordsManifest?.duration_s) || 0;
+            const probeFailed = !(effectiveDurS > 0.2) || (wordsManifest?.duration_probed === false && Boolean(runtime?.ffmpegPath));
+            if (probeFailed) {
+              let recoveredDurS = Number(voiceResult?.durationS) > 0.2
+                ? Number(voiceResult.durationS)
+                : (Number(sourceAsset?.duration) > 0.2 ? Number(sourceAsset.duration) : 0);
+              if (!(recoveredDurS > 0.2) && runtime?.ffmpegPath) {
+                try {
+                  const srcProbe = await probeMedia(sourceAsset.localPath, { ffmpegPath: runtime.ffmpegPath, signal });
+                  if (srcProbe && Number.isFinite(srcProbe.durationS) && srcProbe.durationS > 0.2) {
+                    recoveredDurS = srcProbe.durationS;
+                  }
+                } catch (err) {
+                  if (err instanceof WorkerInterruptedError || err?.interrupted || signal?.aborted) throw err;
+                }
+              }
+              if (recoveredDurS > 0.2) {
+                effectiveDurS = Math.round(recoveredDurS * 1000) / 1000;
+                if (wordsManifest) {
+                  wordsManifest = {
+                    ...wordsManifest,
+                    duration_s: effectiveDurS,
+                    duration_probed: true,
+                    total_frames: Math.max(fps, Math.ceil(effectiveDurS * fps)),
+                  };
+                  if (wordsRes?.wordsPath) {
+                    atomicWriteFile(wordsRes.wordsPath, JSON.stringify(wordsManifest, null, 2) + '\n');
+                  }
+                }
+              } else {
+                throw new Error(`Edit Mode Stage 2 guard: could not probe valid media duration (> 0.2s) for ${path.basename(sourceAsset.localPath)}; refusing 6.0s fallback`);
+              }
+            }
+          }
 
           if (sourceAsset && runtime?.ffmpegPath && !dryRun) {
             try {

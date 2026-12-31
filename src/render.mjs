@@ -52,14 +52,17 @@ export class QualityGateError extends Error {
 export const ACCEPTED_OUTPUT_PIX_FMTS = Object.freeze(['yuv420p', 'yuvj420p']);
 export const DEFAULT_FRAME_TIMEOUT_MS = 60_000;
 export const DEFAULT_WARMUP_FRAME_TIMEOUT_MS = 60_000;
+export const DEFAULT_PAGE_GOTO_TIMEOUT_MS = 120_000;
 export const DEFAULT_VIDEO_SEEK_TIMEOUT_MS = 250;
 export const MAX_CONSECUTIVE_VIDEO_SEEK_TIMEOUTS = 3;
-export const DEFAULT_PROXY_TIMEOUT_MS = 45_000;
-export const MAX_PROXY_TIMEOUT_MS = 240_000;
-export const DEFAULT_HW_PROXY_TIMEOUT_MS = 25_000;
-export const MAX_HW_PROXY_TIMEOUT_MS = 150_000;
-export const DEFAULT_PROXY_TOTAL_BUDGET_MS = 120_000;
-export const MAX_PROXY_TOTAL_BUDGET_MS = 300_000;
+export const DEFAULT_PROXY_TIMEOUT_MS = 120_000;
+export const MAX_PROXY_TIMEOUT_MS = 420_000;
+export const DEFAULT_PROXY_MS_PER_SECOND = 1_500;
+export const DEFAULT_HW_PROXY_TIMEOUT_MS = 90_000;
+export const MAX_HW_PROXY_TIMEOUT_MS = 300_000;
+export const DEFAULT_HW_PROXY_MS_PER_SECOND = 900;
+export const DEFAULT_PROXY_TOTAL_BUDGET_MS = 240_000;
+export const MAX_PROXY_TOTAL_BUDGET_MS = 480_000;
 export const DEFAULT_PROXY_CONCURRENCY = 2;
 export const DEFAULT_HW_PROBE_TIMEOUT_MS = 10_000;
 export const MIN_FRAMES_FOR_MULTI_LANE = 120;
@@ -68,18 +71,51 @@ export const VIDEO_PROXY_EXTENSIONS = Object.freeze(['.mp4', '.mov', '.m4v', '.m
 
 /**
  * Scale FFmpeg proxy transcode timeout dynamically with source video duration so
- * short clips stay snappy (45s) while 5-minute 4K iPhone .mov files get enough budget (up to 240s).
+ * 111s-300s phone clips finish fast-seek proxy creation cleanly even under multi-job load:
+ *  - HW budget: Math.min(300_000, Math.max(90_000, Math.round(durationS * 900)))
+ *  - SW budget: Math.min(420_000, Math.max(120_000, Math.round(durationS * 1500)))
  */
 export function computeProxyTimeoutMs(durationS, {
-  minTimeoutMs = DEFAULT_PROXY_TIMEOUT_MS,
-  maxTimeoutMs = MAX_PROXY_TIMEOUT_MS,
-  msPerSecond = 750,
+  hardware = false,
+  minTimeoutMs = hardware ? DEFAULT_HW_PROXY_TIMEOUT_MS : DEFAULT_PROXY_TIMEOUT_MS,
+  maxTimeoutMs = hardware ? MAX_HW_PROXY_TIMEOUT_MS : MAX_PROXY_TIMEOUT_MS,
+  msPerSecond = hardware ? DEFAULT_HW_PROXY_MS_PER_SECOND : DEFAULT_PROXY_MS_PER_SECOND,
 } = {}) {
-  const floorMs = Math.max(1_000, Number(minTimeoutMs) || DEFAULT_PROXY_TIMEOUT_MS);
-  const ceilMs = Math.max(floorMs, Number(maxTimeoutMs) || MAX_PROXY_TIMEOUT_MS);
+  const defaultMin = hardware ? DEFAULT_HW_PROXY_TIMEOUT_MS : DEFAULT_PROXY_TIMEOUT_MS;
+  const defaultMax = hardware ? MAX_HW_PROXY_TIMEOUT_MS : MAX_PROXY_TIMEOUT_MS;
+  const defaultRate = hardware ? DEFAULT_HW_PROXY_MS_PER_SECOND : DEFAULT_PROXY_MS_PER_SECOND;
+  const floorMs = Math.max(1_000, Number(minTimeoutMs) || defaultMin);
+  const ceilMs = Math.max(floorMs, Number(maxTimeoutMs) || defaultMax);
+  const rate = Number(msPerSecond);
+  const effectiveRate = Number.isFinite(rate) && rate > 0 ? rate : defaultRate;
   const dur = Number(durationS);
   if (!Number.isFinite(dur) || dur <= 0) return floorMs;
-  return Math.max(floorMs, Math.min(ceilMs, Math.round(dur * msPerSecond)));
+  return Math.max(floorMs, Math.min(ceilMs, Math.round(dur * effectiveRate)));
+}
+
+/**
+ * Compute total wall-clock budget for fast-seek proxy preparation across a batch of clips,
+ * giving both HW and SW fallback enough headroom (up to MAX_PROXY_TOTAL_BUDGET_MS = 480_000ms).
+ */
+export function computeProxyTotalBudgetMs(durationsS = [], {
+  usesHwPath = true,
+  proxyTimeoutMs = null,
+  hwProxyTimeoutMs = null,
+  maxTotalProxyMs = null,
+} = {}) {
+  if (maxTotalProxyMs != null) {
+    return Math.max(1_000, Number(maxTotalProxyMs) || DEFAULT_PROXY_TOTAL_BUDGET_MS);
+  }
+  const explicitSwMs = proxyTimeoutMs != null ? Math.max(1_000, Number(proxyTimeoutMs) || DEFAULT_PROXY_TIMEOUT_MS) : null;
+  const explicitHwMs = hwProxyTimeoutMs != null ? Math.max(1_000, Number(hwProxyTimeoutMs) || DEFAULT_HW_PROXY_TIMEOUT_MS) : null;
+  const list = Array.isArray(durationsS) && durationsS.length > 0 ? durationsS : [0];
+  let maxClipCombinedMs = explicitSwMs ?? DEFAULT_PROXY_TIMEOUT_MS;
+  for (const dur of list) {
+    const swMs = explicitSwMs ?? computeProxyTimeoutMs(dur);
+    const hwMs = usesHwPath ? (explicitHwMs ?? computeProxyTimeoutMs(dur, { hardware: true })) : 0;
+    maxClipCombinedMs = Math.max(maxClipCombinedMs, swMs + hwMs);
+  }
+  return Math.min(MAX_PROXY_TOTAL_BUDGET_MS, Math.max(DEFAULT_PROXY_TOTAL_BUDGET_MS, maxClipCombinedMs + 30_000));
 }
 
 const _hwEncoderCache = new Map();
@@ -1418,13 +1454,13 @@ export async function prepareFastSeekVideoProxies({
   let proxyDir = null;
   const proxyMap = new Map();
   if (!workDir || !existsSync(workDir) || !ffmpegPath) {
-    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0, candidateVideoCount: 0, videoEncoder: videoEncoder || 'libx264', hwEncoderFailed: false };
+    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0, candidateVideoCount: 0, neededTranscodeCount: 0, videoEncoder: videoEncoder || 'libx264', hwEncoderFailed: false };
   }
   const resolvedProxyOutDir = outDir ? path.resolve(outDir) : outDir;
   const candidates = collectCandidateVideos(workDir, { htmlPath, allowedRoots, blockedPaths, platform });
   const candidateVideoCount = candidates.length;
   if (candidateVideoCount === 0) {
-    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0, candidateVideoCount: 0, videoEncoder: videoEncoder || 'libx264', hwEncoderFailed: false };
+    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount: 0, candidateVideoCount: 0, neededTranscodeCount: 0, videoEncoder: videoEncoder || 'libx264', hwEncoderFailed: false };
   }
 
   let transcodedCount = 0;
@@ -1459,7 +1495,7 @@ export async function prepareFastSeekVideoProxies({
   }
 
   if (toTranscode.length === 0) {
-    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount, candidateVideoCount, videoEncoder: videoEncoder || 'libx264', hwEncoderFailed: false };
+    return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount, candidateVideoCount, neededTranscodeCount: 0, videoEncoder: videoEncoder || 'libx264', hwEncoderFailed: false };
   }
 
   let activeHwEncoder = 'libx264';
@@ -1483,13 +1519,15 @@ export async function prepareFastSeekVideoProxies({
   const perJobThreads = Math.max(1, Math.floor((Number(threads) || 2) / effConcurrency));
   const explicitSwTimeoutMs = proxyTimeoutMs != null ? Math.max(1_000, Number(proxyTimeoutMs) || DEFAULT_PROXY_TIMEOUT_MS) : null;
   const explicitHwTimeoutMs = hwProxyTimeoutMs != null ? Math.max(1_000, Number(hwProxyTimeoutMs) || DEFAULT_HW_PROXY_TIMEOUT_MS) : null;
+  const usesHwPath = targetCodec === 'h264' && activeHwEncoder !== 'libx264';
   const maxClipSwTimeoutMs = toTranscode.reduce(
     (acc, item) => Math.max(acc, explicitSwTimeoutMs ?? computeProxyTimeoutMs(item.probe?.durationS)),
     explicitSwTimeoutMs ?? DEFAULT_PROXY_TIMEOUT_MS,
   );
-  const totalBudgetMs = maxTotalProxyMs != null
-    ? Math.max(1_000, Number(maxTotalProxyMs) || DEFAULT_PROXY_TOTAL_BUDGET_MS)
-    : Math.min(MAX_PROXY_TOTAL_BUDGET_MS, Math.max(DEFAULT_PROXY_TOTAL_BUDGET_MS, maxClipSwTimeoutMs + 30_000));
+  const totalBudgetMs = computeProxyTotalBudgetMs(
+    toTranscode.map((item) => item.probe?.durationS),
+    { usesHwPath, proxyTimeoutMs, hwProxyTimeoutMs, maxTotalProxyMs },
+  );
   const prepDeadline = Date.now() + (maxTotalProxyMs != null ? totalBudgetMs : Math.max(maxClipSwTimeoutMs, totalBudgetMs));
 
   const emitProgress = (completed, rel = null) => {
@@ -1540,11 +1578,7 @@ export async function prepareFastSeekVideoProxies({
         let usedEncoder = targetCodec === 'vp8' ? 'libvpx' : 'libx264';
 
         const clipSwTimeoutMs = explicitSwTimeoutMs ?? computeProxyTimeoutMs(probe?.durationS);
-        const clipHwTimeoutMs = explicitHwTimeoutMs ?? computeProxyTimeoutMs(probe?.durationS, {
-          minTimeoutMs: DEFAULT_HW_PROXY_TIMEOUT_MS,
-          maxTimeoutMs: MAX_HW_PROXY_TIMEOUT_MS,
-          msPerSecond: 400,
-        });
+        const clipHwTimeoutMs = explicitHwTimeoutMs ?? computeProxyTimeoutMs(probe?.durationS, { hardware: true });
 
         if (targetCodec === 'h264' && !hwEncoderFailed && activeHwEncoder !== 'libx264') {
           const hwCapMs = Math.min(clipHwTimeoutMs, Math.max(1_000, prepDeadline - Date.now()));
@@ -1638,6 +1672,7 @@ export async function prepareFastSeekVideoProxies({
     transcodedCount,
     skippedCount,
     candidateVideoCount,
+    neededTranscodeCount: toTranscode.length,
     videoEncoder: hwEncoderFailed ? 'libx264' : activeHwEncoder,
     hwEncoderFailed,
   };
@@ -2425,7 +2460,8 @@ export function resolveCompositionDuration({
  *  - 14-18.5 GiB unified-memory laptops (e.g. 16GB M1 Pro, 18GB M3 Pro, 16GB Windows):
  *      * NEVER exceed 2 lanes (3+ lanes swap-thrash 16GB unified memory)
  *      * Sweet spot: 2 lanes for long/video reels when cpuCount >= 6 (and >= 2.5 GiB free)
- *      * Drops to 1 lane on < 6 cores for long/video reels, <= 12 GiB laptops, or < 2.5 GiB free
+ *      * Drops to 1 lane on < 6 cores for long/video reels, <= 12 GiB laptops, < 2.5 GiB free,
+ *        or when candidate video(s) needed fast-seek proxy transcode and fell back to proxies=0
  *  - >= 24 GiB RAM:
  *      * 2 lanes for long video reels (hasVideoAssets && totalFrames > 900)
  *      * 3-4 lanes for short reels and 3D/non-video reels (scaled by CPU + free RAM)
@@ -2438,6 +2474,9 @@ export function computeRenderLanes({
   freeMemBytes = os.freemem(),
   hasVideoAssets = false,
   candidateVideoCount = 0,
+  proxiesPrepared = null,
+  proxyNeededCount = 0,
+  unproxiedVideoFallback = false,
   override = null,
   minFramesForMultiLane = MIN_FRAMES_FOR_MULTI_LANE,
 } = {}) {
@@ -2458,13 +2497,20 @@ export function computeRenderLanes({
     : null;
   const hasVideo = Boolean(hasVideoAssets) || (Number(candidateVideoCount) > 0);
   const isLongOrVideoReel = safeFrames > 1800 || (hasVideo && safeFrames > 900);
+  const fellBackToUnproxiedVideo = Boolean(unproxiedVideoFallback) || (
+    Number(candidateVideoCount) > 0
+    && proxiesPrepared !== null
+    && proxiesPrepared !== undefined
+    && Number(proxiesPrepared) === 0
+    && Number(proxyNeededCount) > 0
+  );
 
   if (cpus <= 2 || ramGb <= 12.5) return 1;
   if (freeGb !== null && freeGb < 2.5) return 1;
 
   let lanes = 2;
   if (ramGb <= 18.5) {
-    lanes = (isLongOrVideoReel && (ramGb < 13.5 || cpus < 6)) ? 1 : 2;
+    lanes = (fellBackToUnproxiedVideo || (isLongOrVideoReel && (ramGb < 13.5 || cpus < 6))) ? 1 : 2;
   } else if (ramGb >= 23.5 && cpus >= 10 && (freeGb === null || freeGb >= 8.0)) {
     lanes = 4;
   } else if (cpus >= 8 && (freeGb === null || freeGb >= 4.0)) {
@@ -2551,7 +2597,13 @@ export async function concatLaneVideos({
   return outputPath;
 }
 
-async function setupAndPreloadRenderPage(page, { serverBaseUrl, relHtml, signal = null, pageErrors = null } = {}) {
+export async function setupAndPreloadRenderPage(page, {
+  serverBaseUrl,
+  relHtml,
+  pageGotoTimeoutMs = DEFAULT_PAGE_GOTO_TIMEOUT_MS,
+  signal = null,
+  pageErrors = null,
+} = {}) {
   // Block all non-loopback network egress so Chromium cannot leak local assets or depend on external CDNs
   await page.route('**/*', (route) => {
     const u = route.request().url();
@@ -2563,9 +2615,10 @@ async function setupAndPreloadRenderPage(page, { serverBaseUrl, relHtml, signal 
   if (Array.isArray(pageErrors)) {
     page.on('pageerror', (err) => pageErrors.push(err?.message || String(err)));
   }
+  const gotoTimeoutMs = Math.max(1_000, Number(pageGotoTimeoutMs) || DEFAULT_PAGE_GOTO_TIMEOUT_MS);
   await withFrameTimeout(
-    page.goto(`${serverBaseUrl}/${relHtml}`, { waitUntil: 'load', timeout: 45_000 }),
-    45_000,
+    page.goto(`${serverBaseUrl}/${relHtml}`, { waitUntil: 'load', timeout: gotoTimeoutMs }),
+    gotoTimeoutMs,
     'page.goto',
     { signal },
   );
@@ -2820,7 +2873,7 @@ export async function renderV2Timeline({
     || (runtime?.runtimeDir ? path.join(runtime.runtimeDir, 'node_modules', 'three') : null);
   const styleBlocked = [...(Array.isArray(blockedPaths) ? blockedPaths : [])];
   for (const a of (Array.isArray(downloadedAssets) ? downloadedAssets : [])) {
-    if (a?.localPath && ['template_contact', 'template_poster', 'template_preview'].includes(a.kind)) {
+    if (a?.localPath && ['template_contact', 'template_poster', 'template_preview', 'template_html_graphic'].includes(a.kind)) {
       styleBlocked.push(a.localPath);
     }
   }
@@ -2922,6 +2975,7 @@ export async function renderV2Timeline({
     let activeVideoEncoder = probedEnc.encoder;
 
     let proxyCandidateVideoCount = 0;
+    let proxyNeededCount = 0;
     if (enableFastSeekProxies) {
       const h264Supported = await primaryPage.evaluate(() => {
         try {
@@ -2970,6 +3024,7 @@ export async function renderV2Timeline({
       }
       proxiesPrepared = proxyRes.transcodedCount;
       proxyCandidateVideoCount = Number(proxyRes.candidateVideoCount) || 0;
+      proxyNeededCount = Number(proxyRes.neededTranscodeCount) || 0;
       if (h264Supported && proxyRes.hwEncoderFailed && activeVideoEncoder !== 'libx264') {
         activeVideoEncoder = 'libx264';
       }
@@ -3021,9 +3076,21 @@ export async function renderV2Timeline({
       ...(effectiveFreeMemBytes !== undefined ? { freeMemBytes: effectiveFreeMemBytes } : {}),
       hasVideoAssets,
       candidateVideoCount,
+      proxiesPrepared,
+      proxyNeededCount,
       override: lanes,
     });
     effectiveLanes = pageMeta.hasDeterministicSeek ? requestedLanes : 1;
+    if (
+      effectiveLanes === 1
+      && (lanes === null || lanes === undefined || lanes === '')
+      && candidateVideoCount > 0
+      && proxiesPrepared === 0
+      && proxyNeededCount > 0
+      && (Number(totalMemBytes ?? os.totalmem()) / (1024 ** 3)) <= 18.5
+    ) {
+      log(`Stage 4 lane safety: forcing lanes=1 on <=18.5 GiB RAM after unproxied video fallback (videos=${candidateVideoCount}, proxies=0/${proxyNeededCount}).`);
+    }
 
     // Pick candidate poster frames around 1.5s-2.5s and midpoints (NEVER black frame 0)
     const posterCandidates = new Set([

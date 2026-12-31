@@ -8,6 +8,8 @@ const execFileAsync = promisify(execFileCb);
 export const DEFAULT_MAX_RAM_USAGE_RATIO = 0.80;
 export const DEFAULT_FIRST_RENDER_RAM_RATIO = 0.92;
 export const DEFAULT_CLAIM_RAM_USAGE_RATIO = 0.95;
+export const DEFAULT_ADDITIONAL_CLAIM_MIN_FREE_BYTES = Math.round(2.5 * (1024 ** 3));
+export const DEFAULT_RENDER_ACTIVE_CLAIM_MIN_FREE_BYTES = Math.round(4.0 * (1024 ** 3));
 export const MIN_RAM_PCT = 50;
 export const MAX_RAM_PCT = 98;
 export const MIN_CONCURRENT_RENDERS = 1;
@@ -40,10 +42,11 @@ export function computeMaxConcurrentRenders({
 }
 
 /**
- * Concurrency cap for claimed jobs running lightweight stages (bundle/voice/author/upload):
- *  - >= 12 GB RAM and >= 4 CPU cores -> 3 parallel authoring jobs
- *  - 8-11 GB RAM (or 3 CPU cores with >= 8 GB RAM) -> 2 parallel authoring jobs
- *  - < 8 GB RAM or <= 2 CPU cores -> 1 job
+ * Universal 3-tier concurrency cap for claimed jobs (weak / mid / pro machines):
+ *  - Weak PC (<= 12.5 GiB RAM — e.g. 8 GB / 12 GB laptops — OR <= 4 CPU cores): 1 job at a time
+ *  - Mid-range laptop (> 12.5 GiB and <= 20 GiB RAM — e.g. 16 GB / 18 GB Macs & Windows laptops —
+ *    with >= 5 cores, or > 20 GiB with 5 cores): 2 parallel jobs (1 render + 1 authoring, zero swap thrash)
+ *  - Pro / Workstation (> 20 GiB RAM — e.g. 24 GB / 32 GB / 64 GB+ — and >= 6 CPU cores): 3 parallel jobs
  *  - Optional --max-jobs=N override (clamped to 1..6), always raised to at least minJobs
  *    (e.g., maxConcurrentRenders so --max-renders=N always works intuitively).
  */
@@ -66,9 +69,9 @@ export function computeMaxConcurrentJobs({
   const ramGb = Number(totalMemBytes || 0) / (1024 ** 3);
   const cpus = Number(cpuCount || 0);
   let autoJobs;
-  if (ramGb < 8 || (cpus > 0 && cpus <= 2)) {
+  if (ramGb <= 12.5 || (cpus > 0 && cpus <= 4)) {
     autoJobs = 1;
-  } else if (ramGb >= 12 && (cpus === 0 || cpus >= 4)) {
+  } else if (ramGb > 20 && (cpus === 0 || cpus >= 6)) {
     autoJobs = 3;
   } else {
     autoJobs = 2;
@@ -316,23 +319,38 @@ export function canStartRenderSlot({
 }
 
 /**
- * Lightweight authoring/job claim guard:
+ * Lightweight live RAM-adaptive authoring/job claim guard:
  *  - Allows claiming up to maxConcurrentJobs in parallel for Stage 1-3 (bundle/voice/author).
- *  - Only blocks on extreme OOM pressure (>= 95% by default); strict 92%/80% RAM guarding
- *    is enforced right at the Stage 4 Chromium+FFmpeg render semaphore.
+ *  - Never blocks the 1st job (activeCount === 0) unless extreme OOM ceiling (>= 95% default) trips.
+ *  - For additional concurrent jobs (activeCount >= 1) when live availableBytes is reported:
+ *      * Stage 4 render active (activeRenderCount > 0): requires >= 4.0 GiB available RAM
+ *      * No active render: requires >= 2.5 GiB available RAM
  */
 export function canClaimJobSlot({
   activeCount = 0,
   maxConcurrentJobs = 3,
+  activeRenderCount = 0,
   memoryPressure = null,
   maxRamUsageRatio = DEFAULT_CLAIM_RAM_USAGE_RATIO,
+  minAvailableBytesForAdditional = DEFAULT_ADDITIONAL_CLAIM_MIN_FREE_BYTES,
+  minAvailableBytesDuringRender = DEFAULT_RENDER_ACTIVE_CLAIM_MIN_FREE_BYTES,
 } = {}) {
   const active = Math.max(0, Number(activeCount || 0));
   const cap = Math.max(1, Number(maxConcurrentJobs || 1));
+  const renders = Math.max(0, Number(activeRenderCount || 0));
   const usedRatio = memoryPressure && Number.isFinite(memoryPressure.usedRatio) ? memoryPressure.usedRatio : 0;
   const effectiveMaxRamRatio = Number.isFinite(maxRamUsageRatio)
     ? clampRatio(maxRamUsageRatio)
     : DEFAULT_CLAIM_RAM_USAGE_RATIO;
+  const hasRealAvailableBytes = Boolean(
+    memoryPressure
+    && memoryPressure.source !== 'unknown'
+    && (memoryPressure.totalBytes === undefined || Number(memoryPressure.totalBytes) > 0)
+    && memoryPressure.availableBytes !== null
+    && memoryPressure.availableBytes !== undefined
+    && Number.isFinite(Number(memoryPressure.availableBytes)),
+  );
+  const availableBytes = hasRealAvailableBytes ? Math.max(0, Number(memoryPressure.availableBytes)) : null;
 
   if (active >= cap) {
     return {
@@ -340,8 +358,11 @@ export function canClaimJobSlot({
       reason: 'concurrency_cap',
       activeCount: active,
       maxConcurrentJobs: cap,
+      activeRenderCount: renders,
       usedRatio,
       maxRamUsageRatio: effectiveMaxRamRatio,
+      availableBytes,
+      requiredAvailableBytes: null,
     };
   }
 
@@ -351,9 +372,31 @@ export function canClaimJobSlot({
       reason: 'ram_ceiling',
       activeCount: active,
       maxConcurrentJobs: cap,
+      activeRenderCount: renders,
       usedRatio,
       maxRamUsageRatio: effectiveMaxRamRatio,
+      availableBytes,
+      requiredAvailableBytes: null,
     };
+  }
+
+  if (active >= 1 && availableBytes !== null) {
+    const rawThreshold = renders > 0 ? Number(minAvailableBytesDuringRender) : Number(minAvailableBytesForAdditional);
+    const defaultThreshold = renders > 0 ? DEFAULT_RENDER_ACTIVE_CLAIM_MIN_FREE_BYTES : DEFAULT_ADDITIONAL_CLAIM_MIN_FREE_BYTES;
+    const minFreeBytes = Number.isFinite(rawThreshold) ? Math.max(0, rawThreshold) : defaultThreshold;
+    if (availableBytes < minFreeBytes) {
+      return {
+        allowed: false,
+        reason: renders > 0 ? 'render_ram_pressure' : 'low_available_ram',
+        activeCount: active,
+        maxConcurrentJobs: cap,
+        activeRenderCount: renders,
+        usedRatio,
+        maxRamUsageRatio: effectiveMaxRamRatio,
+        availableBytes,
+        requiredAvailableBytes: minFreeBytes,
+      };
+    }
   }
 
   return {
@@ -361,8 +404,11 @@ export function canClaimJobSlot({
     reason: null,
     activeCount: active,
     maxConcurrentJobs: cap,
+    activeRenderCount: renders,
     usedRatio,
     maxRamUsageRatio: effectiveMaxRamRatio,
+    availableBytes,
+    requiredAvailableBytes: null,
   };
 }
 

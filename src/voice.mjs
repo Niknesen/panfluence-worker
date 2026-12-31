@@ -1450,12 +1450,16 @@ export async function synthesizeWithEdgeTts({
 /**
  * Edit Mode: extracts the user's own recorded audio track via local ffmpeg (ZERO TTS call needed).
  */
+export const MIN_EDIT_MODE_AUDIO_BYTES = 45;
+export const MIN_EDIT_MODE_DURATION_S = 0.2;
+
 export async function extractEditModeAudio({
   sourcePath,
   outPath,
   ffmpegPath,
   platform = process.platform,
   signal = null,
+  probeMediaFn = probeMedia,
 }) {
   if (signal?.aborted) {
     throw new WorkerInterruptedError('Edit mode audio extraction aborted by worker shutdown');
@@ -1466,15 +1470,19 @@ export async function extractEditModeAudio({
   if (!ffmpegPath) {
     throw new Error('Edit mode audio extraction requires local ffmpeg');
   }
+  let sourceDurationS = 0;
   try {
-    const probed = await probeMedia(sourcePath, { ffmpegPath, platform, signal });
-    if (!probed.hasAudio) {
+    const probed = await probeMediaFn(sourcePath, { ffmpegPath, platform, signal });
+    if (probed && Number.isFinite(probed.durationS) && probed.durationS > MIN_EDIT_MODE_DURATION_S) {
+      sourceDurationS = probed.durationS;
+    }
+    if (probed && !probed.hasAudio && sourceDurationS > MIN_EDIT_MODE_DURATION_S) {
       return {
         engine: 'edit_mode_silent',
         voiceId: 'none',
         language: 'source',
         audioPath: null,
-        durationS: probed.durationS || 0,
+        durationS: sourceDurationS,
       };
     }
   } catch (err) {
@@ -1487,11 +1495,26 @@ export async function extractEditModeAudio({
     ['-y', '-i', sourcePath, '-vn', '-ac', '1', '-ar', '48000', '-c:a', 'pcm_s16le', outPath],
     { platform, signal },
   );
+  const outBytes = existsSync(outPath) ? statSync(outPath).size : 0;
+  if (outBytes <= 44) {
+    try { rmSync(outPath, { force: true }); } catch {}
+    throw new Error(`Edit Mode audio extraction produced empty or missing WAV (${outBytes} bytes)`);
+  }
+  let extractedDurationS = sourceDurationS;
+  try {
+    const outProbed = await probeMediaFn(outPath, { ffmpegPath, platform, signal });
+    if (outProbed && Number.isFinite(outProbed.durationS) && outProbed.durationS > MIN_EDIT_MODE_DURATION_S) {
+      extractedDurationS = outProbed.durationS;
+    }
+  } catch (err) {
+    if (isInterruptError(err, signal)) throw err;
+  }
   return {
     engine: 'edit_mode',
     voiceId: 'recorded_audio',
     language: 'source',
     audioPath: outPath,
+    ...(extractedDurationS > MIN_EDIT_MODE_DURATION_S ? { durationS: extractedDurationS } : {}),
   };
 }
 
@@ -1537,6 +1560,7 @@ export async function prepareVoiceTrack({
   kokoroFn = synthesizeWithKokoro,
   edgeTtsFn = synthesizeWithEdgeTts,
   extractAudioFn = extractEditModeAudio,
+  probeMediaFn = probeMedia,
   log = () => {},
 } = {}) {
   const scriptText = String(brief.script_text || '').trim();
@@ -1639,13 +1663,82 @@ export async function prepareVoiceTrack({
 
   if (choice.engine === 'edit_mode') {
     log('Voice: Edit Mode — using recorded source audio via local ffmpeg (zero TTS).');
-    return await extractAudioFn({
-      sourcePath: sourceAudioPath,
-      outPath: outWav,
-      ffmpegPath: runtime.ffmpegPath,
-      platform,
-      signal,
-    });
+    const probeDurationIfPossible = async (targetPath) => {
+      if (!targetPath || !existsSync(targetPath) || !runtime?.ffmpegPath) return null;
+      try {
+        const p = await probeMediaFn(targetPath, { ffmpegPath: runtime.ffmpegPath, platform, signal });
+        return (p && Number.isFinite(p.durationS) && p.durationS > MIN_EDIT_MODE_DURATION_S) ? p.durationS : 0;
+      } catch (err) {
+        if (isInterruptError(err, signal)) throw err;
+        return 0;
+      }
+    };
+
+    let lastFailure = 'unknown error';
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (signal?.aborted) {
+        throw new WorkerInterruptedError('Edit mode audio extraction aborted by worker shutdown');
+      }
+      try {
+        const res = await extractAudioFn({
+          sourcePath: sourceAudioPath,
+          outPath: outWav,
+          ffmpegPath: runtime.ffmpegPath,
+          platform,
+          signal,
+        });
+        if (res?.engine === 'edit_mode_silent') {
+          let dur = Number(res.durationS) || 0;
+          if (!(dur > MIN_EDIT_MODE_DURATION_S)) {
+            const probedSrc = await probeDurationIfPossible(sourceAudioPath);
+            if (probedSrc && probedSrc > MIN_EDIT_MODE_DURATION_S) dur = probedSrc;
+          }
+          if (dur > MIN_EDIT_MODE_DURATION_S) {
+            return { ...res, durationS: dur };
+          }
+          lastFailure = `silent source video duration is invalid (${dur}s <= ${MIN_EDIT_MODE_DURATION_S}s)`;
+        } else {
+          const audioPath = res?.audioPath || null;
+          const bytes = audioPath && existsSync(audioPath) ? statSync(audioPath).size : 0;
+          if (bytes > 44) {
+            let dur = Number(res?.durationS) || 0;
+            if (!(dur > MIN_EDIT_MODE_DURATION_S) && runtime?.ffmpegPath) {
+              const probedAudio = await probeDurationIfPossible(audioPath);
+              if (probedAudio && probedAudio > MIN_EDIT_MODE_DURATION_S) {
+                dur = probedAudio;
+              } else {
+                const probedSrc = await probeDurationIfPossible(sourceAudioPath);
+                if (probedSrc && probedSrc > MIN_EDIT_MODE_DURATION_S) dur = probedSrc;
+              }
+            }
+            const durationOk = dur > MIN_EDIT_MODE_DURATION_S
+              || (!runtime?.ffmpegPath && res?.durationS === undefined);
+            if (durationOk) {
+              return {
+                ...res,
+                ...(dur > MIN_EDIT_MODE_DURATION_S ? { durationS: dur } : {}),
+              };
+            }
+            lastFailure = `probed audio/source duration is invalid (${dur}s <= ${MIN_EDIT_MODE_DURATION_S}s)`;
+          } else {
+            lastFailure = `extracted audio missing or empty (${bytes} bytes <= 44)`;
+          }
+          if (audioPath === outWav && existsSync(outWav)) {
+            try { rmSync(outWav, { force: true }); } catch {}
+          }
+        }
+      } catch (err) {
+        if (isInterruptError(err, signal)) throw err;
+        lastFailure = err?.message || String(err);
+        if (existsSync(outWav)) {
+          try { rmSync(outWav, { force: true }); } catch {}
+        }
+      }
+      if (attempt === 0) {
+        log(`Voice: Edit Mode audio/duration validation failed (${lastFailure}); retrying once...`);
+      }
+    }
+    throw new Error(`Edit Mode audio/duration check failed for ${path.basename(sourceAudioPath || 'source')}: ${lastFailure}`);
   }
 
   if (!scriptText) {

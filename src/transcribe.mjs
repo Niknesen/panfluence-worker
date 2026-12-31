@@ -1096,6 +1096,7 @@ export async function buildWordsManifest({
   signal = null,
   tryWhisperFn = tryLocalWhisper,
   tryOnnxWhisperFn = tryLocalOnnxWhisper,
+  probeMediaFn = probeMedia,
   log = () => {},
 } = {}) {
   if (signal?.aborted) {
@@ -1106,19 +1107,24 @@ export async function buildWordsManifest({
 
   let durationS = fallbackDurationS;
   let probedDurationS = null;
-  const probeTarget = (audioPath && existsSync(audioPath))
-    ? audioPath
-    : ((sourceVideoPath && existsSync(sourceVideoPath)) ? sourceVideoPath : null);
-  if (probeTarget && ffmpegPath) {
-    try {
-      const probed = await probeMedia(probeTarget, { ffmpegPath, platform, signal });
-      if (probed.durationS > 0.2) {
-        durationS = probed.durationS;
-        probedDurationS = round3(probed.durationS);
+  const probeTargets = [];
+  if (audioPath && existsSync(audioPath)) probeTargets.push(audioPath);
+  if (sourceVideoPath && existsSync(sourceVideoPath) && sourceVideoPath !== audioPath) {
+    probeTargets.push(sourceVideoPath);
+  }
+  if (ffmpegPath && probeTargets.length > 0) {
+    for (const probeTarget of probeTargets) {
+      try {
+        const probed = await probeMediaFn(probeTarget, { ffmpegPath, platform, signal });
+        if (probed && Number.isFinite(probed.durationS) && probed.durationS > 0.2) {
+          durationS = probed.durationS;
+          probedDurationS = round3(probed.durationS);
+          break;
+        }
+      } catch (err) {
+        if (isInterruptErr(err, signal)) throw err;
+        log(`Media duration probe warning (${path.basename(probeTarget)}): ${err?.message || String(err)}`);
       }
-    } catch (err) {
-      if (isInterruptErr(err, signal)) throw err;
-      log(`Media duration probe warning: ${err?.message || String(err)}`);
     }
   }
   durationS = Math.max(1.0, round3(durationS));
@@ -1227,6 +1233,7 @@ export async function buildWordsManifest({
   const manifest = {
     version: 1,
     duration_s: durationS,
+    duration_probed: probedDurationS !== null,
     fps,
     total_frames: totalFrames,
     method: aligned.method,

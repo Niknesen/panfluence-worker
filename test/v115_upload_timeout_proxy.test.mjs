@@ -51,8 +51,8 @@ function makeTestVideo(outPath, { width = 320, height = 180, durationS = 1.0, fp
 describe('F628 v1.1.5: Bounded GCS Upload Timeout + Dynamic Long-4K Proxy Budget + VideoToolbox RateControl Probe', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.5', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.10');
-    assert.equal(WORKER_VERSION, '1.1.10');
+    assert.equal(pkg.version, '1.1.11');
+    assert.equal(WORKER_VERSION, '1.1.11');
   });
 
   it('computeUploadTimeoutMs scales gently with file size within [120s, 600s]', () => {
@@ -320,17 +320,17 @@ describe('F628 v1.1.5: Bounded GCS Upload Timeout + Dynamic Long-4K Proxy Budget
     }
   });
 
-  it('computeProxyTimeoutMs scales dynamically with source duration (30s -> 45s, 300s -> 225s, capped at 240s)', () => {
-    assert.equal(DEFAULT_PROXY_TIMEOUT_MS, 45_000);
-    assert.equal(MAX_PROXY_TIMEOUT_MS, 240_000);
-    assert.equal(computeProxyTimeoutMs(0), 45_000);
-    assert.equal(computeProxyTimeoutMs(null), 45_000);
-    assert.equal(computeProxyTimeoutMs(30), 45_000);
-    assert.equal(computeProxyTimeoutMs(60), 45_000);
-    assert.equal(computeProxyTimeoutMs(100), 75_000);
-    assert.equal(computeProxyTimeoutMs(300), 225_000);
-    assert.equal(computeProxyTimeoutMs(302.761), 227_071);
-    assert.equal(computeProxyTimeoutMs(600), 240_000);
+  it('computeProxyTimeoutMs scales dynamically with source duration (30s -> 120s, 111.6s -> 167.4s, 300s -> 420s cap)', () => {
+    assert.equal(DEFAULT_PROXY_TIMEOUT_MS, 120_000);
+    assert.equal(MAX_PROXY_TIMEOUT_MS, 420_000);
+    assert.equal(computeProxyTimeoutMs(0), 120_000);
+    assert.equal(computeProxyTimeoutMs(null), 120_000);
+    assert.equal(computeProxyTimeoutMs(30), 120_000);
+    assert.equal(computeProxyTimeoutMs(60), 120_000);
+    assert.equal(computeProxyTimeoutMs(100), 150_000);
+    assert.equal(computeProxyTimeoutMs(111.6), 167_400);
+    assert.equal(computeProxyTimeoutMs(300), 420_000);
+    assert.equal(computeProxyTimeoutMs(600), 420_000);
   });
 
   it('extractReferencedVideos & dedupeProxyVideoCandidates never transcode BOTH IMG_3345.mov and IMG_3345_proxy.mp4', async () => {
