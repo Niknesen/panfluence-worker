@@ -88,6 +88,8 @@ export const MAX_HW_PROXY_TIMEOUT_MS = 300_000;
 export const DEFAULT_HW_PROXY_MS_PER_SECOND = 900;
 export const DEFAULT_PROXY_TOTAL_BUDGET_MS = 240_000;
 export const MAX_PROXY_TOTAL_BUDGET_MS = 480_000;
+export const MAX_SINGLE_CLIP_PROXY_MS = 240_000;
+export const MIN_PROXY_RESERVE_PER_CLIP_MS = 30_000;
 export const DEFAULT_PROXY_CONCURRENCY = 2;
 export const DEFAULT_HW_PROBE_TIMEOUT_MS = 10_000;
 export const MIN_FRAMES_FOR_MULTI_LANE = 120;
@@ -141,6 +143,71 @@ export function computeProxyTotalBudgetMs(durationsS = [], {
     maxClipCombinedMs = Math.max(maxClipCombinedMs, swMs + hwMs);
   }
   return Math.min(MAX_PROXY_TOTAL_BUDGET_MS, Math.max(DEFAULT_PROXY_TOTAL_BUDGET_MS, maxClipCombinedMs + 30_000));
+}
+
+/**
+ * Order proxy candidates shortest duration first so short B-roll clips (<=45s)
+ * always proxy first in ~1-4s each before any 3-5 min raw take runs.
+ * Unknown/non-positive durations sort after known durations, with a deterministic
+ * path tie-breaker.
+ */
+export function sortProxyCandidatesShortestFirst(items = []) {
+  if (!Array.isArray(items) || items.length <= 1) return Array.isArray(items) ? [...items] : [];
+  const normDur = (item) => {
+    const d = Number(item?.probe?.durationS ?? item?.durationS);
+    return Number.isFinite(d) && d > 0 ? d : Number.POSITIVE_INFINITY;
+  };
+  const normRel = (item) => String(item?.cand?.rel || item?.cand?.real || item?.rel || '');
+  return [...items].sort((a, b) => {
+    const da = normDur(a);
+    const db = normDur(b);
+    if (da !== db) return da - db;
+    return normRel(a).localeCompare(normRel(b));
+  });
+}
+
+/**
+ * Cap a single clip's combined HW + SW proxy wall-clock time so one 3-5 min raw take
+ * can never burn the entire 480s proxy budget and starve remaining queued clips.
+ */
+export function computePerClipProxyCapMs({
+  remainingBudgetMs,
+  remainingClipsCount = 1,
+  clipHwTimeoutMs = DEFAULT_HW_PROXY_TIMEOUT_MS,
+  clipSwTimeoutMs = DEFAULT_PROXY_TIMEOUT_MS,
+  usesHwPath = true,
+  maxSingleClipMs = MAX_SINGLE_CLIP_PROXY_MS,
+  reservePerClipMs = MIN_PROXY_RESERVE_PER_CLIP_MS,
+} = {}) {
+  const budget = Math.max(0, Math.floor(Number(remainingBudgetMs) || 0));
+  const count = Math.max(1, Math.floor(Number(remainingClipsCount) || 1));
+  const hwReq = Math.max(1_000, Math.floor(Number(clipHwTimeoutMs) || DEFAULT_HW_PROXY_TIMEOUT_MS));
+  const swReq = Math.max(1_000, Math.floor(Number(clipSwTimeoutMs) || DEFAULT_PROXY_TIMEOUT_MS));
+  const hardCap = Math.max(1_000, Math.floor(Number(maxSingleClipMs) || MAX_SINGLE_CLIP_PROXY_MS));
+  const perReserve = Math.max(0, Math.floor(Number(reservePerClipMs) || MIN_PROXY_RESERVE_PER_CLIP_MS));
+
+  if (budget <= 1_000) {
+    return { combinedCapMs: budget, hwCapMs: budget, swCapMs: budget, reservedForOthersMs: 0 };
+  }
+
+  const otherClips = count - 1;
+  let reservedForOthersMs = 0;
+  let combinedCapMs = budget;
+  if (otherClips > 0) {
+    const fairPerClip = Math.floor(budget / count);
+    const effReservePerClip = Math.min(perReserve, fairPerClip);
+    reservedForOthersMs = Math.min(Math.floor(budget * 0.5), otherClips * effReservePerClip);
+    const afterReserve = Math.max(1_000, budget - reservedForOthersMs);
+    combinedCapMs = Math.max(1_000, Math.min(hardCap, afterReserve));
+  }
+
+  const hwCapMs = usesHwPath
+    ? (hwReq + swReq > combinedCapMs
+        ? Math.min(hwReq, Math.max(1_000, Math.floor(combinedCapMs * 0.45)))
+        : Math.min(hwReq, combinedCapMs))
+    : 0;
+  const swCapMs = Math.min(swReq, combinedCapMs);
+  return { combinedCapMs, hwCapMs, swCapMs, reservedForOthersMs };
 }
 
 const _hwEncoderCache = new Map();
@@ -1566,6 +1633,10 @@ export async function prepareFastSeekVideoProxies({
   if (toTranscode.length === 0) {
     return { proxyDir, proxyRoot: null, proxyMap, transcodedCount: 0, skippedCount, candidateVideoCount, neededTranscodeCount: 0, videoEncoder: videoEncoder || 'libx264', hwEncoderFailed: false };
   }
+  // Proxy shortest clips first (short B-roll <=45s completes in ~1-4s each before long raw takes run).
+  const orderedToTranscode = sortProxyCandidatesShortestFirst(toTranscode);
+  toTranscode.length = 0;
+  toTranscode.push(...orderedToTranscode);
 
   let activeHwEncoder = 'libx264';
   const KNOWN_HW_ENCODERS = new Set(['h264_videotoolbox', 'h264_nvenc', 'h264_amf', 'h264_qsv']);
@@ -1624,6 +1695,7 @@ export async function prepareFastSeekVideoProxies({
       nextIdx += 1;
 
       const { cand, probe, decision } = toTranscode[idx];
+      const remainingClipsCount = toTranscode.length - idx;
       const remainingBudgetMs = prepDeadline - Date.now();
       if (remainingBudgetMs <= 1_000) {
         log(`Fast-seek proxy total budget reached; using original for ${cand.rel}`);
@@ -1650,8 +1722,18 @@ export async function prepareFastSeekVideoProxies({
         const clipHwTimeoutMs = explicitHwTimeoutMs ?? computeProxyTimeoutMs(probe?.durationS, { hardware: true });
 
         const skipVtForAllIntra = (effectiveGop === 1 && activeHwEncoder === 'h264_videotoolbox');
-        if (targetCodec === 'h264' && !hwEncoderFailed && activeHwEncoder !== 'libx264' && !skipVtForAllIntra) {
-          const hwCapMs = Math.min(clipHwTimeoutMs, Math.max(1_000, prepDeadline - Date.now()));
+        const clipUsesHw = targetCodec === 'h264' && !hwEncoderFailed && activeHwEncoder !== 'libx264' && !skipVtForAllIntra;
+        const clipCap = computePerClipProxyCapMs({
+          remainingBudgetMs,
+          remainingClipsCount,
+          clipHwTimeoutMs,
+          clipSwTimeoutMs,
+          usesHwPath: clipUsesHw,
+        });
+        const clipDeadline = Math.min(prepDeadline, Date.now() + clipCap.combinedCapMs);
+
+        if (clipUsesHw) {
+          const hwCapMs = Math.min(clipCap.hwCapMs, Math.max(1_000, clipDeadline - Date.now()));
           try {
             const hwArgs = buildFastSeekProxyArgs({
               inputPath: cand.real,
@@ -1681,9 +1763,9 @@ export async function prepareFastSeekVideoProxies({
         }
 
         if (!encoded) {
-          const swRemainingMs = prepDeadline - Date.now();
+          const swRemainingMs = clipDeadline - Date.now();
           if (swRemainingMs <= 1_000) {
-            log(`Fast-seek proxy total budget exhausted before libx264 fallback; using original for ${cand.rel}`);
+            log(`Fast-seek proxy budget exhausted before libx264 fallback; using original for ${cand.rel}`);
             skippedCount += 1;
             continue;
           }

@@ -54,8 +54,8 @@ function findFfmpeg() {
 describe('F638 v1.1.11: Proxy timeout realism, 120s page.goto watchdog, unproxied lane safety, universal 3-tier & live RAM-adaptive concurrency', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.11', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.14');
-    assert.equal(WORKER_VERSION, '1.1.14');
+    assert.equal(pkg.version, '1.1.15');
+    assert.equal(WORKER_VERSION, '1.1.15');
   });
 
   it('Fix 1: computeProxyTimeoutMs and computeProxyTotalBudgetMs give realistic HW/SW/total budgets for 30s, 111.6s, and 300s clips', () => {

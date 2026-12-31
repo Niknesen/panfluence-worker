@@ -134,8 +134,8 @@ export const chromium = {
 describe('F625 v1.1.4: Universal GPU + HW Encoders + Multi-Lane Capture + Proxy/Seek Fixes + Autopilot Hooks', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.4', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.14');
-    assert.equal(WORKER_VERSION, '1.1.14');
+    assert.equal(pkg.version, '1.1.15');
+    assert.equal(WORKER_VERSION, '1.1.15');
   });
 
   it('buildChromiumLaunchArgs, buildChromiumLaunchOptions, and launchRenderBrowser enable native Metal/D3D11 GPU with automatic software fallback', async () => {
