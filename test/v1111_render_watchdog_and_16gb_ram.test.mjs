@@ -54,8 +54,8 @@ function findFfmpeg() {
 describe('F638 v1.1.11: Proxy timeout realism, 120s page.goto watchdog, unproxied lane safety, universal 3-tier & live RAM-adaptive concurrency', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.11', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.12');
-    assert.equal(WORKER_VERSION, '1.1.12');
+    assert.equal(pkg.version, '1.1.13');
+    assert.equal(WORKER_VERSION, '1.1.13');
   });
 
   it('Fix 1: computeProxyTimeoutMs and computeProxyTotalBudgetMs give realistic HW/SW/total budgets for 30s, 111.6s, and 300s clips', () => {
@@ -733,7 +733,7 @@ describe('F638 v1.1.11: Proxy timeout realism, 120s page.goto watchdog, unproxie
     }
   });
 
-  it('Fix 6: auto-extracts 3x3 _style_ref/reference_contact.jpg from template_preview.mp4 when missing and surfaces template.instructions + html_graphics + bundled fonts in Director prompt', async (t) => {
+  it('Fix 6: skips 3x3 _style_ref/reference_contact.jpg when template_preview.mp4 is present (Cloud V2 parity) and surfaces template.instructions + html_graphics + bundled fonts in Director prompt', async (t) => {
     const ffmpegPath = findFfmpeg();
     if (!ffmpegPath) {
       t.skip('ffmpeg not available');
@@ -780,22 +780,21 @@ describe('F638 v1.1.11: Proxy timeout realism, 120s page.goto watchdog, unproxie
 
       assert.equal(staged.stagedAssets.reference_contact, null);
 
-      const t0 = Date.now();
       const relRef = await ensureTemplateReferenceContactSheet({
         staged,
         workDir,
         ffmpegPath,
       });
-      const elapsedMs = Date.now() - t0;
 
-      assert.equal(relRef, '_style_ref/reference_contact.jpg');
-      assert.equal(staged.stagedAssets.reference_contact, '_style_ref/reference_contact.jpg');
-      assert.ok(elapsedMs < 10_000, `Expected fast 3x3 contact sheet extraction <10s, took ${elapsedMs}ms`);
-      assert.equal(existsSync(path.join(workDir, '_style_ref', 'reference_contact.jpg')), true);
+      // v1.1.13 Cloud V2 parity: when reference.mp4 exists on disk, do NOT generate 9-frame reference_contact.jpg
+      assert.equal(relRef, null);
+      assert.equal(staged.stagedAssets.reference_contact, null);
+      assert.equal(existsSync(path.join(workDir, '_style_ref', 'reference.mp4')), true);
+      assert.equal(existsSync(path.join(workDir, '_style_ref', 'reference_contact.jpg')), false);
       assert.equal(existsSync(path.join(workDir, 'assets', 'reference_contact.jpg')), false);
 
       const briefDoc = JSON.parse(readFileSync(path.join(workDir, 'brief.json'), 'utf8'));
-      assert.equal(briefDoc.assets.reference_contact, '_style_ref/reference_contact.jpg');
+      assert.equal(Object.prototype.hasOwnProperty.call(briefDoc.assets, 'reference_contact'), false);
 
       const prompt = buildV2DirectorPrompt({
         bundle: { ...bundle, brief: { ...bundle.brief, notes: 'Keep frame 1 stark and warm' } },

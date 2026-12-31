@@ -555,7 +555,7 @@ describe('v1.1.12 F640 anti-stutter, Cloud V2 parity, and full IP protection', (
     assert.match(licenseTxt, /PROPRIETARY/i);
 
     const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.1.12');
+    assert.equal(pkg.version, '1.1.13');
     assert.equal(pkg.license, 'UNLICENSED');
     assert.equal(pkg.scripts['build:dist'], 'node scripts/build-dist.mjs');
 
@@ -573,7 +573,7 @@ describe('v1.1.12 F640 anti-stutter, Cloud V2 parity, and full IP protection', (
     if (existsSync(distCli)) {
       const verRun = spawnSync(process.execPath, [distCli, '--version'], { input: '', encoding: 'utf8', timeout: 5000 });
       assert.equal(verRun.status, 0, `dist/cli.mjs --version failed: ${verRun.stderr}`);
-      assert.equal(verRun.stdout.trim(), '1.1.12');
+      assert.equal(verRun.stdout.trim(), '1.1.13');
       assert.equal(verRun.stdout.includes('__PF_WHISPER_ERROR__'), false);
     }
     if (existsSync(distVoice)) {

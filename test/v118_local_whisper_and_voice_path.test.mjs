@@ -199,8 +199,8 @@ export const chromium = {
 describe('F631 v1.1.8: Built-In Local ONNX Whisper ASR + Edited Voice Cut Support', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.8', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.12');
-    assert.equal(WORKER_VERSION, '1.1.12');
+    assert.equal(pkg.version, '1.1.13');
+    assert.equal(WORKER_VERSION, '1.1.13');
     assert.equal(existsSync(DEFAULT_WHISPER_WORKER_SCRIPT), true);
   });
 

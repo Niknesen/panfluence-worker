@@ -4,7 +4,6 @@ import { copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSy
 import path from 'node:path';
 import { atomicWriteFile } from './checkpoint.mjs';
 import { abortErrorFromSignal, isPathInsideRoot, safeJobPath, WorkerInterruptedError } from './platform.mjs';
-import { extractSourceContactSheet } from './transcribe.mjs';
 import {
   assertNoStyleRefLeak,
   buildCutoutHelperScript,
@@ -60,7 +59,7 @@ export function buildPreviewHelperScript({
   const threeDirJson = JSON.stringify(threeVendorDir ? path.resolve(threeVendorDir) : '');
   const blockedPathsJson = JSON.stringify((Array.isArray(blockedPaths) ? blockedPaths : []).filter(Boolean).map((p) => path.resolve(p)));
   return `#!/usr/bin/env node
-import { createReadStream, existsSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs';
+import { copyFileSync, createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import http from 'node:http';
 import path from 'node:path';
@@ -189,9 +188,188 @@ try {
   }
 } catch {}
 
+const MAX_PREVIEW_FRAMES = 240;
+const FRAMES_PER_SHEET = 16;
+
+function readOptValue(argv, idx, flagName) {
+  const arg = argv[idx];
+  if (arg.startsWith(flagName + '=')) {
+    return { value: arg.slice(flagName.length + 1), nextIdx: idx };
+  }
+  if (arg === flagName) {
+    const next = argv[idx + 1];
+    if (next === undefined || next.startsWith('--')) {
+      console.error(\`ERROR: \${flagName} requires a value\`);
+      process.exit(1);
+    }
+    return { value: next, nextIdx: idx + 1 };
+  }
+  return null;
+}
+
+let hasAt = false;
+const rawAtValues = [];
+let fpsOpt = null;
+let fromOpt = null;
+let toOpt = null;
+
+for (let ai = 2; ai < process.argv.length; ai += 1) {
+  const atOpt = readOptValue(process.argv, ai, '--at');
+  if (atOpt) {
+    hasAt = true;
+    rawAtValues.push(atOpt.value);
+    ai = atOpt.nextIdx;
+    continue;
+  }
+  const fOpt = readOptValue(process.argv, ai, '--fps');
+  if (fOpt) {
+    const rawFps = String(fOpt.value).trim();
+    const parsed = rawFps ? Number(rawFps) : NaN;
+    if (!Number.isFinite(parsed) || parsed <= 0 || parsed > 1000) {
+      console.error(\`ERROR: invalid --fps value "\${fOpt.value}" (must be > 0 and <= 1000)\`);
+      process.exit(1);
+    }
+    fpsOpt = parsed;
+    ai = fOpt.nextIdx;
+    continue;
+  }
+  const frOpt = readOptValue(process.argv, ai, '--from');
+  if (frOpt) {
+    const rawFrom = String(frOpt.value).trim();
+    const parsed = rawFrom ? Number(rawFrom) : NaN;
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      console.error(\`ERROR: invalid --from value "\${frOpt.value}" (must be a non-negative number)\`);
+      process.exit(1);
+    }
+    fromOpt = parsed;
+    ai = frOpt.nextIdx;
+    continue;
+  }
+  const tOpt = readOptValue(process.argv, ai, '--to');
+  if (tOpt) {
+    const rawTo = String(tOpt.value).trim();
+    const parsed = rawTo ? Number(rawTo) : NaN;
+    if (!Number.isFinite(parsed) || parsed < 0) {
+      console.error(\`ERROR: invalid --to value "\${tOpt.value}" (must be a non-negative number)\`);
+      process.exit(1);
+    }
+    toOpt = parsed;
+    ai = tOpt.nextIdx;
+    continue;
+  }
+  console.error(\`ERROR: unknown argument "\${process.argv[ai]}" (supported: --at <t1,t2,...>, --fps <n>, --from <s>, --to <s>)\`);
+  process.exit(1);
+}
+
+if (fromOpt !== null && toOpt !== null && fromOpt > toOpt) {
+  console.error(\`ERROR: --from (\${fromOpt}) must be <= --to (\${toOpt})\`);
+  process.exit(1);
+}
+
+const customTimes = [];
+if (hasAt) {
+  for (const rawList of rawAtValues) {
+    for (const tok of String(rawList).split(',')) {
+      const s = tok.trim();
+      if (!s) continue;
+      const n = Number(s);
+      if (!Number.isFinite(n) || n < 0) {
+        console.error(\`ERROR: invalid --at timestamp "\${s}" (must be a non-negative number)\`);
+        process.exit(1);
+      }
+      customTimes.push(n);
+    }
+  }
+  if (customTimes.length === 0) {
+    console.error('ERROR: --at requires at least one valid non-negative timestamp');
+    process.exit(1);
+  }
+}
+
+const warnings = [];
+let truncated = false;
+let requestedCount = 0;
+let rawTimes = [];
+
+if (hasAt) {
+  if (fpsOpt !== null || fromOpt !== null || toOpt !== null) {
+    warnings.push('Both --at and --fps/--from/--to were provided; using explicit --at timestamps.');
+  }
+  requestedCount = customTimes.length;
+  if (customTimes.length > MAX_PREVIEW_FRAMES) {
+    truncated = true;
+    rawTimes = customTimes.slice(0, MAX_PREVIEW_FRAMES);
+    const msg = \`Requested \${requestedCount} frames via --at; capped at safety ceiling \${MAX_PREVIEW_FRAMES} frames to prevent OOM.\`;
+    warnings.push(msg);
+    console.error(\`WARNING: \${msg}\`);
+  } else {
+    rawTimes = customTimes;
+  }
+} else if (fpsOpt !== null) {
+  const fromS = Math.max(0, Math.min(durationS, fromOpt !== null ? fromOpt : 0));
+  const toS = Math.max(fromS, Math.min(durationS, toOpt !== null ? toOpt : durationS));
+  const spanS = Math.max(0, toS - fromS);
+  const totalPossible = Math.floor(spanS * fpsOpt + 1e-6) + 1;
+  requestedCount = totalPossible;
+  const count = Math.min(totalPossible, MAX_PREVIEW_FRAMES);
+  if (totalPossible > MAX_PREVIEW_FRAMES) {
+    truncated = true;
+    const msg = \`Requested \${requestedCount} frames at \${fpsOpt} fps (\${fromS}s..\${toS}s); capped at safety ceiling \${MAX_PREVIEW_FRAMES} frames. Use --from/--to or lower --fps to inspect a specific window.\`;
+    warnings.push(msg);
+    console.error(\`WARNING: \${msg}\`);
+  }
+  for (let k = 0; k < count; k += 1) {
+    rawTimes.push(Math.min(toS, fromS + k / fpsOpt));
+  }
+} else if (fromOpt !== null || toOpt !== null) {
+  const fromS = Math.max(0, Math.min(durationS, fromOpt !== null ? fromOpt : 0));
+  const toS = Math.max(fromS, Math.min(durationS, toOpt !== null ? toOpt : durationS));
+  if (toS - fromS < 1e-6) {
+    rawTimes = [fromS];
+  } else {
+    const steps = 6;
+    for (let k = 0; k < steps; k += 1) {
+      rawTimes.push(fromS + ((toS - fromS) * k) / (steps - 1));
+    }
+  }
+  requestedCount = rawTimes.length;
+} else {
+  rawTimes = [
+    Math.min(0.5, durationS * 0.1),
+    durationS * 0.2,
+    durationS * 0.4,
+    durationS * 0.6,
+    durationS * 0.8,
+    Math.max(0, durationS * 0.95),
+  ];
+  requestedCount = rawTimes.length;
+}
+
+const times = rawTimes.map((t) => Math.round(Math.max(0, Math.min(durationS, t)) * 1000) / 1000);
+
 const htmlPath = path.join(WORK_REAL, 'index.html');
 if (!existsSync(htmlPath)) {
   console.error('ERROR: index.html not found in workspace');
+  process.exit(1);
+}
+
+const previewDirCandidate = path.join(WORK_REAL, 'preview');
+try {
+  const pst = lstatSync(previewDirCandidate);
+  if (pst.isSymbolicLink() || !pst.isDirectory()) {
+    console.error('ERROR: preview path must be a real directory inside workspace (not a symlink)');
+    process.exit(1);
+  }
+} catch (err) {
+  if (err?.code !== 'ENOENT') {
+    console.error(\`ERROR: unable to inspect preview directory: \${err?.message || String(err)}\`);
+    process.exit(1);
+  }
+}
+mkdirSync(previewDirCandidate, { recursive: true });
+const previewDir = realpathSync(previewDirCandidate);
+if (!isInsideRoot(previewDir, WORK_REAL)) {
+  console.error('ERROR: preview directory resolves outside workspace');
   process.exit(1);
 }
 
@@ -352,8 +530,6 @@ const browser = await chromium.launch({
   args: launchArgs,
 });
 
-const previewDir = path.join(WORK_REAL, 'preview');
-mkdirSync(previewDir, { recursive: true });
 const errors = [];
 const httpErrorUrls = [];
 let requestFailedCount = 0;
@@ -415,25 +591,24 @@ try {
     })));
   });
 
-  let customTimes = [];
-  for (let ai = 2; ai < process.argv.length; ai += 1) {
-    const arg = process.argv[ai];
-    const rawList = arg.startsWith('--at=') ? arg.slice(5) : (arg === '--at' ? (process.argv[ai + 1] || '') : '');
-    if (rawList) {
-      customTimes = rawList.split(',').map((x) => Number(x.trim())).filter((n) => Number.isFinite(n) && n >= 0).slice(0, 12);
-      break;
+  // Clean stale preview frames and preview sheets from previous runs
+  try {
+    for (const entry of readdirSync(previewDir)) {
+      if (/^frame_\\d+\\.jpg$/i.test(entry)) {
+        try { unlinkSync(path.join(previewDir, entry)); } catch {}
+      }
     }
-  }
-  const times = (customTimes.length > 0 ? customTimes : [
-    Math.min(0.5, durationS * 0.1),
-    durationS * 0.2,
-    durationS * 0.4,
-    durationS * 0.6,
-    durationS * 0.8,
-    Math.max(0, durationS * 0.95),
-  ]).map((t) => Math.round(Math.max(0, Math.min(durationS, t)) * 1000) / 1000);
+  } catch {}
+  try {
+    for (const entry of readdirSync(WORK_REAL)) {
+      if (/^preview_sheet(?:_\\d+)?\\.jpg$/i.test(entry)) {
+        try { unlinkSync(path.join(WORK_REAL, entry)); } catch {}
+      }
+    }
+  } catch {}
 
   const framePaths = [];
+  const frameRelPaths = [];
   const sizes = [];
   for (let i = 0; i < times.length; i += 1) {
     const t = times[i];
@@ -499,33 +674,95 @@ try {
     const buf = await page.screenshot({ type: 'jpeg', quality: 88 });
     writeFileSync(fp, buf);
     framePaths.push(fp);
+    frameRelPaths.push(\`preview/frame_\${i}.jpg\`);
     sizes.push(buf.length);
   }
 
-  const sheetPath = path.join(WORK_REAL, 'preview_sheet.jpg');
-  const inputs = framePaths.flatMap((p) => ['-i', p]);
-  let ffArgs;
-  if (framePaths.length === 1) {
-    ffArgs = ['-y', '-i', framePaths[0], '-vf', 'scale=1080:-2', '-frames:v', '1', '-q:v', '4', sheetPath];
-  } else {
-    const cols = Math.min(3, framePaths.length);
-    const tileW = Math.max(180, Math.floor(1080 / cols / 2) * 2);
-    const scaleChain = framePaths.map((_, idx) => \`[\${idx}:v]scale=\${tileW}:-2[v\${idx}]\`).join(';');
-    const stackInputs = framePaths.map((_, idx) => \`[v\${idx}]\`).join('');
-    const layoutParts = framePaths.map((_, idx) => {
-      const c = idx % cols;
-      const r = Math.floor(idx / cols);
-      const xExpr = c === 0 ? '0' : Array.from({ length: c }, (__, k) => \`w\${k}\`).join('+');
-      const yExpr = r === 0 ? '0' : Array.from({ length: r }, (__, k) => \`h\${k * cols}\`).join('+');
-      return \`\${xExpr}_\${yExpr}\`;
-    }).join('|');
-    ffArgs = [
-      '-y', ...inputs,
-      '-filter_complex', \`\${scaleChain};\${stackInputs}xstack=inputs=\${framePaths.length}:layout=\${layoutParts}:fill=black[out]\`,
-      '-map', '[out]', '-frames:v', '1', '-q:v', '4', sheetPath,
-    ];
+  function renderSheet(chunkPaths, targetSheetPath) {
+    let ffArgs;
+    if (chunkPaths.length === 1) {
+      ffArgs = ['-y', '-i', chunkPaths[0], '-vf', 'scale=1080:-2', '-frames:v', '1', '-q:v', '4', targetSheetPath];
+    } else {
+      const cols = chunkPaths.length <= 3
+        ? chunkPaths.length
+        : (chunkPaths.length === 4 ? 2 : (chunkPaths.length <= 9 ? 3 : 4));
+      const tileW = Math.max(180, Math.floor(1080 / cols / 2) * 2);
+      const inputs = chunkPaths.flatMap((p) => ['-i', p]);
+      const scaleChain = chunkPaths.map((_, idx) => \`[\${idx}:v]scale=\${tileW}:-2[v\${idx}]\`).join(';');
+      const stackInputs = chunkPaths.map((_, idx) => \`[v\${idx}]\`).join('');
+      const layoutParts = chunkPaths.map((_, idx) => {
+        const c = idx % cols;
+        const r = Math.floor(idx / cols);
+        const xExpr = c === 0 ? '0' : Array.from({ length: c }, (__, k) => \`w\${k}\`).join('+');
+        const yExpr = r === 0 ? '0' : Array.from({ length: r }, (__, k) => \`h\${k * cols}\`).join('+');
+        return \`\${xExpr}_\${yExpr}\`;
+      }).join('|');
+      ffArgs = [
+        '-y', ...inputs,
+        '-filter_complex', \`\${scaleChain};\${stackInputs}xstack=inputs=\${chunkPaths.length}:layout=\${layoutParts}:fill=black[out]\`,
+        '-map', '[out]', '-frames:v', '1', '-q:v', '4', targetSheetPath,
+      ];
+    }
+    const res = runFfmpegSync(FFMPEG_PATH, ffArgs);
+    return { ok: res.status === 0 && existsSync(targetSheetPath), status: res.status, stderr: res.stderr || '' };
   }
-  const ff = runFfmpegSync(FFMPEG_PATH, ffArgs);
+
+  const sheetPath = path.join(WORK_REAL, 'preview_sheet.jpg');
+  const sheetRelPaths = [];
+  const sheetDetails = [];
+  let allSheetsOk = framePaths.length > 0;
+
+  if (framePaths.length <= FRAMES_PER_SHEET) {
+    const res = renderSheet(framePaths, sheetPath);
+    if (!res.ok) {
+      allSheetsOk = false;
+      errors.push(\`ffmpeg preview_sheet.jpg failed (status=\${res.status}): \${String(res.stderr).slice(-300)}\`);
+    } else {
+      sheetRelPaths.push('preview_sheet.jpg');
+    }
+    sheetDetails.push({
+      file: 'preview_sheet.jpg',
+      ok: res.ok,
+      frame_count: framePaths.length,
+      start_index: 0,
+      end_index: framePaths.length - 1,
+      timestamps: times.slice(),
+      frames: frameRelPaths.slice(),
+    });
+  } else {
+    const totalSheets = Math.ceil(framePaths.length / FRAMES_PER_SHEET);
+    let firstSheetAbs = null;
+    for (let si = 0; si < totalSheets; si += 1) {
+      const startIdx = si * FRAMES_PER_SHEET;
+      const endIdx = Math.min(framePaths.length, startIdx + FRAMES_PER_SHEET);
+      const chunk = framePaths.slice(startIdx, endIdx);
+      const relSheet = \`preview_sheet_\${si + 1}.jpg\`;
+      const absSheet = path.join(WORK_REAL, relSheet);
+      const res = renderSheet(chunk, absSheet);
+      if (!res.ok) {
+        allSheetsOk = false;
+        errors.push(\`ffmpeg \${relSheet} failed (status=\${res.status}): \${String(res.stderr).slice(-300)}\`);
+      } else {
+        sheetRelPaths.push(relSheet);
+      }
+      if (si === 0) firstSheetAbs = absSheet;
+      sheetDetails.push({
+        file: relSheet,
+        ok: res.ok,
+        frame_count: chunk.length,
+        start_index: startIdx,
+        end_index: endIdx - 1,
+        timestamps: times.slice(startIdx, endIdx),
+        frames: frameRelPaths.slice(startIdx, endIdx),
+      });
+    }
+    if (firstSheetAbs && existsSync(firstSheetAbs)) {
+      try { copyFileSync(firstSheetAbs, sheetPath); } catch (err) {
+        allSheetsOk = false;
+        errors.push(\`copy preview_sheet.jpg failed: \${err?.message || String(err)}\`);
+      }
+    }
+  }
 
   // Structured QA inspection (broken <img>/<video>, failed document.fonts, missing mix_manifest files)
   let domQa = { broken_images: [], broken_videos: [], failed_fonts: [] };
@@ -568,12 +805,18 @@ try {
   } catch {}
 
   const qaPayload = {
-    ok: ff.status === 0 && existsSync(sheetPath),
+    ok: allSheetsOk && existsSync(sheetPath),
     duration_s: durationS,
+    frame_count: times.length,
     timestamps: times,
+    frames: frameRelPaths,
     frame_bytes: sizes,
     preview_sheet: 'preview_sheet.jpg',
+    preview_sheets: sheetRelPaths,
+    sheets: sheetDetails,
     preview_qa: 'preview_qa.json',
+    ...(truncated ? { truncated: true, requested_frame_count: requestedCount, max_frames: MAX_PREVIEW_FRAMES } : {}),
+    ...(warnings.length > 0 ? { warnings } : {}),
     requestfailed_count: requestFailedCount,
     http_error_urls: httpErrorUrls.slice(0, 25),
     broken_images: domQa.broken_images,
@@ -651,12 +894,22 @@ export function stageDirectorWorkspace({
   const blockedStyleRefPaths = [];
   const usedHtmlGraphicNames = new Set();
 
+  const hasTemplatePreview = (downloadedAssets || []).some(
+    (a) => a?.kind === 'template_preview' && a?.localPath && existsSync(a.localPath),
+  );
+
   for (const a of (downloadedAssets || [])) {
     if (!a?.localPath || !existsSync(a.localPath)) continue;
     if (a.kind === 'server_voice') continue;
     const relName = String(a.name || path.basename(a.localPath)).replace(/\\/g, '/');
     // P0 Mechanical Isolation: template style reference files live in _style_ref/ (read-only for Director, NEVER served over HTTP or embedded in index.html!)
     if (a.kind === 'template_contact' || a.kind === 'template_poster' || a.kind === 'template_preview') {
+      blockedStyleRefPaths.push(a.localPath);
+      // Cloud V2 parity (engine_v2.py:5875): when reference.mp4 is present, do NOT stage redundant
+      // legacy reference_contact shortcut into _style_ref/.
+      if (a.kind === 'template_contact' && hasTemplatePreview) {
+        continue;
+      }
       mkdirSync(styleRefDir, { recursive: true });
       const refBase = a.kind === 'template_contact'
         ? `reference_contact${path.extname(a.localPath) || '.jpg'}`
@@ -665,7 +918,6 @@ export function stageDirectorWorkspace({
           : `reference${path.extname(a.localPath) || '.mp4'}`;
       const refDest = safeJobPath(styleRefDir, refBase);
       linkOrCopyAsset(a.localPath, refDest);
-      blockedStyleRefPaths.push(a.localPath);
       const relRef = `${STYLE_REF_DIR_NAME}/${refBase}`;
       if (a.kind === 'template_contact') stagedAssets.reference_contact = relRef;
       else if (a.kind === 'template_poster') stagedAssets.template_poster = relRef;
@@ -810,13 +1062,27 @@ export function stageDirectorWorkspace({
     || (Number.isFinite(manifestDurationS) && manifestDurationS > 0.2 ? manifestDurationS : null)
     || 6.0;
 
+  let stagedRefVideoPath = null;
+  if (stagedAssets.template_preview) {
+    try { stagedRefVideoPath = safeJobPath(workDir, stagedAssets.template_preview); } catch {}
+  }
+  const hasStagedRefVideo = Boolean(stagedRefVideoPath && existsSync(stagedRefVideoPath));
+  if (hasStagedRefVideo) {
+    stagedAssets.reference_contact = null;
+    cleanupStaleStyleRefContact(workDir, styleRefDir);
+  }
+  const briefAssets = { ...stagedAssets };
+  if (hasStagedRefVideo) {
+    delete briefAssets.reference_contact;
+  }
+
   atomicWriteFile(
     path.join(workDir, 'brief.json'),
     JSON.stringify({
       mode: isEditMode ? 'edit' : 'generate',
       render_profile: { width, height, fps, duration_s: durationS, total_frames: Math.ceil(durationS * fps) },
       brief,
-      assets: stagedAssets,
+      assets: briefAssets,
       workspace_contract: {
         words_json: 'words.json (word-level timestamps, phrases, and silence_gaps >= 0.6s)',
         mix_manifest_json: 'mix_manifest.json (music, sfx, optional duration_s, optional voice_path regular file inside workspace, or optional voice_segments [{start,end}])',
@@ -936,60 +1202,66 @@ export function stageDirectorWorkspace({
 }
 
 /**
- * Pure mechanical parity with Cloud V2: if a template ships template_preview.mp4 with NO
- * reference_contact.jpg, automatically extract a crisp 3x3 (9-frame) visual contact sheet
- * into _style_ref/reference_contact.jpg via fast input-seek (-ss) ffmpeg (<= 10s), strictly
- * inside _style_ref/ so it can NEVER leak into assets/ or index.html.
+ * Pure mechanical parity with Cloud V2 (engine_v2.py:5875): when _style_ref/reference.mp4
+ * (stagedAssets.template_preview) exists on disk, do NOT generate or stage a redundant 9-frame
+ * _style_ref/reference_contact.jpg shortcut (and omit reference_contact from brief.json).
+ * Only preserve/return reference_contact.jpg when a template has NO reference.mp4 video on disk.
  */
+function cleanupStaleStyleRefContact(workDir, styleRefDir) {
+  if (!workDir || !styleRefDir) return;
+  try {
+    const st = lstatSync(styleRefDir);
+    if (!st.isDirectory() || st.isSymbolicLink()) return;
+    const workReal = realpathSync(workDir);
+    const styleRefReal = realpathSync(styleRefDir);
+    if (!isPathInsideRoot(styleRefReal, workReal)) return;
+    for (const entry of readdirSync(styleRefReal)) {
+      if (/^reference_contact(?:\.[a-z0-9]+)?$/i.test(entry)) {
+        try { unlinkSync(path.join(styleRefReal, entry)); } catch {}
+      }
+    }
+  } catch {}
+}
+
 export async function ensureTemplateReferenceContactSheet({
   staged,
   workDir,
   ffmpegPath = null,
   platform = process.platform,
   signal = null,
-  extractContactSheetFn = extractSourceContactSheet,
+  extractContactSheetFn = null,
   log = () => {},
 } = {}) {
+  void ffmpegPath;
+  void platform;
+  void signal;
+  void extractContactSheetFn;
+  void log;
   if (!staged?.stagedAssets) return null;
-  if (staged.stagedAssets.reference_contact) return staged.stagedAssets.reference_contact;
-  if (!staged.stagedAssets.template_preview || !ffmpegPath || !workDir) return null;
-  const previewPath = path.join(workDir, staged.stagedAssets.template_preview);
-  if (!existsSync(previewPath)) return null;
-
-  const styleRefDir = path.join(workDir, STYLE_REF_DIR_NAME);
-  mkdirSync(styleRefDir, { recursive: true });
-  const contactAbsPath = safeJobPath(styleRefDir, 'reference_contact.jpg');
-  try {
-    const out = await extractContactSheetFn(previewPath, contactAbsPath, {
-      ffmpegPath,
-      count: 9,
-      tileWidth: 360,
-      perFrameTimeoutMs: 4_000,
-      totalTimeoutMs: 10_000,
-      platform,
-      signal,
-    });
-    if (out && existsSync(contactAbsPath) && statSync(contactAbsPath).size > 0) {
-      const relRef = `${STYLE_REF_DIR_NAME}/reference_contact.jpg`;
-      staged.stagedAssets.reference_contact = relRef;
-      const briefPath = path.join(workDir, 'brief.json');
-      if (existsSync(briefPath)) {
-        try {
-          const briefDoc = JSON.parse(readFileSync(briefPath, 'utf8'));
-          if (briefDoc && typeof briefDoc === 'object') {
-            briefDoc.assets = { ...(briefDoc.assets || {}), reference_contact: relRef };
-            atomicWriteFile(briefPath, JSON.stringify(briefDoc, null, 2) + '\n');
-          }
-        } catch {}
-      }
-      log(`Auto-extracted 3x3 template visual contact sheet from ${staged.stagedAssets.template_preview} -> ${relRef}`);
-      return relRef;
-    }
-  } catch (err) {
-    if (err instanceof WorkerInterruptedError || err?.interrupted || signal?.aborted) throw err;
-    log(`Template reference contact sheet warning: ${err?.message || String(err)}`);
+  const previewRel = staged.stagedAssets.template_preview;
+  let previewPath = null;
+  if (previewRel && workDir) {
+    try { previewPath = safeJobPath(workDir, previewRel); } catch {}
   }
-  return null;
+  if (previewPath && existsSync(previewPath)) {
+    staged.stagedAssets.reference_contact = null;
+    const styleRefDir = path.join(workDir, STYLE_REF_DIR_NAME);
+    cleanupStaleStyleRefContact(workDir, styleRefDir);
+    const briefPath = path.join(workDir, 'brief.json');
+    if (existsSync(briefPath)) {
+      try {
+        const briefDoc = JSON.parse(readFileSync(briefPath, 'utf8'));
+        if (briefDoc && typeof briefDoc === 'object' && briefDoc.assets && typeof briefDoc.assets === 'object' && !Array.isArray(briefDoc.assets) && Object.prototype.hasOwnProperty.call(briefDoc.assets, 'reference_contact')) {
+          const nextAssets = { ...briefDoc.assets };
+          delete nextAssets.reference_contact;
+          briefDoc.assets = nextAssets;
+          atomicWriteFile(briefPath, JSON.stringify(briefDoc, null, 2) + '\n');
+        }
+      } catch {}
+    }
+    return null;
+  }
+  return staged.stagedAssets.reference_contact || null;
 }
 
 export function buildV2DirectorPrompt({
@@ -1014,7 +1286,7 @@ export function buildV2DirectorPrompt({
     'Local media & library bridge: `node fetch_media.mjs --kind=library --query="..."` (user own videos/photos), `--kind=video|image|sfx --query="..."`, `--type=music --query="..."`.',
     'Local cutout helper: `node cutout.mjs --in=... --out=assets/cutouts/...`.',
     'Local audio self-check: `node listen_audio.mjs` (reports LUFS, LRA, true peak, clipping, silence).',
-    'Local visual self-check: `node preview.mjs` (writes `preview_sheet.jpg` and structured `preview_qa.json`).',
+    'Local visual self-check: `node preview.mjs` (supports `--at t1,t2,...` and `--fps <n> [--from <s> --to <s>]`; writes `preview_sheet.jpg` / paginated `preview_sheet_N.jpg`, `preview/frame_*.jpg`, and `preview_qa.json`).',
   ];
 
   // IP Protection (0% quality nerf): prefer authenticated server-side director_brief when provided by engine.
