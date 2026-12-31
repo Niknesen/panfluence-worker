@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LicenseRef-Panfluence-Proprietary — Copyright (c) Panfluence. All Rights Reserved. Unauthorized copying, reverse engineering, decompilation, modification, redistribution, or derivative works strictly prohibited.
 import { createHash } from 'node:crypto';
-import { createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { createReadStream, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
@@ -29,7 +29,7 @@ import {
   runV2Director,
   WorkerPauseError,
 } from './director.mjs';
-import { abortErrorFromSignal, safeJobPath, spawnTool, terminateProcessTree, WorkerInterruptedError, WorkerJobAbortedError } from './platform.mjs';
+import { abortErrorFromSignal, isPathInsideRoot, safeJobPath, spawnTool, terminateProcessTree, WorkerInterruptedError, WorkerJobAbortedError } from './platform.mjs';
 import { renderV2Timeline } from './render.mjs';
 import { computeFfmpegThreads } from './resources.mjs';
 import { buildWordsManifest, probeMedia } from './transcribe.mjs';
@@ -689,11 +689,148 @@ function toRelPosix(jobRoot, fullPath) {
 }
 
 function safeRemoveDir(dirPath) {
+  if (!dirPath || typeof dirPath !== 'string') return;
   try {
+    const lst = lstatSync(dirPath);
+    if (lst.isSymbolicLink()) return;
     rmSync(dirPath, { recursive: true, force: true });
   } catch {
     // ignore cleanup failure
   }
+}
+
+function measureEntryBytesNoFollow(targetPath, maxDepth = 6) {
+  let total = 0;
+  const walk = (p, depth) => {
+    if (depth > maxDepth) return;
+    let lst;
+    try { lst = lstatSync(p); } catch { return; }
+    if (lst.isSymbolicLink()) return;
+    if (lst.isFile()) {
+      total += lst.size;
+      return;
+    }
+    if (!lst.isDirectory()) return;
+    let entries = [];
+    try { entries = readdirSync(p, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      walk(path.join(p, ent.name), depth + 1);
+    }
+  };
+  walk(targetPath, 0);
+  return total;
+}
+
+/**
+ * Symlink-confined heavy temporary artifact cleanup inside a job workspace.
+ *  - When includeAllCompleted === false (right after Stage 4 render): removes only
+ *    ephemeral heavy intermediates (stray .render_proxies-*, .render_lanes-*,
+ *    .source_contact-*, Stage 4 PNG frames/frames dir, preview sheets & preview/ dir,
+ *    video_only.mp4, master_audio.wav) while preserving all checkpoint-verified artifacts.
+ *  - When includeAllCompleted === true (right after Stage 5 completeJob succeeds):
+ *    additionally removes checkpoint.json, bundle.json, inputs/ (downloaded copies),
+ *    work/, and out/ before the parent jobRoot itself is removed, ensuring disk space
+ *    is reclaimed immediately even if a single locked file blocks rmdir.
+ *  - NEVER follows symlinks or deletes anything outside realpath(jobRoot).
+ */
+export function cleanupJobHeavyTemps(jobRoot, {
+  includeAllCompleted = false,
+  keepPaths = [],
+  platform = process.platform,
+} = {}) {
+  const result = { removedCount: 0, freedBytes: 0 };
+  if (!jobRoot || typeof jobRoot !== 'string' || !existsSync(jobRoot)) return result;
+  let rootLst;
+  try { rootLst = lstatSync(jobRoot); } catch { return result; }
+  if (rootLst.isSymbolicLink() || !rootLst.isDirectory()) return result;
+  let rootReal;
+  try { rootReal = realpathSync(jobRoot); } catch { return result; }
+
+  const normCmp = (p) => {
+    const resolved = path.resolve(p);
+    return platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  const isStrictChild = (childReal) => (
+    isPathInsideRoot(childReal, rootReal, platform)
+    && normCmp(childReal) !== normCmp(rootReal)
+  );
+  const keepSet = new Set();
+  if (!includeAllCompleted && Array.isArray(keepPaths)) {
+    for (const kp of keepPaths) {
+      if (!kp || typeof kp !== 'string') continue;
+      keepSet.add(normCmp(kp));
+      try { keepSet.add(normCmp(realpathSync(kp))); } catch {}
+    }
+  }
+  const isTempDir = (name) => (
+    name.startsWith('.render_proxies-')
+    || name.startsWith('.render_lanes-')
+    || name.startsWith('.source_contact-')
+  );
+
+  const removeConfinedEntry = (entryPath) => {
+    let lst;
+    try { lst = lstatSync(entryPath); } catch { return; }
+    // NEVER follow or delete symlink targets (nor descend through symlinks)
+    if (lst.isSymbolicLink()) return;
+    let real;
+    try { real = realpathSync(entryPath); } catch { return; }
+    if (!isStrictChild(real)) return;
+    if (!includeAllCompleted && (keepSet.has(normCmp(entryPath)) || keepSet.has(normCmp(real)))) return;
+    const bytes = measureEntryBytesNoFollow(real);
+    try {
+      rmSync(real, { recursive: true, force: true });
+      result.removedCount += 1;
+      result.freedBytes += bytes;
+    } catch {
+      // best-effort per-entry cleanup
+    }
+  };
+
+  const inspectSubdir = (subName, predicate) => {
+    const subPath = path.join(rootReal, subName);
+    if (!existsSync(subPath)) return;
+    let subLst;
+    try { subLst = lstatSync(subPath); } catch { return; }
+    if (subLst.isSymbolicLink() || !subLst.isDirectory()) return;
+    let subReal;
+    try { subReal = realpathSync(subPath); } catch { return; }
+    if (!isStrictChild(subReal)) return;
+    let entries = [];
+    try { entries = readdirSync(subReal, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      const full = path.join(subReal, ent.name);
+      if (predicate(ent.name, full)) {
+        removeConfinedEntry(full);
+      }
+    }
+  };
+
+  // Ephemeral Stage 4 / Stage 3 heavy temps under out/ and work/
+  inspectSubdir('out', (name) => (
+    isTempDir(name)
+    || name === 'frames'
+    || name === 'video_only.mp4'
+    || name === 'master_audio.wav'
+    || /\.png$/i.test(name)
+  ));
+  inspectSubdir('work', (name) => (
+    isTempDir(name)
+    || name === 'preview'
+    || /^preview_sheet(?:_\d+)?\.(?:jpg|jpeg|png)$/i.test(name)
+  ));
+
+  if (includeAllCompleted) {
+    // Delete checkpoint.json & bundle.json first so even a partially locked dir is never misread as resumable.
+    removeConfinedEntry(path.join(rootReal, 'checkpoint.json'));
+    removeConfinedEntry(path.join(rootReal, 'bundle.json'));
+    for (const sub of ['inputs', 'work', 'out']) {
+      inspectSubdir(sub, () => true);
+      removeConfinedEntry(path.join(rootReal, sub));
+    }
+  }
+
+  return result;
 }
 
 /**
@@ -1537,6 +1674,10 @@ export async function executeJob({
         };
         pruneDownstreamStages(checkpoint, 'render');
         writeCheckpoint(jobRoot, checkpoint);
+        cleanupJobHeavyTemps(jobRoot, {
+          includeAllCompleted: false,
+          keepPaths: [rendered?.reelPath, rendered?.posterPath].filter(Boolean),
+        });
         resetAttemptCounters();
         await reportBestEffort('rendering', 85, 'Mastering the soundtrack', 'render');
       }
@@ -1666,6 +1807,7 @@ export async function executeJob({
         },
       }, signal ? { signal } : undefined);
       log(`Completed job ${jobId} -> ${done.status} (${reelHash.bytes} bytes)`);
+      cleanupJobHeavyTemps(jobRoot, { includeAllCompleted: true });
       wipeSensitiveJobFiles(jobRoot);
       safeRemoveDir(jobRoot);
       return done;

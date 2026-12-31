@@ -45,8 +45,8 @@ function makeTestVideo(outPath, { width = 320, height = 180, durationS = 2.0, fp
 describe('F629 v1.1.6: Unified-Memory RAM-Safe Lanes + 60s Capture Retry + Skip Proxy Re-Transcode + Fast Input-Seek Contact Sheet', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.6', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.17');
-    assert.equal(WORKER_VERSION, '1.1.17');
+    assert.equal(pkg.version, '1.1.18');
+    assert.equal(WORKER_VERSION, '1.1.18');
   });
 
   it('computeRenderLanes prevents unified-memory swap thrash on <=18 GiB laptops and scales cleanly on >=24 GiB machines', () => {

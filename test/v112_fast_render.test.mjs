@@ -34,8 +34,8 @@ function sha256File(p) {
 describe('F623 v1.1.2: Stage 4 local render speedup, fast-seek proxies, watchdog, security, and smooth progress', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.2 and removes hardcoded 1.1.1 in ai-usage.mjs', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.17');
-    assert.equal(WORKER_VERSION, '1.1.17');
+    assert.equal(pkg.version, '1.1.18');
+    assert.equal(WORKER_VERSION, '1.1.18');
     const aiUsageSrc = readFileSync(new URL('../src/ai-usage.mjs', import.meta.url), 'utf8');
     assert.match(aiUsageSrc, /version:\s*WORKER_VERSION/);
     assert.doesNotMatch(aiUsageSrc, /version:\s*['"]1\.1\.1['"]/);

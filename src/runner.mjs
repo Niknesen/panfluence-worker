@@ -22,6 +22,7 @@ import {
   MIN_PRUNE_MAX_AGE_HOURS,
   pruneWorkerCache,
   readControlState,
+  readDiskFreeMb,
   scrubDiagnosticsText,
   writeControlState,
 } from './remote-control.mjs';
@@ -39,7 +40,13 @@ import {
   computeMaxConcurrentJobs,
   computeMaxConcurrentRenders,
   DEFAULT_CLAIM_RAM_USAGE_RATIO,
+  DEFAULT_CONCURRENT_CLAIM_MIN_DISK_FREE_MB,
   DEFAULT_FIRST_RENDER_RAM_RATIO,
+  DEFAULT_IDLE_AUTO_PRUNE_DISK_FREE_MB,
+  DEFAULT_IDLE_HARD_MIN_DISK_FREE_MB,
+  DEFAULT_LOW_DISK_AUTO_PRUNE_MB,
+  DEFAULT_LOW_DISK_PRUNE_COOLDOWN_MS,
+  DEFAULT_LOW_DISK_PRUNE_MAX_AGE_HOURS,
   DEFAULT_MAX_RAM_USAGE_RATIO,
   readMemoryPressure,
   RenderSemaphore,
@@ -195,6 +202,14 @@ export class WorkerRunner {
     markUpdateVerifiedFn = markUpdateVerified,
     env = process.env,
     readMemoryPressureFn = readMemoryPressure,
+    readDiskFreeMbFn = null,
+    pruneWorkerCacheFn = pruneWorkerCache,
+    minDiskFreeMbForAdditional = DEFAULT_CONCURRENT_CLAIM_MIN_DISK_FREE_MB,
+    idleAutoPruneDiskFreeMb = DEFAULT_IDLE_AUTO_PRUNE_DISK_FREE_MB,
+    minDiskFreeMbForIdle = DEFAULT_IDLE_HARD_MIN_DISK_FREE_MB,
+    lowDiskAutoPruneMb = DEFAULT_LOW_DISK_AUTO_PRUNE_MB,
+    lowDiskPruneMaxAgeHours = DEFAULT_LOW_DISK_PRUNE_MAX_AGE_HOURS,
+    lowDiskPruneCooldownMs = DEFAULT_LOW_DISK_PRUNE_COOLDOWN_MS,
     executeJobFn = executeJob,
     usageTracker = null,
     wakeLock = null,
@@ -243,6 +258,28 @@ export class WorkerRunner {
     this.markUpdateVerifiedFn = markUpdateVerifiedFn;
     this.env = env;
     this.readMemoryPressureFn = readMemoryPressureFn;
+    this.readDiskFreeMbFn = readDiskFreeMbFn;
+    this.pruneWorkerCacheFn = pruneWorkerCacheFn;
+    const parseNonNegInt = (raw, fallback) => (
+      raw !== null && raw !== undefined && raw !== '' && typeof raw !== 'boolean' && Number.isFinite(Number(raw))
+        ? Math.max(0, Math.round(Number(raw)))
+        : fallback
+    );
+    this.minDiskFreeMbForAdditional = parseNonNegInt(minDiskFreeMbForAdditional, DEFAULT_CONCURRENT_CLAIM_MIN_DISK_FREE_MB);
+    this.idleAutoPruneDiskFreeMb = parseNonNegInt(idleAutoPruneDiskFreeMb, DEFAULT_IDLE_AUTO_PRUNE_DISK_FREE_MB);
+    this.minDiskFreeMbForIdle = parseNonNegInt(minDiskFreeMbForIdle, DEFAULT_IDLE_HARD_MIN_DISK_FREE_MB);
+    this.lowDiskAutoPruneMb = parseNonNegInt(lowDiskAutoPruneMb, DEFAULT_LOW_DISK_AUTO_PRUNE_MB);
+    this.lowDiskPruneMaxAgeHours = (
+      lowDiskPruneMaxAgeHours !== null
+      && lowDiskPruneMaxAgeHours !== undefined
+      && lowDiskPruneMaxAgeHours !== ''
+      && typeof lowDiskPruneMaxAgeHours !== 'boolean'
+      && Number.isFinite(Number(lowDiskPruneMaxAgeHours))
+      && Number(lowDiskPruneMaxAgeHours) > 0
+    )
+      ? Number(lowDiskPruneMaxAgeHours)
+      : DEFAULT_LOW_DISK_PRUNE_MAX_AGE_HOURS;
+    this.lowDiskPruneCooldownMs = parseNonNegInt(lowDiskPruneCooldownMs, DEFAULT_LOW_DISK_PRUNE_COOLDOWN_MS);
     this.executeJobFn = executeJobFn;
     this.log = log;
     this.usageTracker = usageTracker || (this.dryRun ? null : createAiUsageTracker({ hostInfo: this.hostInfo, nowFn: this.nowFn, env: this.env }));
@@ -278,6 +315,10 @@ export class WorkerRunner {
     this._pendingResumeJobIds = new Set();
     this._fatalErr = null;
     this._lastRamLogAt = 0;
+    this._lastDiskLogAt = 0;
+    this._lastDiskLogReason = null;
+    this._lastLowDiskPruneAt = 0;
+    this._lastLowDiskPruneWasCritical = false;
     this._renderTelemetry = {
       frame: null,
       totalFrames: null,
@@ -340,6 +381,62 @@ export class WorkerRunner {
   _currentActiveClaim() {
     const first = this._activeJobs.values().next();
     return first.done ? null : first.value.claim;
+  }
+
+  _jobsDir() {
+    return this.runtime?.jobsDir || defaultJobsDir(this.home);
+  }
+
+  _readDiskFreeMb() {
+    const target = this._jobsDir() || this.home;
+    try {
+      const raw = typeof this.readDiskFreeMbFn === 'function'
+        ? this.readDiskFreeMbFn(target)
+        : readDiskFreeMb(target);
+      if (raw === null || raw === undefined || raw === '' || typeof raw === 'boolean') return null;
+      const n = Number(raw);
+      return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  _maybeAutoPruneLowDisk(diskFreeMb) {
+    if (diskFreeMb === null) return null;
+    const isIdle = this._activeJobs.size === 0;
+    const isCriticalIdle = isIdle && diskFreeMb < this.idleAutoPruneDiskFreeMb;
+    const triggerMb = Math.max(this.lowDiskAutoPruneMb, isIdle ? this.idleAutoPruneDiskFreeMb : 0);
+    if (diskFreeMb >= triggerMb) return diskFreeMb;
+    const now = this.nowFn();
+    const crossingIntoCritical = isCriticalIdle && !this._lastLowDiskPruneWasCritical;
+    if (!crossingIntoCritical && this._lastLowDiskPruneAt > 0 && (now - this._lastLowDiskPruneAt) < this.lowDiskPruneCooldownMs) {
+      return diskFreeMb;
+    }
+    this._lastLowDiskPruneAt = now;
+    this._lastLowDiskPruneWasCritical = isCriticalIdle;
+    let pruned = { freed_mb: 0, removed_count: 0 };
+    try {
+      pruned = this.pruneWorkerCacheFn({
+        home: this.home,
+        jobsDir: this._jobsDir(),
+        activeJobIds: new Set(this._activeJobs.keys()),
+        maxAgeHours: this.lowDiskPruneMaxAgeHours,
+        allowSubHour: true,
+        nowMs: now,
+      }) || pruned;
+    } catch {
+      // best-effort low-disk cache prune
+    }
+    const afterMb = this._readDiskFreeMb();
+    const effectiveAfter = afterMb !== null ? afterMb : diskFreeMb;
+    if ((pruned.removed_count || 0) > 0 || (isIdle && diskFreeMb < this.idleAutoPruneDiskFreeMb)) {
+      const mins = Math.max(1, Math.round(this.lowDiskPruneMaxAgeHours * 60));
+      this.log(
+        `Low-disk self-defense (${diskFreeMb} MB free): auto-pruned ${pruned.removed_count || 0} stale entry(s), `
+        + `freed ${pruned.freed_mb || 0} MB (maxAge=${mins}m, free now: ${effectiveAfter} MB).`,
+      );
+    }
+    return effectiveAfter;
   }
 
   _writePidFile() {
@@ -1340,6 +1437,8 @@ export class WorkerRunner {
           }).catch(() => {});
         }
         this._activeJobs.delete(claim.job_id);
+        this._lastLowDiskPruneAt = 0;
+        this._lastLowDiskPruneWasCritical = false;
         let anyRendering = false;
         for (const other of this._activeJobs.values()) {
           if (other?.stage === 'rendering' && other.frame !== undefined && other.frame !== null) {
@@ -1465,25 +1564,45 @@ export class WorkerRunner {
           }
 
           const mem = await this.readMemoryPressureFn().catch(() => null);
+          const rawDiskFreeMb = this._readDiskFreeMb();
+          const diskFreeMb = this._maybeAutoPruneLowDisk(rawDiskFreeMb);
           const slot = canClaimJobSlot({
             activeCount: this._activeJobs.size,
             maxConcurrentJobs: this.maxConcurrentJobs,
             activeRenderCount: this.renderSemaphore.activeCount,
             memoryPressure: mem,
+            diskFreeMb,
             maxRamUsageRatio: this.claimRamUsageRatio,
+            minDiskFreeMbForAdditional: this.minDiskFreeMbForAdditional,
+            minDiskFreeMbForIdle: this.minDiskFreeMbForIdle,
           });
 
           if (!slot.allowed) {
             if (slot.reason === 'ram_ceiling') {
-              const now = Date.now();
+              const now = this.nowFn();
               if (now - this._lastRamLogAt >= 15_000) {
                 this._lastRamLogAt = now;
                 const pct = Math.round(slot.usedRatio * 100);
                 const capPct = Math.round(slot.maxRamUsageRatio * 100);
                 this.log(`Memory at ${pct}% (>= ${capPct}% OOM safety ceiling; active=${slot.activeCount}/${slot.maxConcurrentJobs}); leaving RAM headroom before claiming next job.`);
               }
+            } else if (slot.reason === 'low_disk_concurrent') {
+              const now = this.nowFn();
+              if (this._lastDiskLogReason !== 'low_disk_concurrent' || this._lastDiskLogAt === 0 || (now - this._lastDiskLogAt) >= 15_000) {
+                this._lastDiskLogAt = now;
+                this._lastDiskLogReason = 'low_disk_concurrent';
+                const jobWord = slot.activeCount === 1 ? 'job' : 'jobs';
+                this.log(`Holding at ${slot.activeCount} concurrent ${jobWord}: disk free ${slot.diskFreeMb} MB < ${slot.requiredDiskFreeMb} MB (deferring additional job claim to prevent ENOSPC).`);
+              }
+            } else if (slot.reason === 'disk_full') {
+              const now = this.nowFn();
+              if (this._lastDiskLogReason !== 'disk_full' || this._lastDiskLogAt === 0 || (now - this._lastDiskLogAt) >= 15_000) {
+                this._lastDiskLogAt = now;
+                this._lastDiskLogReason = 'disk_full';
+                this.log(`Disk-full safety floor: disk free ${slot.diskFreeMb} MB < ${slot.requiredDiskFreeMb} MB after auto-prune; skipping job claim until disk space is freed.`);
+              }
             } else if (slot.reason === 'render_ram_pressure' || slot.reason === 'low_available_ram') {
-              const now = Date.now();
+              const now = this.nowFn();
               if (now - this._lastRamLogAt >= 15_000) {
                 this._lastRamLogAt = now;
                 const availGb = (slot.availableBytes / (1024 ** 3)).toFixed(2);

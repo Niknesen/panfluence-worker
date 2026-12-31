@@ -21,6 +21,7 @@ export const REMOTE_CONTROL_ACTIONS = Object.freeze(new Set([
 
 export const DEFAULT_PRUNE_MAX_AGE_HOURS = 6;
 export const MIN_PRUNE_MAX_AGE_HOURS = 1;
+export const MIN_INTERNAL_PRUNE_MAX_AGE_HOURS = 1 / 60;
 export const MAX_PRUNE_MAX_AGE_HOURS = 168;
 export const MAX_TELEMETRY_ERROR_CHARS = 200;
 export const MAX_TELEMETRY_RENDERER_CHARS = 120;
@@ -185,15 +186,20 @@ export function writeControlState(home, { claims_paused = false } = {}, { platfo
   }
 }
 
-function readDiskFreeMb(targetPath, statfsFn = statfsSync) {
+export function readDiskFreeMb(targetPath, statfsFn = statfsSync) {
   if (!targetPath || typeof statfsFn !== 'function') return null;
   try {
-    const probe = existsSync(targetPath) ? targetPath : path.dirname(targetPath);
+    let probe = path.resolve(String(targetPath));
+    for (let i = 0; i < 8 && !existsSync(probe); i += 1) {
+      const parent = path.dirname(probe);
+      if (parent === probe) break;
+      probe = parent;
+    }
     const fsStats = statfsFn(probe);
     const bsize = Number(fsStats?.bsize || 0);
     const bavail = Number(fsStats?.bavail ?? fsStats?.bfree ?? 0);
     if (!Number.isFinite(bsize) || !Number.isFinite(bavail) || bsize <= 0 || bavail < 0) return null;
-    return Math.round((bsize * bavail) / (1024 * 1024));
+    return Math.max(0, Math.round((bsize * bavail) / (1024 * 1024)));
   } catch {
     return null;
   }
@@ -307,17 +313,7 @@ export function buildRenderTelemetry({
   lastErrorSummary = null,
   lastFailedVersion = undefined,
 } = {}) {
-  let diskFreeMb = null;
-  if (home && existsSync(home)) {
-    try {
-      const sfs = statfsSync(home);
-      const bsize = Number(sfs.bsize || 0);
-      const bavail = Number(sfs.bavail ?? sfs.bfree ?? 0);
-      if (bsize > 0 && Number.isFinite(bavail)) {
-        diskFreeMb = Math.max(0, Math.round((bavail * bsize) / (1024 * 1024)));
-      }
-    } catch {}
-  }
+  const diskFreeMb = (home && existsSync(home)) ? readDiskFreeMb(home) : null;
 
   let resolvedFailedVersion = lastFailedVersion;
   if (resolvedFailedVersion === undefined && home) {
@@ -413,6 +409,7 @@ export function pruneWorkerCache({
   jobsDir = null,
   activeJobIds = null,
   maxAgeHours = DEFAULT_PRUNE_MAX_AGE_HOURS,
+  allowSubHour = false,
   nowMs = Date.now(),
   platform = process.platform,
 } = {}) {
@@ -422,7 +419,16 @@ export function pruneWorkerCache({
   const homeReal = realpathSync(home);
   const targetJobsDir = jobsDir || defaultJobsDir(home);
   const activeSet = new Set(Array.isArray(activeJobIds) ? activeJobIds : (activeJobIds instanceof Set ? [...activeJobIds] : []));
-  const safeHours = Math.max(MIN_PRUNE_MAX_AGE_HOURS, Math.min(MAX_PRUNE_MAX_AGE_HOURS, Math.floor(Number(maxAgeHours) || DEFAULT_PRUNE_MAX_AGE_HOURS)));
+  const rawHours = Number(maxAgeHours);
+  const safeHours = allowSubHour
+    ? Math.max(
+        MIN_INTERNAL_PRUNE_MAX_AGE_HOURS,
+        Math.min(MAX_PRUNE_MAX_AGE_HOURS, Number.isFinite(rawHours) && rawHours > 0 ? rawHours : DEFAULT_PRUNE_MAX_AGE_HOURS),
+      )
+    : Math.max(
+        MIN_PRUNE_MAX_AGE_HOURS,
+        Math.min(MAX_PRUNE_MAX_AGE_HOURS, Math.floor(rawHours) || DEFAULT_PRUNE_MAX_AGE_HOURS),
+      );
   const cutoffMs = Number(nowMs) - safeHours * 3_600_000;
 
   let freedBytes = 0;
@@ -436,7 +442,10 @@ export function pruneWorkerCache({
     isPathInsideRoot(childReal, parentReal, platform)
     && normCmp(childReal) !== normCmp(parentReal)
   );
-  const isTempDirName = (name) => typeof name === 'string' && (name.startsWith('.render_proxies-') || name.startsWith('.render_lanes-'));
+  const isTempDirName = (name) => (
+    typeof name === 'string'
+    && (name.startsWith('.render_proxies-') || name.startsWith('.render_lanes-') || name.startsWith('.source_contact-'))
+  );
 
   const tryRemoveConfinedDir = (dirPath, rootReal) => {
     let lst;

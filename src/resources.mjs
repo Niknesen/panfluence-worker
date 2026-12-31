@@ -11,6 +11,12 @@ export const DEFAULT_FIRST_RENDER_RAM_RATIO = 0.92;
 export const DEFAULT_CLAIM_RAM_USAGE_RATIO = 0.95;
 export const DEFAULT_ADDITIONAL_CLAIM_MIN_FREE_BYTES = Math.round(2.5 * (1024 ** 3));
 export const DEFAULT_RENDER_ACTIVE_CLAIM_MIN_FREE_BYTES = Math.round(4.0 * (1024 ** 3));
+export const DEFAULT_CONCURRENT_CLAIM_MIN_DISK_FREE_MB = 12_288;
+export const DEFAULT_IDLE_AUTO_PRUNE_DISK_FREE_MB = 2_048;
+export const DEFAULT_IDLE_HARD_MIN_DISK_FREE_MB = 1_024;
+export const DEFAULT_LOW_DISK_AUTO_PRUNE_MB = 6_144;
+export const DEFAULT_LOW_DISK_PRUNE_MAX_AGE_HOURS = 0.25;
+export const DEFAULT_LOW_DISK_PRUNE_COOLDOWN_MS = 60_000;
 export const MIN_RAM_PCT = 50;
 export const MAX_RAM_PCT = 98;
 export const MIN_CONCURRENT_RENDERS = 1;
@@ -320,21 +326,28 @@ export function canStartRenderSlot({
 }
 
 /**
- * Lightweight live RAM-adaptive authoring/job claim guard:
+ * Lightweight live RAM + disk-adaptive authoring/job claim guard:
  *  - Allows claiming up to maxConcurrentJobs in parallel for Stage 1-3 (bundle/voice/author).
- *  - Never blocks the 1st job (activeCount === 0) unless extreme OOM ceiling (>= 95% default) trips.
- *  - For additional concurrent jobs (activeCount >= 1) when live availableBytes is reported:
- *      * Stage 4 render active (activeRenderCount > 0): requires >= 4.0 GiB available RAM
- *      * No active render: requires >= 2.5 GiB available RAM
+ *  - Never blocks the 1st job (activeCount === 0) unless extreme OOM ceiling (>= 95% default)
+ *    or hard disk-full floor (< 1,024 MB default) trips.
+ *  - For additional concurrent jobs (activeCount >= 1):
+ *      * When live diskFreeMb is reported: requires >= 12,288 MB (12 GB) free disk headroom
+ *        so tight-SSD machines serialize 1-by-1 instead of ballooning swap + workspaces to ENOSPC.
+ *      * When live availableBytes is reported:
+ *          - Stage 4 render active (activeRenderCount > 0): requires >= 4.0 GiB available RAM
+ *          - No active render: requires >= 2.5 GiB available RAM
  */
 export function canClaimJobSlot({
   activeCount = 0,
   maxConcurrentJobs = 3,
   activeRenderCount = 0,
   memoryPressure = null,
+  diskFreeMb = null,
   maxRamUsageRatio = DEFAULT_CLAIM_RAM_USAGE_RATIO,
   minAvailableBytesForAdditional = DEFAULT_ADDITIONAL_CLAIM_MIN_FREE_BYTES,
   minAvailableBytesDuringRender = DEFAULT_RENDER_ACTIVE_CLAIM_MIN_FREE_BYTES,
+  minDiskFreeMbForAdditional = DEFAULT_CONCURRENT_CLAIM_MIN_DISK_FREE_MB,
+  minDiskFreeMbForIdle = DEFAULT_IDLE_HARD_MIN_DISK_FREE_MB,
 } = {}) {
   const active = Math.max(0, Number(activeCount || 0));
   const cap = Math.max(1, Number(maxConcurrentJobs || 1));
@@ -352,6 +365,25 @@ export function canClaimJobSlot({
     && Number.isFinite(Number(memoryPressure.availableBytes)),
   );
   const availableBytes = hasRealAvailableBytes ? Math.max(0, Number(memoryPressure.availableBytes)) : null;
+  const hasDiskFree = (
+    diskFreeMb !== null
+    && diskFreeMb !== undefined
+    && diskFreeMb !== ''
+    && typeof diskFreeMb !== 'boolean'
+    && Number.isFinite(Number(diskFreeMb))
+    && Number(diskFreeMb) >= 0
+  );
+  const normalizedDiskFreeMb = hasDiskFree ? Math.round(Number(diskFreeMb)) : null;
+  const parseNonNegInt = (raw, fallback) => (
+    raw !== null && raw !== undefined && raw !== '' && typeof raw !== 'boolean' && Number.isFinite(Number(raw))
+      ? Math.max(0, Math.round(Number(raw)))
+      : fallback
+  );
+  const minIdleDiskMb = parseNonNegInt(minDiskFreeMbForIdle, DEFAULT_IDLE_HARD_MIN_DISK_FREE_MB);
+  const minAdditionalDiskMb = Math.max(
+    minIdleDiskMb,
+    parseNonNegInt(minDiskFreeMbForAdditional, DEFAULT_CONCURRENT_CLAIM_MIN_DISK_FREE_MB),
+  );
 
   if (active >= cap) {
     return {
@@ -364,6 +396,8 @@ export function canClaimJobSlot({
       maxRamUsageRatio: effectiveMaxRamRatio,
       availableBytes,
       requiredAvailableBytes: null,
+      diskFreeMb: normalizedDiskFreeMb,
+      requiredDiskFreeMb: null,
     };
   }
 
@@ -378,7 +412,42 @@ export function canClaimJobSlot({
       maxRamUsageRatio: effectiveMaxRamRatio,
       availableBytes,
       requiredAvailableBytes: null,
+      diskFreeMb: normalizedDiskFreeMb,
+      requiredDiskFreeMb: null,
     };
+  }
+
+  if (normalizedDiskFreeMb !== null) {
+    if (active === 0 && normalizedDiskFreeMb < minIdleDiskMb) {
+      return {
+        allowed: false,
+        reason: 'disk_full',
+        activeCount: active,
+        maxConcurrentJobs: cap,
+        activeRenderCount: renders,
+        usedRatio,
+        maxRamUsageRatio: effectiveMaxRamRatio,
+        availableBytes,
+        requiredAvailableBytes: null,
+        diskFreeMb: normalizedDiskFreeMb,
+        requiredDiskFreeMb: minIdleDiskMb,
+      };
+    }
+    if (active >= 1 && normalizedDiskFreeMb < minAdditionalDiskMb) {
+      return {
+        allowed: false,
+        reason: 'low_disk_concurrent',
+        activeCount: active,
+        maxConcurrentJobs: cap,
+        activeRenderCount: renders,
+        usedRatio,
+        maxRamUsageRatio: effectiveMaxRamRatio,
+        availableBytes,
+        requiredAvailableBytes: null,
+        diskFreeMb: normalizedDiskFreeMb,
+        requiredDiskFreeMb: minAdditionalDiskMb,
+      };
+    }
   }
 
   if (active >= 1 && availableBytes !== null) {
@@ -396,6 +465,8 @@ export function canClaimJobSlot({
         maxRamUsageRatio: effectiveMaxRamRatio,
         availableBytes,
         requiredAvailableBytes: minFreeBytes,
+        diskFreeMb: normalizedDiskFreeMb,
+        requiredDiskFreeMb: null,
       };
     }
   }
@@ -410,6 +481,8 @@ export function canClaimJobSlot({
     maxRamUsageRatio: effectiveMaxRamRatio,
     availableBytes,
     requiredAvailableBytes: null,
+    diskFreeMb: normalizedDiskFreeMb,
+    requiredDiskFreeMb: null,
   };
 }
 
