@@ -17,7 +17,7 @@ import path from 'node:path';
 import { promisify } from 'node:util';
 import { gunzipSync } from 'node:zlib';
 import { atomicWriteFile } from './checkpoint.mjs';
-import { buildSpawnSpec, detectCommand, panfluenceHome } from './platform.mjs';
+import { buildSpawnSpec, detectCommand, isTransientExecTimeoutError, panfluenceHome } from './platform.mjs';
 
 const execFileAsync = promisify(execFileCb);
 
@@ -30,7 +30,7 @@ export const MAX_UPDATE_EXTRACTED_BYTES = 50 * 1024 * 1024;
 export const MAX_UPDATE_TAR_ENTRIES = 2000;
 export const MAX_UPDATE_REDIRECTS = 3;
 export const UPDATE_DOWNLOAD_TIMEOUT_MS = 60_000;
-export const UPDATE_SANITY_TIMEOUT_MS = 10_000;
+export const UPDATE_SANITY_TIMEOUT_MS = 45_000;
 
 export const ALLOWED_CODELOAD_TAG_URL_RE = /^https:\/\/codeload\.github\.com\/Niknesen\/panfluence-worker\/tar\.gz\/refs\/tags\/v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))$/;
 export const ALLOWED_GITHUB_TAG_URL_RE = /^https:\/\/github\.com\/Niknesen\/panfluence-worker\/archive\/refs\/tags\/v((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))\.tar\.gz$/;
@@ -941,6 +941,7 @@ export async function performSelfUpdate({
   platform = process.platform,
   fetchFn = globalThis.fetch,
   execFileFn = execFileAsync,
+  sanityTimeoutMs = UPDATE_SANITY_TIMEOUT_MS,
   log = () => {},
 } = {}) {
   if (activeJobCount > 0) {
@@ -1016,12 +1017,26 @@ export async function performSelfUpdate({
       });
     }
 
-    // Live sanity check: run staged worker --version and require exact match
-    const { stdout } = await execFileFn(nodePath, [stagedEntry, '--version'], {
-      timeout: UPDATE_SANITY_TIMEOUT_MS,
-      windowsHide: true,
-    });
-    const reportedVersion = String(stdout || '').trim();
+    // Live sanity check: run staged worker --version and require exact match.
+    // Retry once if killed by timeout/signal (e.g. macOS DarkWake sleep mid-check).
+    let stdout = '';
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      try {
+        const res = await execFileFn(nodePath, [stagedEntry, '--version'], {
+          timeout: sanityTimeoutMs,
+          windowsHide: true,
+        });
+        stdout = String(res?.stdout || '');
+        break;
+      } catch (sanityErr) {
+        if (attempt === 1 && isTransientExecTimeoutError(sanityErr)) {
+          log(`Staged sanity check interrupted (${sanityErr?.signal || sanityErr?.code || 'timeout'}); retrying once...`);
+          continue;
+        }
+        throw sanityErr;
+      }
+    }
+    const reportedVersion = stdout.trim();
     if (reportedVersion !== cleanTarget) {
       throw new Error(`Staged sanity check failed (--version printed '${reportedVersion}', expected '${cleanTarget}')`);
     }

@@ -40,12 +40,12 @@ function makeFakeChild() {
 describe('v1.1.19 F658: First-Principles Physical-RAM Concurrency Sizing & macOS caffeinate -i -m -s', () => {
   it('bumps package.json, WORKER_VERSION, and dist/cli.mjs --version to 1.1.19', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.19');
-    assert.equal(WORKER_VERSION, '1.1.19');
+    assert.equal(pkg.version, '1.1.20');
+    assert.equal(WORKER_VERSION, '1.1.20');
     const distCli = new URL('../dist/cli.mjs', import.meta.url).pathname;
     if (existsSync(distCli)) {
       const out = execFileSync(process.execPath, [distCli, '--version'], { encoding: 'utf8' }).trim();
-      assert.equal(out, '1.1.19');
+      assert.equal(out, '1.1.20');
     }
   });
 

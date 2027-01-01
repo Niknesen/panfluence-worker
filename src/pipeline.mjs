@@ -1029,6 +1029,7 @@ export async function executeJob({
   ffmpegThreads = computeFfmpegThreads(hostInfo?.cpu_count),
   voiceMutex = null,
   renderSemaphore = null,
+  beforeAuthoring = null,
   authorFn = runLocalAuthoring,
   voiceFn = prepareVoiceTrack,
   transcribeFn = buildWordsManifest,
@@ -1488,6 +1489,9 @@ export async function executeJob({
             30,
             resumeSess ? 'Picking up in the edit bay' : 'Forging your reel',
           );
+        }
+        if (typeof beforeAuthoring === 'function') {
+          await beforeAuthoring();
         }
         authored = await authorFn({
           bundle,

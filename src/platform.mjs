@@ -88,10 +88,28 @@ export function selectWindowsCandidate(lines) {
   return [...cleaned].sort((a, b) => rank(a) - rank(b))[0];
 }
 
+export const DEFAULT_DETECT_TIMEOUT_MS = 5_000;
+export const DEFAULT_DETECT_RETRY_TIMEOUT_MS = 15_000;
+
+/**
+ * Distinguish a transient subprocess timeout/signal interruption (e.g. macOS DarkWake sleep
+ * mid-exec) from a genuine "command not found" (ENOENT or non-zero exit code).
+ */
+export function isTransientExecTimeoutError(err) {
+  if (!err || typeof err !== 'object') return false;
+  if (err.code === 'ENOENT' || err.code === 'EACCES') return false;
+  if (err.killed === true) return true;
+  if (err.code === 'ETIMEDOUT' || err.errno === 'ETIMEDOUT') return true;
+  if (typeof err.signal === 'string' && err.signal.length > 0) return true;
+  if (/\btimed?\s*out\b|\betimedout\b/i.test(String(err.message || ''))) return true;
+  return false;
+}
+
 export async function detectCommand(name, {
   platform = process.platform,
   execFileFn = execFileAsync,
-  timeoutMs = 5000,
+  timeoutMs = DEFAULT_DETECT_TIMEOUT_MS,
+  retryTimeoutMs = Math.max(timeoutMs * 3, DEFAULT_DETECT_RETRY_TIMEOUT_MS),
   filterCandidate = null,
 } = {}) {
   if (!/^[A-Za-z0-9._-]+$/.test(name)) {
@@ -99,17 +117,24 @@ export async function detectCommand(name, {
   }
   const isWin = platform === 'win32';
   const locator = isWin ? 'where.exe' : 'which';
-  try {
-    const { stdout } = await execFileFn(locator, [name], { timeout: timeoutMs, windowsHide: true });
-    let lines = String(stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    if (typeof filterCandidate === 'function') {
-      lines = lines.filter(filterCandidate);
+  const timeouts = [timeoutMs, retryTimeoutMs];
+  for (let attempt = 0; attempt < timeouts.length; attempt += 1) {
+    try {
+      const { stdout } = await execFileFn(locator, [name], { timeout: timeouts[attempt], windowsHide: true });
+      let lines = String(stdout || '').split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+      if (typeof filterCandidate === 'function') {
+        lines = lines.filter(filterCandidate);
+      }
+      if (!lines.length) return null;
+      return isWin ? selectWindowsCandidate(lines) : lines[0];
+    } catch (err) {
+      if (attempt === 0 && isTransientExecTimeoutError(err)) {
+        continue;
+      }
+      return null;
     }
-    if (!lines.length) return null;
-    return isWin ? selectWindowsCandidate(lines) : lines[0];
-  } catch {
-    return null;
   }
+  return null;
 }
 
 export function quoteWindowsCmdArg(value) {
@@ -208,21 +233,29 @@ export function spawnTool(commandPath, args, options = {}) {
 export async function probeCommandVersion(commandPath, {
   platform = process.platform,
   execFileFn = execFileAsync,
-  timeoutMs = 5000,
+  timeoutMs = DEFAULT_DETECT_TIMEOUT_MS,
+  retryTimeoutMs = Math.max(timeoutMs * 3, DEFAULT_DETECT_RETRY_TIMEOUT_MS),
 } = {}) {
   if (!commandPath) return '';
-  try {
-    const spec = buildSpawnSpec(commandPath, ['--version'], { platform });
-    const { stdout, stderr } = await execFileFn(spec.command, spec.args, {
-      timeout: timeoutMs,
-      windowsHide: spec.windowsHide,
-      windowsVerbatimArguments: spec.windowsVerbatimArguments,
-    });
-    const first = String(stdout || stderr || '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
-    return first.slice(0, 80);
-  } catch {
-    return '';
+  const spec = buildSpawnSpec(commandPath, ['--version'], { platform });
+  const timeouts = [timeoutMs, retryTimeoutMs];
+  for (let attempt = 0; attempt < timeouts.length; attempt += 1) {
+    try {
+      const { stdout, stderr } = await execFileFn(spec.command, spec.args, {
+        timeout: timeouts[attempt],
+        windowsHide: spec.windowsHide,
+        windowsVerbatimArguments: spec.windowsVerbatimArguments,
+      });
+      const first = String(stdout || stderr || '').split(/\r?\n/).map((l) => l.trim()).find(Boolean) || '';
+      return first.slice(0, 80);
+    } catch (err) {
+      if (attempt === 0 && isTransientExecTimeoutError(err)) {
+        continue;
+      }
+      return '';
+    }
   }
+  return '';
 }
 
 const AUTH_UNKNOWN_CMD_RE = /unknown\s+command|unrecognized\s+(?:option|argument|subcommand)|invalid\s+subcommand|no\s+such\s+subcommand/i;
@@ -783,6 +816,77 @@ export async function collectHostInfo({
     ...(codexAuth ? { codex_auth_status: codexAuth.status, codex_auth_issue: codexAuth.status === 'ai_login' } : {}),
     worker_version: WORKER_VERSION,
   };
+}
+
+/**
+ * Re-detect any missing local AI CLI (Claude Code / Codex) on an existing hostInfo snapshot.
+ * Mutates hostInfo in place when a missing CLI is found, and preserves a valid binary path
+ * even if `--version` times out (e.g. across macOS DarkWake sleep).
+ */
+export async function refreshMissingAiTools(hostInfo, {
+  platform = (hostInfo?.os_platform && hostInfo.os_platform !== 'unknown') ? hostInfo.os_platform : process.platform,
+  execFileFn = execFileAsync,
+  detectCommandFn = detectCommand,
+  probeCommandVersionFn = probeCommandVersion,
+  probeAuth = false,
+  log = () => {},
+} = {}) {
+  if (!hostInfo || typeof hostInfo !== 'object') {
+    return { refreshed: false, foundClaude: false, foundCodex: false };
+  }
+  const needClaude = !hostInfo.has_claude || hostInfo.claude_path === null || hostInfo.claude_path === '';
+  const needCodex = !hostInfo.has_codex || hostInfo.codex_path === null || hostInfo.codex_path === '';
+  if (!needClaude && !needCodex) {
+    return { refreshed: false, foundClaude: false, foundCodex: false };
+  }
+
+  const [claudePath, codexPath] = await Promise.all([
+    needClaude ? detectCommandFn('claude', { platform, execFileFn }).catch(() => null) : Promise.resolve(null),
+    needCodex ? detectCommandFn('codex', { platform, execFileFn }).catch(() => null) : Promise.resolve(null),
+  ]);
+
+  let foundClaude = false;
+  let foundCodex = false;
+
+  if (needClaude && claudePath) {
+    hostInfo.has_claude = true;
+    hostInfo.claude_path = claudePath;
+    const version = await probeCommandVersionFn(claudePath, { platform, execFileFn }).catch(() => '');
+    if (version) hostInfo.claude_version = version;
+    if (probeAuth) {
+      const auth = await probeClaudeAuthStatus(claudePath, { platform, execFileFn }).catch(() => null);
+      if (auth) {
+        hostInfo.claude_auth_status = auth.status;
+        hostInfo.claude_auth_issue = auth.status === 'ai_login';
+      }
+    } else if (hostInfo.claude_auth_status === 'missing') {
+      hostInfo.claude_auth_status = 'unknown';
+      hostInfo.claude_auth_issue = false;
+    }
+    foundClaude = true;
+    log(`Recovered missing local CLI: claude=${hostInfo.claude_version || claudePath}`);
+  }
+
+  if (needCodex && codexPath) {
+    hostInfo.has_codex = true;
+    hostInfo.codex_path = codexPath;
+    const version = await probeCommandVersionFn(codexPath, { platform, execFileFn }).catch(() => '');
+    if (version) hostInfo.codex_version = version;
+    if (probeAuth) {
+      const auth = await probeCodexAuthStatus(codexPath, { platform, execFileFn }).catch(() => null);
+      if (auth) {
+        hostInfo.codex_auth_status = auth.status;
+        hostInfo.codex_auth_issue = auth.status === 'ai_login';
+      }
+    } else if (hostInfo.codex_auth_status === 'missing') {
+      hostInfo.codex_auth_status = 'unknown';
+      hostInfo.codex_auth_issue = false;
+    }
+    foundCodex = true;
+    log(`Recovered missing local CLI: codex=${hostInfo.codex_version || codexPath}`);
+  }
+
+  return { refreshed: true, foundClaude, foundCodex };
 }
 
 export class WorkerInterruptedError extends Error {

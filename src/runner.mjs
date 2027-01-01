@@ -11,7 +11,7 @@ import { createAiUsageTracker } from './ai-usage.mjs';
 import { getAiAuthHealthSnapshot } from './director.mjs';
 import { createWakeLock } from './wake-lock.mjs';
 import { executeJob, isResumableJobError, sweepStaleJobDirs, WorkerInterruptedError, WorkerJobAbortedError } from './pipeline.mjs';
-import { abortErrorFromSignal, heartbeatFilePath, isPathInsideRoot, jobsDir as defaultJobsDir, linkAbortSignals, panfluenceHome, pidFilePath, safeJobPath } from './platform.mjs';
+import { abortErrorFromSignal, heartbeatFilePath, isPathInsideRoot, jobsDir as defaultJobsDir, linkAbortSignals, panfluenceHome, pidFilePath, refreshMissingAiTools, safeJobPath } from './platform.mjs';
 import {
   buildRenderTelemetry,
   collectDiagnostics,
@@ -56,6 +56,7 @@ import {
 export const DEFAULT_BOOTSTRAP_HEARTBEAT_MS = 30_000;
 export const DEFAULT_DETERMINISTIC_MAX_BACKOFF_MS = 300_000;
 export const DEFAULT_BACKOFF_HEARTBEAT_CHUNK_MS = 30_000;
+export const DEFAULT_AI_TOOL_REDETECT_INTERVAL_MS = 2 * 60 * 1000;
 export const DEFAULT_WAKE_WATCH_INTERVAL_MS = 15_000;
 export const DEFAULT_WAKE_JUMP_THRESHOLD_MS = 20_000;
 
@@ -211,6 +212,8 @@ export class WorkerRunner {
     lowDiskPruneMaxAgeHours = DEFAULT_LOW_DISK_PRUNE_MAX_AGE_HOURS,
     lowDiskPruneCooldownMs = DEFAULT_LOW_DISK_PRUNE_COOLDOWN_MS,
     executeJobFn = executeJob,
+    refreshMissingAiToolsFn = refreshMissingAiTools,
+    aiToolRedetectIntervalMs = DEFAULT_AI_TOOL_REDETECT_INTERVAL_MS,
     usageTracker = null,
     wakeLock = null,
     claimsPaused = null,
@@ -281,6 +284,10 @@ export class WorkerRunner {
       : DEFAULT_LOW_DISK_PRUNE_MAX_AGE_HOURS;
     this.lowDiskPruneCooldownMs = parseNonNegInt(lowDiskPruneCooldownMs, DEFAULT_LOW_DISK_PRUNE_COOLDOWN_MS);
     this.executeJobFn = executeJobFn;
+    this.refreshMissingAiToolsFn = refreshMissingAiToolsFn;
+    this.aiToolRedetectIntervalMs = parseNonNegInt(aiToolRedetectIntervalMs, DEFAULT_AI_TOOL_REDETECT_INTERVAL_MS);
+    this._lastAiToolRedetectAt = this.nowFn();
+    this._aiToolRedetectPromise = null;
     this.log = log;
     this.usageTracker = usageTracker || (this.dryRun ? null : createAiUsageTracker({ hostInfo: this.hostInfo, nowFn: this.nowFn, env: this.env }));
     this.wakeLock = wakeLock || createWakeLock({ enabled: !this.dryRun, log: this.log });
@@ -640,7 +647,47 @@ export class WorkerRunner {
     }
   }
 
+  async refreshMissingAiToolsIfNeeded({ force = false } = {}) {
+    if (!this.hostInfo || this.dryRun || typeof this.refreshMissingAiToolsFn !== 'function') {
+      return { refreshed: false, foundClaude: false, foundCodex: false };
+    }
+    const claudeMissing = !this.hostInfo.has_claude || this.hostInfo.claude_path === null || this.hostInfo.claude_path === '';
+    const codexMissing = !this.hostInfo.has_codex || this.hostInfo.codex_path === null || this.hostInfo.codex_path === '';
+    if (!claudeMissing && !codexMissing) {
+      return { refreshed: false, foundClaude: false, foundCodex: false };
+    }
+    if (this._aiToolRedetectPromise) {
+      return await this._aiToolRedetectPromise;
+    }
+    const now = this.nowFn();
+    if (now < this._lastAiToolRedetectAt) {
+      this._lastAiToolRedetectAt = now;
+    }
+    const elapsed = now - this._lastAiToolRedetectAt;
+    if (!force && elapsed < this.aiToolRedetectIntervalMs) {
+      return { refreshed: false, foundClaude: false, foundCodex: false };
+    }
+    this._lastAiToolRedetectAt = now;
+    const promise = (async () => {
+      try {
+        const res = await this.refreshMissingAiToolsFn(this.hostInfo, { log: this.log });
+        return res || { refreshed: false, foundClaude: false, foundCodex: false };
+      } catch (err) {
+        this.log(`AI CLI re-detection warning: ${err?.message || err}`);
+        return { refreshed: false, foundClaude: false, foundCodex: false };
+      } finally {
+        if (this._aiToolRedetectPromise === promise) {
+          this._aiToolRedetectPromise = null;
+        }
+      }
+    })();
+    this._aiToolRedetectPromise = promise;
+    return await promise;
+  }
+
   async _sendHeartbeat(active = null, { retry = true, memoryPressure = null } = {}) {
+    // Non-blocking throttled refresh so lease/status heartbeats are never stalled by subprocess I/O.
+    void this.refreshMissingAiToolsIfNeeded({ force: false });
     this._refreshUsageBestEffort({ force: false });
     const res = await this.client.heartbeat(this._heartbeatPayload(active, memoryPressure), { retry });
     this._recordHeartbeatFile(memoryPressure);
@@ -1301,6 +1348,9 @@ export class WorkerRunner {
           throw new WorkerInterruptedError('Worker stopping; skipping job retry after cooldown');
         }
         await this.executeJobFn({
+          beforeAuthoring: async () => {
+            await this.refreshMissingAiToolsIfNeeded({ force: true });
+          },
           client: this.client,
           claim,
           runtime: this.runtime,
@@ -1504,6 +1554,7 @@ export class WorkerRunner {
             this._wakeReconnectNeeded = false;
             if (wasWake) {
               backoffMs = this.pollMs;
+              await this.refreshMissingAiToolsIfNeeded({ force: true });
             }
             const wakeMem = await this.readMemoryPressureFn().catch(() => null);
             try {
