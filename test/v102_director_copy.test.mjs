@@ -51,7 +51,7 @@ function directorHelpers() {
 
 describe("v1.0.2 Director timeout, salvage, failure visibility, live progress, and clean studio copy", () => {
   it("bumps WORKER_VERSION to 1.0.2 and DIRECTOR_TIMEOUT_MS to 1_500_000 (25 min)", () => {
-    assert.equal(WORKER_VERSION, '1.1.18');
+    assert.equal(WORKER_VERSION, '1.1.19');
     assert.equal(DIRECTOR_TIMEOUT_MS, 2_700_000);
   });
 

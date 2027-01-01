@@ -19,7 +19,7 @@ export const WIN_WAKE_LOCK_PS = [
  * Tiny, zero-dependency, fail-open, refcounted OS sleep inhibitor.
  * Held ONLY while activeJobs > 0; released cleanly when idle or on shutdown.
  *
- * - macOS:   /usr/bin/caffeinate -i -s -w <pid> (auto-releases if node dies; display may still dim)
+ * - macOS:   /usr/bin/caffeinate -i -m -s -w <pid> (prevent idle, disk, and AC system sleep; auto-releases if node dies; display may still dim)
  * - Windows: hidden PowerShell calling SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
  *            blocked on stdin EOF (auto-releases cleanly if node exits or crashes)
  * - Linux:   best-effort systemd-inhibit --what=idle:sleep --mode=block cat (no-op if unavailable)
@@ -42,7 +42,7 @@ export function createWakeLock({
 
     if (platform === 'darwin') {
       cmd = '/usr/bin/caffeinate';
-      args = ['-i', '-s', '-w', String(pid)];
+      args = ['-i', '-m', '-s', '-w', String(pid)];
       stdio = 'ignore';
     } else if (platform === 'win32') {
       cmd = 'powershell.exe';

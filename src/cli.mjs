@@ -8,7 +8,7 @@ import {
   MIN_RAM_PCT,
 } from './resources.mjs';
 
-export const WORKER_VERSION = '1.1.18';
+export const WORKER_VERSION = '1.1.19';
 export const DEFAULT_API_URL = 'https://panfluence.com';
 export const DEFAULT_POLL_MS = 5000;
 export const DEFAULT_MAX_BACKOFF_MS = 60000;

@@ -50,7 +50,7 @@ function tmpDir(prefix = 'pf-v030-') {
 
 describe('v0.3.0 CLI parsing & flags', () => {
   it('bumps worker version to 0.3.0 and supports management + foreground + max-renders flags', () => {
-    assert.equal(WORKER_VERSION, '1.1.18');
+    assert.equal(WORKER_VERSION, '1.1.19');
 
     const fg = parseArgs(['--foreground', '--token=pflw_test_token_123456', '--max-renders=2'], {});
     assert.equal(fg.foreground, true);
@@ -453,7 +453,7 @@ describe('v0.3.0 WorkerRunner RAM guard & heartbeat telemetry', () => {
       await runner.run();
       assert.equal(claimCalls, 0, 'Must NOT claim a job when RAM >= 95%');
       assert.ok(heartbeats.length >= 1);
-      assert.equal(heartbeats[0].max_concurrent_jobs, 3);
+      assert.equal(heartbeats[0].max_concurrent_jobs, 2);
       assert.equal(heartbeats[0].max_concurrent_renders, 2);
       assert.equal(heartbeats[0].background_service, true);
       assert.equal(heartbeats[0].ram_used_pct, 97);

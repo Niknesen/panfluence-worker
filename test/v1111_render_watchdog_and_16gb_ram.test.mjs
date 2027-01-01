@@ -54,8 +54,8 @@ function findFfmpeg() {
 describe('F638 v1.1.11: Proxy timeout realism, 120s page.goto watchdog, unproxied lane safety, universal 3-tier & live RAM-adaptive concurrency', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.11', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.18');
-    assert.equal(WORKER_VERSION, '1.1.18');
+    assert.equal(pkg.version, '1.1.19');
+    assert.equal(WORKER_VERSION, '1.1.19');
   });
 
   it('Fix 1: computeProxyTimeoutMs and computeProxyTotalBudgetMs give realistic HW/SW/total budgets for 30s, 111.6s, and 300s clips', () => {
@@ -307,28 +307,33 @@ describe('F638 v1.1.11: Proxy timeout realism, 120s page.goto watchdog, unproxie
     }
   });
 
-  it('Fix 3b: computeMaxConcurrentJobs applies universal 3-tier RAM/CPU caps (weak->1, mid->2, pro->3) with override preserved', () => {
-    // Weak PC: <= 12.5 GiB RAM OR <= 4 CPU cores -> 1 job at a time
+  it('Fix 3b: computeMaxConcurrentJobs applies first-principles physical-RAM tiers (<=20GB->1, 21-36GB->2, >36GB->3) with override preserved', () => {
+    // <= 20 GiB RAM OR <= 4 CPU cores -> 1 job at a time (never 2 on 8/16/18/20 GB laptops!)
     assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 8 * GIB, cpuCount: 4 }), 1);
     assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 8 * GIB, cpuCount: 8 }), 1);
     assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 12 * GIB, cpuCount: 8 }), 1);
     assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 12.5 * GIB, cpuCount: 10 }), 1);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 14 * GIB, cpuCount: 6 }), 1);
     assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 16 * GIB, cpuCount: 4 }), 1);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 16 * GIB, cpuCount: 5 }), 1);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 16 * GIB, cpuCount: 10 }), 1);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 18 * GIB, cpuCount: 11 }), 1);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 18.5 * GIB, cpuCount: 12 }), 1);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 20 * GIB, cpuCount: 8 }), 1);
     assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 32 * GIB, cpuCount: 4 }), 1);
 
-    // Mid-range laptop: > 12.5 GiB and <= 20 GiB RAM with >= 5 cores (or > 20 GiB with 5 cores) -> 2 jobs
-    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 14 * GIB, cpuCount: 6 }), 2);
-    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 16 * GIB, cpuCount: 5 }), 2);
-    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 16 * GIB, cpuCount: 10 }), 2);
-    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 18 * GIB, cpuCount: 11 }), 2);
-    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 18.5 * GIB, cpuCount: 12 }), 2);
-    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 20 * GIB, cpuCount: 8 }), 2);
+    // 21-36 GiB RAM with >= 5 cores (or > 36 GiB with 5 cores) -> 2 jobs
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 21 * GIB, cpuCount: 6 }), 2);
     assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 24 * GIB, cpuCount: 5 }), 2);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 24 * GIB, cpuCount: 6 }), 2);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 24 * GIB, cpuCount: 10 }), 2);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 32 * GIB, cpuCount: 12 }), 2);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 36 * GIB, cpuCount: 12 }), 2);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 48 * GIB, cpuCount: 5 }), 2);
 
-    // Pro / Workstation: > 20 GiB RAM and >= 6 CPU cores -> 3 jobs
-    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 24 * GIB, cpuCount: 6 }), 3);
-    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 24 * GIB, cpuCount: 10 }), 3);
-    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 32 * GIB, cpuCount: 12 }), 3);
+    // Pro / Workstation: > 36 GiB RAM and >= 6 CPU cores -> 3 jobs
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 48 * GIB, cpuCount: 6 }), 3);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 48 * GIB, cpuCount: 12 }), 3);
     assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 64 * GIB, cpuCount: 16 }), 3);
 
     // Explicit --max-jobs=N override and minJobs floor still work
@@ -410,7 +415,7 @@ describe('F638 v1.1.11: Proxy timeout realism, 120s page.goto watchdog, unproxie
     assert.equal(unknownMem.allowed, true);
   });
 
-  it('Fix 3c (WorkerRunner E2E): 16GB runner caps default maxConcurrentJobs=2, allows 1st idle job, defers 2nd job during Stage 4 when <4 GiB free, then claims once RAM recovers', async () => {
+  it('Fix 3c (WorkerRunner E2E): 24GB runner caps default maxConcurrentJobs=2 (16GB=1, 48GB=3), allows 1st idle job, defers 2nd job during Stage 4 when <4 GiB free, then claims once RAM recovers', async () => {
     const tmp = makeTmpDir('pf-v1111-runner-');
     try {
       const jobsDir = path.join(tmp, 'jobs');
@@ -444,21 +449,21 @@ describe('F638 v1.1.11: Proxy timeout realism, 120s page.goto watchdog, unproxie
         client,
         runtime: { home: tmp, jobsDir },
         hostInfo: {
-          machine_id: 'm_16gb_adaptive',
-          hostname: 'mbp-16gb',
+          machine_id: 'm_24gb_adaptive',
+          hostname: 'mbp-24gb',
           os_platform: 'darwin',
           arch: 'arm64',
           cpu_count: 10,
-          ram_gb: 16,
+          ram_gb: 24,
           worker_version: WORKER_VERSION,
         },
         pollMs: 15,
         renderRamPollMs: 15,
         home: tmp,
         readMemoryPressureFn: async () => ({
-          totalBytes: 16 * GIB,
+          totalBytes: 24 * GIB,
           availableBytes,
-          usedBytes: Math.max(0, 16 * GIB - availableBytes),
+          usedBytes: Math.max(0, 24 * GIB - availableBytes),
           usedRatio,
           freeRatio: 1 - usedRatio,
           source: 'memory_pressure',
@@ -482,9 +487,19 @@ describe('F638 v1.1.11: Proxy timeout realism, 120s page.goto watchdog, unproxie
         log: (m) => logs.push(m),
       });
 
-      // Verify 16 GB laptop default concurrency cap is 2 (and weak 8GB / pro 24GB tiers in WorkerRunner)
+      // Verify first-principles physical-RAM tiers in WorkerRunner (<=20GB -> 1, 21-36GB -> 2, >36GB -> 3)
       assert.equal(runner.maxConcurrentJobs, 2);
-      assert.equal(runner.maxConcurrentRenders, 1);
+      assert.equal(runner.maxConcurrentRenders, 2);
+
+      const laptop16Runner = new WorkerRunner({
+        client,
+        runtime: { home: tmp, jobsDir },
+        hostInfo: { machine_id: 'm_16gb', hostname: 'mbp-16gb', os_platform: 'darwin', arch: 'arm64', cpu_count: 10, ram_gb: 16, worker_version: WORKER_VERSION },
+        home: tmp,
+        log: () => {},
+      });
+      assert.equal(laptop16Runner.maxConcurrentJobs, 1);
+      assert.equal(laptop16Runner.maxConcurrentRenders, 1);
 
       const weakRunner = new WorkerRunner({
         client,
@@ -498,7 +513,7 @@ describe('F638 v1.1.11: Proxy timeout realism, 120s page.goto watchdog, unproxie
       const proRunner = new WorkerRunner({
         client,
         runtime: { home: tmp, jobsDir },
-        hostInfo: { machine_id: 'm_pro', hostname: 'studio-24', os_platform: 'darwin', arch: 'arm64', cpu_count: 10, ram_gb: 24, worker_version: WORKER_VERSION },
+        hostInfo: { machine_id: 'm_pro', hostname: 'studio-48', os_platform: 'darwin', arch: 'arm64', cpu_count: 12, ram_gb: 48, worker_version: WORKER_VERSION },
         home: tmp,
         log: () => {},
       });

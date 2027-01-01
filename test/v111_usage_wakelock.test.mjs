@@ -44,8 +44,8 @@ function makeFakeChild(opts = {}) {
 
 test('v1.1.1 version matches package.json and WORKER_VERSION', () => {
   const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-  assert.equal(pkg.version, '1.1.18');
-  assert.equal(WORKER_VERSION, '1.1.18');
+  assert.equal(pkg.version, '1.1.19');
+  assert.equal(WORKER_VERSION, '1.1.19');
 });
 
 test('ai-usage: probeClaudeUsage reads ~/.claude/.credentials.json with exact Anthropic headers and strips secrets', async () => {
@@ -368,7 +368,7 @@ test('wake-lock: macOS caffeinate, Windows PowerShell SetThreadExecutionState, L
   assert.equal(macLock.acquire(), 1);
   assert.equal(macSpawns.length, 1);
   assert.equal(macSpawns[0].cmd, '/usr/bin/caffeinate');
-  assert.deepEqual(macSpawns[0].args, ['-i', '-s', '-w', '4242']);
+  assert.deepEqual(macSpawns[0].args, ['-i', '-m', '-s', '-w', '4242']);
   assert.equal(macSpawns[0].child.unreffed, true);
   assert.equal(macLock.isHeld, true);
 

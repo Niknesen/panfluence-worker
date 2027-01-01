@@ -49,11 +49,12 @@ export function computeMaxConcurrentRenders({
 }
 
 /**
- * Universal 3-tier concurrency cap for claimed jobs (weak / mid / pro machines):
- *  - Weak PC (<= 12.5 GiB RAM — e.g. 8 GB / 12 GB laptops — OR <= 4 CPU cores): 1 job at a time
- *  - Mid-range laptop (> 12.5 GiB and <= 20 GiB RAM — e.g. 16 GB / 18 GB Macs & Windows laptops —
- *    with >= 5 cores, or > 20 GiB with 5 cores): 2 parallel jobs (1 render + 1 authoring, zero swap thrash)
- *  - Pro / Workstation (> 20 GiB RAM — e.g. 24 GB / 32 GB / 64 GB+ — and >= 6 CPU cores): 3 parallel jobs
+ * First-principles physical-RAM concurrency cap for claimed jobs:
+ * Each Stage 3/4 job peaks at ~6-9 GiB RSS (Claude/Codex + Chromium + FFmpeg/Metal) plus ~4 GiB OS overhead.
+ *  - <= 20 GiB RAM (8 / 12 / 16 / 18 / 20 GiB laptops) OR <= 4 CPU cores: 1 job at a time (zero swap thrash)
+ *  - 21-36 GiB RAM (> 20 GiB and <= 36 GiB, e.g. 24 / 32 / 36 GiB machines) with >= 5 cores,
+ *    or > 36 GiB with 5 cores: 2 parallel jobs
+ *  - > 36 GiB RAM (e.g. 48 / 64 / 128 GiB+ workstations) and >= 6 CPU cores: 3 parallel jobs
  *  - Optional --max-jobs=N override (clamped to 1..6), always raised to at least minJobs
  *    (e.g., maxConcurrentRenders so --max-renders=N always works intuitively).
  */
@@ -76,9 +77,9 @@ export function computeMaxConcurrentJobs({
   const ramGb = Number(totalMemBytes || 0) / (1024 ** 3);
   const cpus = Number(cpuCount || 0);
   let autoJobs;
-  if (ramGb <= 12.5 || (cpus > 0 && cpus <= 4)) {
+  if (!Number.isFinite(ramGb) || ramGb <= 20 || (cpus > 0 && cpus <= 4)) {
     autoJobs = 1;
-  } else if (ramGb > 20 && (cpus === 0 || cpus >= 6)) {
+  } else if (ramGb > 36 && (cpus === 0 || cpus >= 6)) {
     autoJobs = 3;
   } else {
     autoJobs = 2;

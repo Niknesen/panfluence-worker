@@ -44,23 +44,27 @@ function makeTmpDir(prefix = 'pf-v107-') {
 }
 
 describe('v1.0.7 Split Concurrency (3x parallel authoring + RAM-safe Stage 4 render semaphore)', () => {
-  it('computes universal 3-tier maxConcurrentJobs (weak <=12.5GB or <=4 cores -> 1, mid 14-20GB & >=5 cores -> 2, pro >20GB & >=6 cores -> 3) and raises for --max-renders', () => {
+  it('computes first-principles physical-RAM maxConcurrentJobs (<=20GB or <=4 cores -> 1, 21-36GB & >=5 cores -> 2, >36GB & >=6 cores -> 3) and raises for --max-renders', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.18');
-    assert.equal(WORKER_VERSION, '1.1.18');
+    assert.equal(pkg.version, '1.1.19');
+    assert.equal(WORKER_VERSION, '1.1.19');
 
-    // Pro / Workstation (> 20 GiB RAM and >= 6 CPU cores) -> 3
-    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 24 * GB, cpuCount: 6 }), 3);
-    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 24 * GB, cpuCount: 10 }), 3);
+    // Pro / Workstation (> 36 GiB RAM and >= 6 CPU cores) -> 3
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 48 * GB, cpuCount: 6 }), 3);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 48 * GB, cpuCount: 12 }), 3);
     assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 64 * GB, cpuCount: 16 }), 3);
 
-    // Mid-range laptop (> 12.5 GiB and <= 20 GiB RAM with >= 5 cores, or > 20 GiB with 5 cores) -> 2
-    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 16 * GB, cpuCount: 8 }), 2);
-    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 18 * GB, cpuCount: 11 }), 2);
-    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 20 * GB, cpuCount: 8 }), 2);
-    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 24 * GB, cpuCount: 5 }), 2);
+    // Mid-range / 21-36 GiB machines with >= 5 cores (or > 36 GiB with 5 cores) -> 2
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 24 * GB, cpuCount: 6 }), 2);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 24 * GB, cpuCount: 10 }), 2);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 32 * GB, cpuCount: 12 }), 2);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 36 * GB, cpuCount: 12 }), 2);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 48 * GB, cpuCount: 5 }), 2);
 
-    // Weak PC (<= 12.5 GiB RAM or <= 4 CPU cores) -> 1
+    // <= 20 GiB RAM (8 / 12 / 16 / 18 / 20 GiB laptops) or <= 4 CPU cores -> 1
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 20 * GB, cpuCount: 8 }), 1);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 18 * GB, cpuCount: 11 }), 1);
+    assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 16 * GB, cpuCount: 8 }), 1);
     assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 12 * GB, cpuCount: 8 }), 1);
     assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 8 * GB, cpuCount: 8 }), 1);
     assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 6 * GB, cpuCount: 8 }), 1);
@@ -353,6 +357,7 @@ describe('v1.0.7 Split Concurrency (3x parallel authoring + RAM-safe Stage 4 ren
           ram_gb: 16,
           worker_version: WORKER_VERSION,
         },
+        maxConcurrentJobs: 2,
         pollMs: 15,
         leaseTtlS: 30,
         backoffHeartbeatChunkMs: 60, // fast heartbeat loop for test verification
@@ -483,6 +488,7 @@ describe('v1.0.7 Split Concurrency (3x parallel authoring + RAM-safe Stage 4 ren
           ram_gb: 16,
           worker_version: WORKER_VERSION,
         },
+        maxConcurrentJobs: 2,
         pollMs: 15,
         backoffHeartbeatChunkMs: 40,
         renderRamPollMs: 15,
