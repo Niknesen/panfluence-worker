@@ -293,6 +293,7 @@ export class WorkerRunner {
     this.wakeLock = wakeLock || createWakeLock({ enabled: !this.dryRun, log: this.log });
 
     this.stopping = false;
+    this.receivedStopSignal = null;
     this.updateRestartRequested = false;
     this.restartRequested = false;
     this.claimsPaused = typeof claimsPaused === 'boolean'
@@ -352,6 +353,7 @@ export class WorkerRunner {
   stop(signal = 'SIGTERM') {
     if (this.stopping) return;
     this.stopping = true;
+    this.receivedStopSignal = String(signal || 'SIGTERM');
     this.log(`Shutting down gracefully (${signal})...`);
     try { this._abortController.abort(); } catch {}
     if (this._activeJobs.size === 0) {

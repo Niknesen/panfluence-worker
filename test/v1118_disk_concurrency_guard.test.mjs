@@ -54,12 +54,12 @@ function makeHealthyMem() {
 describe('v1.1.18 F657: First-Principles Disk-Aware Concurrency Guard & Safe Cleanup', () => {
   it('bumps package.json, WORKER_VERSION, and dist/cli.mjs --version to 1.1.18', () => {
     const pkg = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.1.20');
-    assert.equal(WORKER_VERSION, '1.1.20');
+    assert.equal(pkg.version, '1.1.21');
+    assert.equal(WORKER_VERSION, '1.1.21');
     const distCli = path.join(ROOT, 'dist', 'cli.mjs');
     if (existsSync(distCli)) {
       const out = execFileSync(process.execPath, [distCli, '--version'], { encoding: 'utf8' }).trim();
-      assert.equal(out, '1.1.20');
+      assert.equal(out, '1.1.21');
     }
   });
 

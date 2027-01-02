@@ -4,10 +4,13 @@ import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  acquireSingleInstanceLock,
+  ALREADY_RUNNING_EXIT_CODE,
   defaultEntryPath,
   getAutoStartStatus,
   installAutoStart,
   readWorkerConfig,
+  reconcileAutoStartService,
   restartAutoStart,
   stopAutoStart,
   uninstallAutoStart,
@@ -27,7 +30,7 @@ import {
   formatConcurrencySummary,
 } from '../src/resources.mjs';
 import { runWithBootstrapHeartbeat, WorkerRunner } from '../src/runner.mjs';
-import { AUTO_UPDATE_EXIT_CODE } from '../src/updater.mjs';
+import { AUTO_UPDATE_EXIT_CODE, ensureRollbackScript } from '../src/updater.mjs';
 
 function log(msg) {
   const ts = new Date().toISOString();
@@ -218,7 +221,34 @@ async function main() {
   }
 
   const home = panfluenceHome();
+  const backgroundService = process.env.PANFLUENCE_BACKGROUND_SERVICE === '1';
+  let instanceLock = { acquired: true, release: () => {} };
+  if (backgroundService && !opts.once && !opts.dryRun) {
+    instanceLock = await acquireSingleInstanceLock({ home });
+    if (!instanceLock.acquired) {
+      // Ensure any legacy v1.1.20 update-rollback.mjs on disk is upgraded to exempt RC=76
+      // before this duplicate exits during an unverified auto-update boot window.
+      try { ensureRollbackScript({ home }); } catch {}
+      log(`Another panfluence-worker instance is already active (${instanceLock.existingPid ? `pid=${instanceLock.existingPid}` : instanceLock.reason}); exiting cleanly.`);
+      process.exitCode = ALREADY_RUNNING_EXIT_CODE;
+      return;
+    }
+  }
+  try {
   log(`Starting v${WORKER_VERSION} in foreground (token=${redactToken(opts.token)}, api=${opts.apiUrl})`);
+  if (!opts.once && !opts.dryRun) {
+    try {
+      await reconcileAutoStartService({
+        home,
+        configPath: explicitCfgPath || null,
+        backgroundService,
+        entryPath: defaultEntryPath(),
+        log,
+      });
+    } catch (err) {
+      log(`Autostart service reconcile warning (non-fatal): ${err?.message || String(err)}`);
+    }
+  }
   const hostInfo = await collectHostInfo({ home, probeAuth: true });
   if (opts.machineName) {
     hostInfo.hostname = opts.machineName.slice(0, 120);
@@ -235,7 +265,6 @@ async function main() {
     minJobs: maxConcurrentRenders,
   });
   const ffmpegThreads = computeFfmpegThreads(hostInfo.cpu_count || os.cpus().length);
-  const backgroundService = process.env.PANFLUENCE_BACKGROUND_SERVICE === '1';
   const maxRamUsageRatio = opts.maxRamPct !== null ? (opts.maxRamPct / 100) : DEFAULT_MAX_RAM_USAGE_RATIO;
   const firstRenderRamUsageRatio = opts.maxRamPct !== null ? (opts.maxRamPct / 100) : DEFAULT_FIRST_RENDER_RAM_RATIO;
 
@@ -305,10 +334,16 @@ async function main() {
     await runner.run();
     if (runner.updateRestartRequested || runner.restartRequested) {
       process.exitCode = AUTO_UPDATE_EXIT_CODE;
+    } else if (backgroundService && !opts.once && !runner.receivedStopSignal) {
+      log('Worker loop exited unexpectedly without stop signal — exiting non-zero for supervisor recovery.');
+      process.exitCode = 1;
     }
   } catch (err) {
     process.stderr.write(`[panfluence-worker] Fatal: ${err.message}\n`);
     process.exitCode = 1;
+  }
+  } finally {
+    try { instanceLock.release(); } catch {}
   }
 }
 

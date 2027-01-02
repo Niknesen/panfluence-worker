@@ -50,7 +50,7 @@ function tmpDir(prefix = 'pf-v030-') {
 
 describe('v0.3.0 CLI parsing & flags', () => {
   it('bumps worker version to 0.3.0 and supports management + foreground + max-renders flags', () => {
-    assert.equal(WORKER_VERSION, '1.1.20');
+    assert.equal(WORKER_VERSION, '1.1.21');
 
     const fg = parseArgs(['--foreground', '--token=pflw_test_token_123456', '--max-renders=2'], {});
     assert.equal(fg.foreground, true);
@@ -245,8 +245,9 @@ describe('v0.3.0 Auto-start plist, runner scripts, 1-click Desktop launcher, and
         homedir: '/Users/alice',
       });
       assert.match(plist, /<key>RunAtLoad<\/key>\s*<true\/>/);
-      assert.match(plist, /<key>SuccessfulExit<\/key>\s*<false\/>/);
-      assert.match(plist, /<key>NetworkState<\/key>\s*<true\/>/);
+      assert.match(plist, /<key>KeepAlive<\/key>\s*<true\/>/);
+      assert.match(plist, /<key>ProcessType<\/key>\s*<string>Standard<\/string>/);
+      assert.doesNotMatch(plist, /NetworkState|SuccessfulExit|Background/);
       assert.match(plist, /worker\.log/);
       assert.match(plist, /\/Users\/alice\/\.nvm\/versions\/node\/v22\.12\.0\/bin/);
       assert.doesNotMatch(plist, new RegExp(token));
@@ -1386,7 +1387,7 @@ describe('v1.0.1 Real-world Mac hotfix (memory_pressure, split 92%/80% RAM guard
       });
       assert.equal(winRes.ok, true);
       assert.equal(winRes.active, true);
-      assert.equal(spawned, true);
+      assert.equal(spawned || winCalls.some(([cmd, args]) => cmd === 'schtasks.exe' && args.includes('/Run')), true);
       assert.ok(winCalls.some(([cmd, args]) => cmd === 'schtasks.exe' && args.includes('/Create') && args.includes('/F')));
       const winCmd = readFileSync(runWorkerCmdPath(path.join(tmp, 'win-home')), 'utf8');
       assert.ok(winCmd.includes('--max-ram-pct=90'), 'Windows launcher must forward --max-ram-pct');

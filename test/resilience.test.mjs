@@ -661,7 +661,7 @@ test('Zero-privilege cross-platform auto-start: macOS plist, Windows schtasks + 
     const plistXml = readFileSync(plistFile, 'utf8');
     assert.ok(plistXml.includes(`<string>${LAUNCHD_LABEL}</string>`));
     assert.ok(plistXml.includes('<key>RunAtLoad</key>\n  <true/>'));
-    assert.ok(plistXml.includes('<key>KeepAlive</key>') && plistXml.includes('<key>NetworkState</key>') && plistXml.includes('<key>SuccessfulExit</key>'));
+    assert.ok(plistXml.includes('<key>KeepAlive</key>\n  <true/>') && !plistXml.includes('<key>NetworkState</key>') && !plistXml.includes('<key>SuccessfulExit</key>') && plistXml.includes('<key>ProcessType</key>\n  <string>Standard</string>'));
     assert.equal(plistXml.includes(secretToken), false, 'SECURITY: raw token MUST NEVER appear in macOS plist');
     assert.ok(macCmds.some((c) => c[0] === 'launchctl' && ((c[1] === 'bootstrap' && c[3] === plistFile) || (c[1] === 'load' && c[2] === '-w' && c[3] === plistFile))));
     assert.equal(macCmds.some((c) => c[0] === 'sudo'), false, 'Zero sudo required');
@@ -732,7 +732,7 @@ test('Zero-privilege cross-platform auto-start: macOS plist, Windows schtasks + 
     assert.equal(winInstall.method, 'schtasks');
     const schCreate = winCmds.find((c) => c[0] === 'schtasks.exe' && c[1] === '/Create');
     assert.ok(schCreate, 'Must invoke schtasks.exe /Create');
-    assert.ok(schCreate.includes('/SC') && schCreate.includes('ONLOGON'));
+    assert.ok(schCreate.includes('/XML') || (schCreate.includes('/SC') && schCreate.includes('ONLOGON')));
     assert.ok(schCreate.includes(WINDOWS_TASK_NAME));
     assert.equal(schCreate.includes('/RL'), false, 'Zero UAC/Admin (/RL HIGHEST must NOT be used)');
 
@@ -795,7 +795,7 @@ test('Zero-privilege cross-platform auto-start: macOS plist, Windows schtasks + 
     assert.equal(linInstall.active, true);
     const unitFile = linuxSystemdUnitPath(linXdg, linHomeDir);
     const unitText = readFileSync(unitFile, 'utf8');
-    assert.ok(unitText.includes('Restart=on-failure'));
+    assert.ok(unitText.includes('Restart=always') && unitText.includes('StartLimitIntervalSec=0'));
     assert.equal(unitText.includes(secretToken), false, 'SECURITY: raw token MUST NEVER appear in systemd unit');
     assert.ok(linCmds.some((c) => c[0] === 'systemctl' && c.includes('--user') && c.includes(LINUX_SERVICE_NAME)));
 

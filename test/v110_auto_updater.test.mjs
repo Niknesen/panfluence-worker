@@ -131,8 +131,8 @@ function seedStagedApp(home, version, { entryScript = null } = {}) {
 describe('v1.1.0 version & CLI opt-out', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.0 and supports --no-auto-update / PANFLUENCE_AUTO_UPDATE=0', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.20');
-    assert.equal(WORKER_VERSION, '1.1.20');
+    assert.equal(pkg.version, '1.1.21');
+    assert.equal(WORKER_VERSION, '1.1.21');
     assert.match(usageText(), /--no-auto-update/);
 
     const oDefault = parseArgs(['--token=pflw_test_1'], {});
@@ -625,15 +625,16 @@ describe('v1.1.0 WorkerRunner strict idle-only guard & opt-out', () => {
         runWorkerSh: path.join(home, 'run-worker.sh'),
         cfgPath: path.join(home, 'config.json'),
       });
-      assert.match(plist, /<key>KeepAlive<\/key>/);
-      assert.match(plist, /<key>SuccessfulExit<\/key>\s*<false\/>/);
+      assert.match(plist, /<key>KeepAlive<\/key>\s*<true\/>/);
+      assert.doesNotMatch(plist, /SuccessfulExit|NetworkState/);
 
       const unit = renderLinuxSystemdUnit({
         nodePath: '/usr/bin/node',
         runWorkerSh: path.join(home, 'run-worker.sh'),
         cfgPath: path.join(home, 'config.json'),
       });
-      assert.match(unit, /Restart=on-failure/);
+      assert.match(unit, /Restart=always/);
+      assert.match(unit, /StartLimitIntervalSec=0/);
 
       const winCmd = renderWindowsLauncherCmd({
         nodePath: 'C:\\Program Files\\nodejs\\node.exe',

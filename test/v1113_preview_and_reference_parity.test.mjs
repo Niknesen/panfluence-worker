@@ -54,8 +54,8 @@ export const chromium = {
 
 describe('v1.1.13 preview frame limits and reference_contact Cloud V2 parity', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.13', () => {
-    assert.equal(pkg.version, '1.1.20');
-    assert.equal(WORKER_VERSION, '1.1.20');
+    assert.equal(pkg.version, '1.1.21');
+    assert.equal(WORKER_VERSION, '1.1.21');
   });
 
   it('Bug 1: when reference.mp4 is present, never stages or generates _style_ref/reference_contact.jpg and omits reference_contact from brief.json', async () => {

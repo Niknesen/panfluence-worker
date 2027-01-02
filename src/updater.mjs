@@ -22,6 +22,7 @@ import { buildSpawnSpec, detectCommand, isTransientExecTimeoutError, panfluenceH
 const execFileAsync = promisify(execFileCb);
 
 export const AUTO_UPDATE_EXIT_CODE = 75;
+export const ALREADY_RUNNING_EXIT_CODE = 76;
 export const UPDATE_CRASH_ROLLBACK_WINDOW_MS = 15_000;
 export const DEFAULT_UPDATE_CHECK_INTERVAL_MS = 10 * 60 * 1000;
 export const DEFAULT_UPDATE_RETRY_COOLDOWN_MS = 10 * 60 * 1000;
@@ -747,7 +748,7 @@ if (mode === 'mark-start') {
 
 if (mode !== 'check-crash') process.exit(1);
 
-if (exitCode === 0 || exitCode === ${AUTO_UPDATE_EXIT_CODE} || exitCode === 130 || exitCode === 143) {
+if (exitCode === 0 || exitCode === ${AUTO_UPDATE_EXIT_CODE} || exitCode === ${ALREADY_RUNNING_EXIT_CODE} || exitCode === 130 || exitCode === 143) {
   process.exit(1);
 }
 
@@ -859,7 +860,7 @@ export function maybeRollbackFailedUpdate({
   platform = process.platform,
   log = () => {},
 } = {}) {
-  if (exitCode === 0 || exitCode === AUTO_UPDATE_EXIT_CODE || exitCode === 130 || exitCode === 143) {
+  if (exitCode === 0 || exitCode === AUTO_UPDATE_EXIT_CODE || exitCode === ALREADY_RUNNING_EXIT_CODE || exitCode === 130 || exitCode === 143) {
     return { rolledBack: false, reason: 'clean_or_signal_exit' };
   }
   if (!Number.isFinite(elapsedMs) || elapsedMs < 0 || elapsedMs >= crashWindowMs) {
