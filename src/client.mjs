@@ -452,16 +452,20 @@ export class LocalWorkerClient {
     };
   }
 
-  async generateImage({ jobId, leaseToken, prompt, aspect = '9:16', size = 'fast', width = null, height = null, steps = 8, seed = null, matte = false }) {
+  async generateImage({ jobId, leaseToken, prompt, aspect = '9:16', size = 'fast', width = null, height = null, steps = 8, seed = null, matte = false, timeoutMs = 250_000 }) {
     const safeWidth = (width !== null && width !== undefined && width !== '' && Number.isFinite(Number(width)) && Number(width) > 0)
       ? Math.max(256, Math.min(2048, Math.round(Number(width))))
       : null;
     const safeHeight = (height !== null && height !== undefined && height !== '' && Number.isFinite(Number(height)) && Number(height) > 0)
       ? Math.max(256, Math.min(2048, Math.round(Number(height))))
       : null;
+    const safeTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+      ? Math.max(1_000, Math.round(Number(timeoutMs)))
+      : 250_000;
     const res = await this.fetchFn(`${this.apiUrl}/v1/local-worker/media/generate-image`, {
       method: 'POST',
       redirect: 'error',
+      signal: AbortSignal.timeout(safeTimeoutMs),
       headers: {
         Authorization: `Bearer ${this.token}`,
         'Content-Type': 'application/json',

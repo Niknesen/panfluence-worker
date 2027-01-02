@@ -230,6 +230,7 @@ export function runProcess(
     maxTimeoutMs = null,
     watchDir = null,
     activityPollMs = null,
+    isExternalWaitActive = null,
     signal = null,
     platform = process.platform,
     polite = false,
@@ -325,6 +326,14 @@ export function runProcess(
         : Math.min(5_000, Math.max(50, Math.floor(effectiveIdleMs / 4)));
       idleTimer = setInterval(() => {
         if (settled) return;
+        if (typeof isExternalWaitActive === 'function') {
+          let waitingExternally = false;
+          try { waitingExternally = Boolean(isExternalWaitActive()); } catch {}
+          if (waitingExternally) {
+            lastActivityAt = Date.now();
+            return;
+          }
+        }
         if (watchDir) {
           const snap = snapshotWorkDirActivity(watchDir);
           if (snap !== lastDirSnap) {
@@ -1806,6 +1815,7 @@ export async function executeJob({
           total_frames: rendered.totalFrames || 0,
           has_music: Boolean(rendered.audioMix?.hasMusic),
           sfx_count: Number(rendered.audioMix?.sfxCount || 0),
+          used_master_audio: Boolean(rendered.audioMix?.usedMasterAudio),
           motion_mad: Number(rendered.qualityGate?.maxMotionMad || 0),
           resumed_from_checkpoint: Boolean(existingCp),
         },

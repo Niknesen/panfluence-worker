@@ -189,6 +189,27 @@ export async function startDirectorMediaBridge({ client = null, jobId = null, le
   const MAX_GEN_IMAGE_CACHE = 64;
   const genImageCache = new Map();
   const genImageInflight = new Map();
+  let activeImageGenCalls = 0;
+  let completedImageGenCalls = 0;
+  let totalImageGenWaitMs = 0;
+  let currentImageGenWaitStartMs = null;
+
+  const beginImageGenWait = () => {
+    if (activeImageGenCalls === 0) {
+      currentImageGenWaitStartMs = Date.now();
+    }
+    activeImageGenCalls += 1;
+  };
+  const endImageGenWait = (succeeded = false) => {
+    if (activeImageGenCalls > 0) {
+      activeImageGenCalls -= 1;
+      if (activeImageGenCalls === 0 && currentImageGenWaitStartMs !== null) {
+        totalImageGenWaitMs += Math.max(0, Date.now() - currentImageGenWaitStartMs);
+        currentImageGenWaitStartMs = null;
+      }
+    }
+    if (succeeded) completedImageGenCalls += 1;
+  };
 
   const readJsonBody = (req, maxBytes = 65_536) => new Promise((resolve, reject) => {
     const chunks = [];
@@ -363,33 +384,58 @@ export async function startDirectorMediaBridge({ client = null, jobId = null, le
           && buf.length >= 24
           && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
         let pngBuf;
-        // Only cache/deduplicate deterministic seeded calls; unseeded calls (seed === null)
-        // intentionally generate fresh random variations and re-rolls.
-        if (parsedSeed !== null) {
-          const cacheKey = createHash('sha256').update(JSON.stringify(genParams)).digest('hex');
-          pngBuf = genImageCache.get(cacheKey);
-          if (!pngBuf) {
-            let pending = genImageInflight.get(cacheKey);
-            if (!pending) {
-              pending = client.generateImage({ jobId, leaseToken, ...genParams })
-                .then((buf) => {
-                  if (isPngBuf(buf)) {
-                    if (genImageCache.size >= MAX_GEN_IMAGE_CACHE) {
-                      const oldestKey = genImageCache.keys().next().value;
-                      if (oldestKey !== undefined) genImageCache.delete(oldestKey);
-                    }
-                    genImageCache.set(cacheKey, buf);
-                  }
-                  return buf;
-                })
-                .finally(() => { genImageInflight.delete(cacheKey); });
-              genImageInflight.set(cacheKey, pending);
-            }
-            pngBuf = await pending;
+        let waitReleased = false;
+        let waitStarted = false;
+        const releaseImageGenWait = (succeeded = false) => {
+          if (waitStarted && !waitReleased) {
+            waitReleased = true;
+            endImageGenWait(succeeded);
           }
-        } else {
-          pngBuf = await client.generateImage({ jobId, leaseToken, ...genParams });
+        };
+        const onEarlyClose = () => {
+          if (!res.writableEnded) releaseImageGenWait(false);
+        };
+        res.once('close', onEarlyClose);
+        let genSucceeded = false;
+        try {
+          // Only cache/deduplicate deterministic seeded calls; unseeded calls (seed === null)
+          // intentionally generate fresh random variations and re-rolls.
+          if (parsedSeed !== null) {
+            const cacheKey = createHash('sha256').update(JSON.stringify(genParams)).digest('hex');
+            pngBuf = genImageCache.get(cacheKey);
+            if (!pngBuf) {
+              waitStarted = true;
+              beginImageGenWait();
+              let pending = genImageInflight.get(cacheKey);
+              if (!pending) {
+                pending = client.generateImage({ jobId, leaseToken, ...genParams })
+                  .then((buf) => {
+                    if (isPngBuf(buf)) {
+                      if (genImageCache.size >= MAX_GEN_IMAGE_CACHE) {
+                        const oldestKey = genImageCache.keys().next().value;
+                        if (oldestKey !== undefined) genImageCache.delete(oldestKey);
+                      }
+                      genImageCache.set(cacheKey, buf);
+                    }
+                    return buf;
+                  })
+                  .finally(() => { genImageInflight.delete(cacheKey); });
+                genImageInflight.set(cacheKey, pending);
+              }
+              pngBuf = await pending;
+              genSucceeded = isPngBuf(pngBuf);
+            }
+          } else {
+            waitStarted = true;
+            beginImageGenWait();
+            pngBuf = await client.generateImage({ jobId, leaseToken, ...genParams });
+            genSucceeded = isPngBuf(pngBuf);
+          }
+        } finally {
+          res.removeListener('close', onEarlyClose);
+          releaseImageGenWait(genSucceeded);
         }
+        if (res.destroyed || res.writableEnded) return;
         res.writeHead(200, {
           'Content-Type': 'image/png',
           'Content-Length': String(pngBuf.length),
@@ -401,6 +447,7 @@ export async function startDirectorMediaBridge({ client = null, jobId = null, le
       res.writeHead(404, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: 'Not found' }));
     } catch (err) {
+      if (res.headersSent || res.destroyed || res.writableEnded) return;
       const status = Number(err?.status) >= 400 && Number(err?.status) < 600 ? Number(err.status) : 502;
       res.writeHead(status, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ error: String(err?.message || 'Bridge error').slice(0, 300) }));
@@ -416,6 +463,10 @@ export async function startDirectorMediaBridge({ client = null, jobId = null, le
     port: addr.port,
     url: `http://127.0.0.1:${addr.port}`,
     token,
+    isImageGenInflight: () => activeImageGenCalls > 0,
+    getActiveImageGenCount: () => activeImageGenCalls,
+    getCompletedImageGenCount: () => completedImageGenCalls,
+    getImageGenWaitMs: () => totalImageGenWaitMs + (activeImageGenCalls > 0 && currentImageGenWaitStartMs !== null ? Math.max(0, Date.now() - currentImageGenWaitStartMs) : 0),
     close: () => new Promise((resolve) => server.close(() => resolve())),
   };
 }

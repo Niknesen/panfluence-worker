@@ -2128,10 +2128,112 @@ export function inspectPreRenderQaFailures(workDir, { pkgPath = null, htmlPath =
 
 export const DIRECTOR_IDLE_TIMEOUT_MS = 8 * 60_000;
 export const DIRECTOR_MAX_TIMEOUT_MS = 45 * 60_000;
+export const DIRECTOR_STANDARD_TOTAL_BUDGET_MS = 60 * 60_000;
+export const DIRECTOR_LONG_FORM_DURATION_S = 75;
+export const DIRECTOR_LONG_FORM_TOTAL_BUDGET_MS = 65 * 60_000;
+export const DIRECTOR_LONG_FORM_MAX_TOTAL_BUDGET_MS = 90 * 60_000;
 export const DIRECTOR_QA_MAX_TIMEOUT_MS = 12 * 60_000;
 export const DIRECTOR_TIMEOUT_MS = DIRECTOR_MAX_TIMEOUT_MS;
 export const MAX_DIRECTOR_CONTINUATIONS = 3;
+export const MAX_OUTER_CEILING_CONTINUATIONS = 2;
 export const PROVIDER_DEGRADED_TTL_MS = 10 * 60_000;
+
+/**
+ * Compute per-attempt and total provider time budgets cleanly from reel duration.
+ * - Standard reels (< 75s): 45m per-attempt ceiling, 60m total provider budget across warm continuations.
+ * - Long-form reels (>= 75s): 45m per-attempt ceiling, proportional total budget starting at 65m (capped at 90m).
+ * - Dead/hung processes stay strictly bounded by DIRECTOR_IDLE_TIMEOUT_MS (8m).
+ */
+export function computeDirectorTimeBudgets({
+  durationS = 0,
+  timeoutMs = null,
+  maxTimeoutMs = DIRECTOR_MAX_TIMEOUT_MS,
+  totalBudgetMs = null,
+  idleTimeoutMs = DIRECTOR_IDLE_TIMEOUT_MS,
+  qaTimeoutMs = DIRECTOR_QA_MAX_TIMEOUT_MS,
+} = {}) {
+  const explicitTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    ? Number(timeoutMs)
+    : null;
+  const effectiveMaxTimeoutMs = explicitTimeoutMs !== null
+    ? explicitTimeoutMs
+    : (Number.isFinite(Number(maxTimeoutMs)) && Number(maxTimeoutMs) > 0 ? Number(maxTimeoutMs) : DIRECTOR_MAX_TIMEOUT_MS);
+  const rawIdleMs = Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0
+    ? Number(idleTimeoutMs)
+    : DIRECTOR_IDLE_TIMEOUT_MS;
+  const effectiveIdleTimeoutMs = Math.min(rawIdleMs, effectiveMaxTimeoutMs);
+  const rawQaMaxMs = Number.isFinite(Number(qaTimeoutMs)) && Number(qaTimeoutMs) > 0
+    ? Number(qaTimeoutMs)
+    : DIRECTOR_QA_MAX_TIMEOUT_MS;
+  const effectiveQaMaxTimeoutMs = Math.min(rawQaMaxMs, effectiveMaxTimeoutMs);
+  const effectiveQaIdleTimeoutMs = Math.min(effectiveIdleTimeoutMs, effectiveQaMaxTimeoutMs);
+
+  const safeDurS = Number.isFinite(Number(durationS)) && Number(durationS) > 0 ? Number(durationS) : 0;
+  const isLongForm = safeDurS >= DIRECTOR_LONG_FORM_DURATION_S;
+  const explicitTotalMs = Number.isFinite(Number(totalBudgetMs)) && Number(totalBudgetMs) > 0
+    ? Number(totalBudgetMs)
+    : null;
+
+  let providerTotalBudgetMs;
+  if (explicitTotalMs !== null) {
+    providerTotalBudgetMs = Math.max(effectiveMaxTimeoutMs, explicitTotalMs);
+  } else if (effectiveMaxTimeoutMs === DIRECTOR_MAX_TIMEOUT_MS) {
+    if (isLongForm) {
+      const extraMs = Math.round(Math.max(0, safeDurS - DIRECTOR_LONG_FORM_DURATION_S) * 10_000);
+      providerTotalBudgetMs = Math.min(
+        DIRECTOR_LONG_FORM_MAX_TOTAL_BUDGET_MS,
+        DIRECTOR_LONG_FORM_TOTAL_BUDGET_MS + extraMs,
+      );
+    } else {
+      providerTotalBudgetMs = DIRECTOR_STANDARD_TOTAL_BUDGET_MS;
+    }
+  } else {
+    const ratio = isLongForm
+      ? (DIRECTOR_LONG_FORM_TOTAL_BUDGET_MS / DIRECTOR_MAX_TIMEOUT_MS)
+      : (DIRECTOR_STANDARD_TOTAL_BUDGET_MS / DIRECTOR_MAX_TIMEOUT_MS);
+    providerTotalBudgetMs = Math.max(effectiveMaxTimeoutMs, Math.round(effectiveMaxTimeoutMs * ratio));
+  }
+
+  const minContinueTimeoutMs = Math.min(60_000, Math.max(50, Math.floor(effectiveMaxTimeoutMs * 0.1)));
+  return {
+    isLongForm,
+    effectiveMaxTimeoutMs,
+    effectiveIdleTimeoutMs,
+    effectiveQaMaxTimeoutMs,
+    effectiveQaIdleTimeoutMs,
+    providerTotalBudgetMs,
+    minContinueTimeoutMs,
+  };
+}
+
+function snapshotDirectorWorkDir(dirPath, { maxDepth = 5, maxEntries = 2000 } = {}) {
+  if (!dirPath || !existsSync(dirPath)) return '0:0:0';
+  let count = 0;
+  let totalBytes = 0;
+  let maxMtime = 0;
+  const walk = (cur, depth) => {
+    if (depth > maxDepth || count >= maxEntries) return;
+    let entries;
+    try { entries = readdirSync(cur, { withFileTypes: true }); } catch { return; }
+    for (const ent of entries) {
+      if (count >= maxEntries) break;
+      if (ent.name === 'node_modules' || ent.name === '.git') continue;
+      const full = path.join(cur, ent.name);
+      let st;
+      try { st = lstatSync(full); } catch { continue; }
+      if (st.isSymbolicLink()) continue;
+      count += 1;
+      if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
+      if (st.isDirectory()) {
+        walk(full, depth + 1);
+      } else if (st.isFile()) {
+        totalBytes += st.size;
+      }
+    }
+  };
+  walk(dirPath, 0);
+  return `${count}:${totalBytes}:${Math.floor(maxMtime)}`;
+}
 
 export const PAUSED_MESSAGES = Object.freeze({
   ai_login: 'Paused · sign in to Claude or Codex to continue automatically',
@@ -2621,8 +2723,10 @@ export async function runV2Director({
   timeoutMs = null,
   idleTimeoutMs = DIRECTOR_IDLE_TIMEOUT_MS,
   maxTimeoutMs = DIRECTOR_MAX_TIMEOUT_MS,
+  totalBudgetMs = null,
   qaTimeoutMs = DIRECTOR_QA_MAX_TIMEOUT_MS,
   maxContinuations = MAX_DIRECTOR_CONTINUATIONS,
+  maxOuterCeilingContinuations = MAX_OUTER_CEILING_CONTINUATIONS,
   progressPollMs = 15_000,
   progressHeartbeatMs = DIRECTOR_PROGRESS_HEARTBEAT_MS,
   signal = null,
@@ -2832,27 +2936,40 @@ export async function runV2Director({
       }
     };
 
-    const explicitTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
-      ? Number(timeoutMs)
-      : null;
-    const effectiveMaxTimeoutMs = explicitTimeoutMs !== null
-      ? explicitTimeoutMs
-      : (Number.isFinite(Number(maxTimeoutMs)) && Number(maxTimeoutMs) > 0 ? Number(maxTimeoutMs) : DIRECTOR_MAX_TIMEOUT_MS);
-    const rawIdleMs = Number.isFinite(Number(idleTimeoutMs)) && Number(idleTimeoutMs) > 0
-      ? Number(idleTimeoutMs)
-      : DIRECTOR_IDLE_TIMEOUT_MS;
-    const effectiveIdleTimeoutMs = Math.min(rawIdleMs, effectiveMaxTimeoutMs);
-    const rawQaMaxMs = Number.isFinite(Number(qaTimeoutMs)) && Number(qaTimeoutMs) > 0
-      ? Number(qaTimeoutMs)
-      : DIRECTOR_QA_MAX_TIMEOUT_MS;
-    const effectiveQaMaxTimeoutMs = Math.min(rawQaMaxMs, effectiveMaxTimeoutMs);
-    const effectiveQaIdleTimeoutMs = Math.min(effectiveIdleTimeoutMs, effectiveQaMaxTimeoutMs);
+    const budgets = computeDirectorTimeBudgets({
+      durationS: staged.durationS,
+      timeoutMs,
+      maxTimeoutMs,
+      totalBudgetMs,
+      idleTimeoutMs,
+      qaTimeoutMs,
+    });
+    const {
+      effectiveMaxTimeoutMs,
+      effectiveIdleTimeoutMs,
+      effectiveQaMaxTimeoutMs,
+      effectiveQaIdleTimeoutMs,
+      providerTotalBudgetMs,
+      minContinueTimeoutMs,
+    } = budgets;
     const qaTimeoutOverrides = {
       timeoutMs: effectiveQaMaxTimeoutMs,
       maxTimeoutMs: effectiveQaMaxTimeoutMs,
       idleTimeoutMs: effectiveQaIdleTimeoutMs,
     };
     const effectiveMaxContinuations = Math.max(0, Math.min(10, Number.isFinite(Number(maxContinuations)) ? Number(maxContinuations) : MAX_DIRECTOR_CONTINUATIONS));
+    const effectiveMaxOuterCeilingContinuations = Math.max(
+      0,
+      Math.min(
+        effectiveMaxContinuations,
+        Number.isFinite(Number(maxOuterCeilingContinuations)) ? Number(maxOuterCeilingContinuations) : MAX_OUTER_CEILING_CONTINUATIONS,
+      ),
+    );
+    const buildWarmOuterCeilingContinuePrompt = () => [
+      'Your previous authoring turn hit its per-turn time limit while actively building this reel.',
+      'All generated images, audio, and workspace files you already created are intact on disk — DO NOT regenerate existing assets or restart from scratch.',
+      'Finish wiring and saving `index.html` (with `window.__panfluenceSeek(timeSec)`), `mix_manifest.json`, and `packaging.json` (`{"title","text","hashtags","cover_time_s"}`) cleanly now.',
+    ].join('\n');
 
     const trySalvageOnExit = (provider, err, { sessionId = null, failureKind = 'transient' } = {}) => {
       if (failureKind !== 'transient' || !isDirectorTimeoutError(err) || !isValidHtmlFile(htmlPath)) return false;
@@ -2947,26 +3064,56 @@ export async function runV2Director({
       timeoutMs: effectiveMaxTimeoutMs,
       maxTimeoutMs: effectiveMaxTimeoutMs,
       idleTimeoutMs: effectiveIdleTimeoutMs,
+      ...(mediaBridge ? { isExternalWaitActive: () => Boolean(mediaBridge?.isImageGenInflight?.()) } : {}),
       platform,
       ...(signal ? { signal } : {}),
       ...extra,
     });
+    const captureProgressMarker = () => ({
+      dirSnap: snapshotDirectorWorkDir(workDir),
+      imgGenCompleted: Number(mediaBridge?.getCompletedImageGenCount?.() || 0),
+    });
+    const hasProgressSince = (before) => {
+      if (!before) return false;
+      const after = captureProgressMarker();
+      return (
+        after.dirSnap !== before.dirSnap
+        || after.imgGenCompleted > before.imgGenCompleted
+        || Boolean(mediaBridge?.isImageGenInflight?.())
+      );
+    };
+
     for (let idx = 0; idx < providers.length; idx += 1) {
       if (signal?.aborted) {
         throw abortErrorFromSignal(signal, 'Stage 3 authoring aborted');
       }
       const provider = providers[idx];
+      const providerStartedAt = nowFn();
       activeSessionId = null;
       let rawOut = '';
       let providerBlockedKind = null;
       let providerOuterCeiling = false;
+      let outerCeilingContinuationsUsed = 0;
+      let nextContinueIsWarmOuterCeiling = false;
 
-      const recordProviderError = (err, { sessionId = null } = {}) => {
+      const getRemainingProviderBudgetMs = () => Math.max(0, providerTotalBudgetMs - Math.max(0, nowFn() - providerStartedAt));
+      const buildBoundedContinueTimeouts = () => {
+        const remMs = getRemainingProviderBudgetMs();
+        if (remMs < minContinueTimeoutMs) return null;
+        const attemptMaxMs = Math.min(effectiveMaxTimeoutMs, remMs);
+        return {
+          timeoutMs: attemptMaxMs,
+          maxTimeoutMs: attemptMaxMs,
+          idleTimeoutMs: Math.min(effectiveIdleTimeoutMs, attemptMaxMs),
+        };
+      };
+
+      const recordProviderError = (err, { sessionId = null, madeProgress = false, isQaPass = false } = {}) => {
         if (signal?.aborted) throw abortErrorFromSignal(signal, err?.message || 'Stage 3 authoring aborted');
         if (err?.isRemoteJobAbort || isResumableJobErrorFn(err)) throw err;
         const kind = classifyProviderFailure(err);
         if (trySalvageOnExit(provider, err, { sessionId, failureKind: kind })) {
-          return { salvaged: true, kind };
+          return { salvaged: true, kind, warmOuterCeilingContinue: false };
         }
         if (kind === 'disk_full') {
           clearDraftOutputs();
@@ -2983,12 +3130,31 @@ export async function runV2Director({
           clearDraftOutputs();
           failures.push({ provider, kind, message: err?.message || String(err) });
           log(`${provider} Director unavailable (${kind}); remembering degraded state for 10m. Detail: ${err?.message || String(err)}`);
-          return { salvaged: false, kind };
+          return { salvaged: false, kind, warmOuterCeilingContinue: false };
         }
-        if (err?.isOuterCeilingTimeout) providerOuterCeiling = true;
+        let warmOuterCeilingContinue = false;
+        if (err?.isOuterCeilingTimeout) {
+          const sid = sessionId || activeSessionId;
+          const remMs = getRemainingProviderBudgetMs();
+          if (
+            !isQaPass
+            && sid
+            && madeProgress
+            && outerCeilingContinuationsUsed < effectiveMaxOuterCeilingContinuations
+            && remMs >= minContinueTimeoutMs
+          ) {
+            outerCeilingContinuationsUsed += 1;
+            nextContinueIsWarmOuterCeiling = true;
+            warmOuterCeilingContinue = true;
+            if (!activeSessionId) activeSessionId = sid;
+            log(`${provider} Director hit per-attempt ceiling while actively making progress; preserving warm session ${sid} for continuation ${outerCeilingContinuationsUsed}/${effectiveMaxOuterCeilingContinuations} (${Math.round(remMs / 1000)}s budget remaining).`);
+          } else {
+            providerOuterCeiling = true;
+          }
+        }
         failures.push({ provider, kind: 'transient', message: err?.message || String(err) });
         log(`${provider} Director step issue: ${err?.message || String(err)}`);
-        return { salvaged: false, kind: 'transient' };
+        return { salvaged: false, kind: 'transient', warmOuterCeilingContinue };
       };
 
       if (provider === 'claude') {
@@ -3117,15 +3283,20 @@ export async function runV2Director({
         const canResume = Boolean(resumeSessionId && (!resumeProvider || resumeProvider === 'claude'));
         let ranInitial = false;
         if (canResume) {
+          const beforeResume = captureProgressMarker();
           try {
             const res = await runClaudeWithModelFallback({ mode: 'resume', sessionId: resumeSessionId, input: resumePrompt });
             rawOut = res.stdout || '';
             activeSessionId = res.streamSummary?.sessionId || activeSessionId || resumeSessionId;
             ranInitial = true;
           } catch (err) {
-            const outcome = recordProviderError(err, { sessionId: resumeSessionId });
-            if (outcome.salvaged) {
+            const outcome = recordProviderError(err, {
+              sessionId: resumeSessionId,
+              madeProgress: hasProgressSince(beforeResume),
+            });
+            if (outcome.salvaged || outcome.warmOuterCeilingContinue) {
               ranInitial = true;
+              if (!outcome.salvaged) rawOut = '';
             } else if (!providerBlockedKind) {
               clearDraftOutputs();
               rawOut = '';
@@ -3140,14 +3311,19 @@ export async function runV2Director({
           if (!ranInitial) {
             const freshSessionId = randomUUID();
             emitClaudeSessionId(freshSessionId);
+            const beforeFresh = captureProgressMarker();
             try {
               const res = await runClaudeWithModelFallback({ mode: 'fresh', sessionId: freshSessionId, input: prompt });
               rawOut = res.stdout || '';
               ranInitial = true;
             } catch (err) {
-              const outcome = recordProviderError(err, { sessionId: activeSessionId });
-              if (outcome.salvaged) {
+              const outcome = recordProviderError(err, {
+                sessionId: activeSessionId,
+                madeProgress: hasProgressSince(beforeFresh),
+              });
+              if (outcome.salvaged || outcome.warmOuterCeilingContinue) {
                 ranInitial = true;
+                if (!outcome.salvaged) rawOut = '';
               } else {
                 rawOut = '';
               }
@@ -3165,13 +3341,31 @@ export async function runV2Director({
           && contPass < effectiveMaxContinuations
           && !providerOuterCeiling
         ) {
+          const contTimeouts = buildBoundedContinueTimeouts();
+          if (!contTimeouts) {
+            providerOuterCeiling = true;
+            log(`claude Director total provider budget exhausted before continuation pass ${contPass + 1}; stopping continuations.`);
+            break;
+          }
           contPass += 1;
-          log(`claude Director exited without a finalized index.html; auto-continuing session ${activeSessionId} (pass ${contPass}/${effectiveMaxContinuations})...`);
+          const isWarmCeiling = nextContinueIsWarmOuterCeiling;
+          nextContinueIsWarmOuterCeiling = false;
+          const contPrompt = isWarmCeiling ? buildWarmOuterCeilingContinuePrompt() : buildContinuePrompt();
+          log(`claude Director ${isWarmCeiling ? 'hit per-attempt ceiling with active progress' : 'exited without a finalized index.html'}; auto-continuing session ${activeSessionId} (pass ${contPass}/${effectiveMaxContinuations})...`);
+          const beforeCont = captureProgressMarker();
           try {
-            const res = await runClaudeWithModelFallback({ mode: 'resume', sessionId: activeSessionId, input: buildContinuePrompt() });
+            const res = await runClaudeWithModelFallback({
+              mode: 'resume',
+              sessionId: activeSessionId,
+              input: contPrompt,
+              timeoutOverrides: contTimeouts,
+            });
             rawOut = res.stdout || '';
           } catch (err) {
-            const outcome = recordProviderError(err, { sessionId: activeSessionId });
+            const outcome = recordProviderError(err, {
+              sessionId: activeSessionId,
+              madeProgress: hasProgressSince(beforeCont),
+            });
             if (outcome.salvaged) break;
             rawOut = '';
             if (providerBlockedKind) break;
@@ -3198,7 +3392,7 @@ export async function runV2Director({
             const res = await runClaudeWithModelFallback({ mode: 'resume', sessionId: activeSessionId, input: buildQaFixPrompt(qaFailures), timeoutOverrides: qaTimeoutOverrides });
             rawOut = res.stdout || '';
           } catch (err) {
-            const outcome = recordProviderError(err, { sessionId: activeSessionId });
+            const outcome = recordProviderError(err, { sessionId: activeSessionId, isQaPass: true });
             if (outcome.salvaged) break;
             rawOut = '';
             if (providerBlockedKind) break;
@@ -3249,15 +3443,20 @@ export async function runV2Director({
 
         let ranInitial = false;
         if (canResume) {
+          const beforeResume = captureProgressMarker();
           try {
             const res = await runCodexWithModelFallback({ resumeId: resumeSessionId, input: resumePrompt });
             rawOut = res.stdout || '';
             activeSessionId = activeSessionId || resumeSessionId;
             ranInitial = true;
           } catch (err) {
-            const outcome = recordProviderError(err, { sessionId: resumeSessionId });
-            if (outcome.salvaged) {
+            const outcome = recordProviderError(err, {
+              sessionId: resumeSessionId,
+              madeProgress: hasProgressSince(beforeResume),
+            });
+            if (outcome.salvaged || outcome.warmOuterCeilingContinue) {
               ranInitial = true;
+              if (!outcome.salvaged) rawOut = '';
             } else if (!providerBlockedKind) {
               clearDraftOutputs();
               rawOut = '';
@@ -3272,14 +3471,19 @@ export async function runV2Director({
           if (!ranInitial) {
             codexTail = '';
             activeSessionId = null;
+            const beforeFresh = captureProgressMarker();
             try {
               const res = await runCodexWithModelFallback({ resumeId: null, input: prompt });
               rawOut = res.stdout || '';
               ranInitial = true;
             } catch (err) {
-              const outcome = recordProviderError(err, { sessionId: activeSessionId });
-              if (outcome.salvaged) {
+              const outcome = recordProviderError(err, {
+                sessionId: activeSessionId,
+                madeProgress: hasProgressSince(beforeFresh),
+              });
+              if (outcome.salvaged || outcome.warmOuterCeilingContinue) {
                 ranInitial = true;
+                if (!outcome.salvaged) rawOut = '';
               } else {
                 rawOut = '';
               }
@@ -3297,13 +3501,30 @@ export async function runV2Director({
           && contPass < effectiveMaxContinuations
           && !providerOuterCeiling
         ) {
+          const contTimeouts = buildBoundedContinueTimeouts();
+          if (!contTimeouts) {
+            providerOuterCeiling = true;
+            log(`codex Director total provider budget exhausted before continuation pass ${contPass + 1}; stopping continuations.`);
+            break;
+          }
           contPass += 1;
-          log(`codex Director exited without a finalized index.html; auto-continuing session ${activeSessionId} (pass ${contPass}/${effectiveMaxContinuations})...`);
+          const isWarmCeiling = nextContinueIsWarmOuterCeiling;
+          nextContinueIsWarmOuterCeiling = false;
+          const contPrompt = isWarmCeiling ? buildWarmOuterCeilingContinuePrompt() : buildContinuePrompt();
+          log(`codex Director ${isWarmCeiling ? 'hit per-attempt ceiling with active progress' : 'exited without a finalized index.html'}; auto-continuing session ${activeSessionId} (pass ${contPass}/${effectiveMaxContinuations})...`);
+          const beforeCont = captureProgressMarker();
           try {
-            const res = await runCodexWithModelFallback({ resumeId: activeSessionId, input: buildContinuePrompt() });
+            const res = await runCodexWithModelFallback({
+              resumeId: activeSessionId,
+              input: contPrompt,
+              timeoutOverrides: contTimeouts,
+            });
             rawOut = res.stdout || '';
           } catch (err) {
-            const outcome = recordProviderError(err, { sessionId: activeSessionId });
+            const outcome = recordProviderError(err, {
+              sessionId: activeSessionId,
+              madeProgress: hasProgressSince(beforeCont),
+            });
             if (outcome.salvaged) break;
             rawOut = '';
             if (providerBlockedKind) break;
@@ -3330,7 +3551,7 @@ export async function runV2Director({
             const res = await runCodexWithModelFallback({ resumeId: activeSessionId, input: buildQaFixPrompt(qaFailures), timeoutOverrides: qaTimeoutOverrides });
             rawOut = res.stdout || '';
           } catch (err) {
-            const outcome = recordProviderError(err, { sessionId: activeSessionId });
+            const outcome = recordProviderError(err, { sessionId: activeSessionId, isQaPass: true });
             if (outcome.salvaged) break;
             rawOut = '';
             if (providerBlockedKind) break;

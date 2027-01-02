@@ -2288,8 +2288,97 @@ export async function mixMasterAudio({
   mkdirSync(path.dirname(outPath), { recursive: true });
   const safeDur = Math.max(1.0, Number(durationS) || 5.0);
   const threads = String(Math.max(1, Number(ffmpegThreads) || 2));
+  const editedVoice = resolveEditedVoiceFromMixManifest(mixManifest, { workDir, inputsDir, blockedPaths, platform });
+  const effectiveVoicePath = editedVoice.voicePath || voicePath;
+  const activeVoiceSegments = (!editedVoice.voicePath && editedVoice.voiceSegments.length > 0)
+    ? editedVoice.voiceSegments
+    : null;
+  const hasVoice = Boolean(effectiveVoicePath && existsSync(effectiveVoicePath));
+  const musicSpec = mixManifest?.music?.resolvedPath && existsSync(mixManifest.music.resolvedPath)
+    ? mixManifest.music
+    : null;
+  const sfxList = Array.isArray(mixManifest?.sfx)
+    ? mixManifest.sfx.filter((s) => s?.resolvedPath && existsSync(s.resolvedPath))
+    : [];
+  const manifestSfxCueCount = sfxList.length > 0
+    ? sfxList.length
+    : (Array.isArray(mixManifest?.sfx)
+      ? mixManifest.sfx.filter((s) => s && typeof s === 'object' && typeof s.file === 'string' && s.file.trim()).length
+      : 0);
+  const hasFallbackMixSources = Boolean(hasVoice || musicSpec || sfxList.length > 0);
+
+  // Shared 2-pass linear EBU R128 mastering helper (-14 LUFS, -1.5 dBTP ceiling, level=disabled so alimiter never boosts gain).
+  const applyTwoPassLoudnormMaster = async (inputAudioPath, { rejectIfSilentOrUnreadable = false, minDurationS = 0 } = {}) => {
+    let linearNormFilter = 'loudnorm=I=-14:TP=-1.5:LRA=11';
+    let pass1Failed = false;
+    let isSilent = false;
+    let measuredDurS = null;
+    try {
+      const p1 = await runFfmpegExec(
+        ffmpegPath,
+        [
+          '-nostats', '-hide_banner',
+          '-i', inputAudioPath,
+          '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json',
+          '-f', 'null', '-',
+        ],
+        { cwd: path.dirname(outPath), platform, signal, timeoutMs: 120_000 },
+      );
+      const stderrText = String(p1.stderr || '');
+      const durMatch = stderrText.match(/Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/i);
+      if (durMatch) {
+        const parsedDur = Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3]);
+        if (Number.isFinite(parsedDur) && parsedDur >= 0) measuredDurS = parsedDur;
+      }
+      const m = stderrText.match(/\{[\s\S]*?"input_i"[\s\S]*?\}/);
+      if (m) {
+        const stats = JSON.parse(m[0]);
+        const mi = Number(stats.input_i);
+        const mtp = Number(stats.input_tp);
+        const mlra = Number(stats.input_lra);
+        const mth = Number(stats.input_thresh);
+        const off = Number(stats.target_offset);
+        if (!Number.isFinite(mi) || mi <= -65) {
+          isSilent = true;
+        } else if ([mi, mtp, mlra, mth, off].every((n) => Number.isFinite(n))) {
+          linearNormFilter = `loudnorm=I=-14:TP=-1.5:LRA=11:linear=true:measured_I=${mi}:measured_TP=${mtp}:measured_LRA=${mlra}:measured_thresh=${mth}:offset=${off}`;
+        }
+      } else {
+        pass1Failed = true;
+      }
+    } catch (err) {
+      if (signal?.aborted || err?.isRemoteJobAbort || err?.name === 'WorkerInterruptedError' || err?.interrupted) {
+        throw err;
+      }
+      pass1Failed = true;
+    }
+
+    if (rejectIfSilentOrUnreadable) {
+      if (pass1Failed) return { ok: false, reason: 'unreadable' };
+      if (isSilent) return { ok: false, reason: 'silent' };
+      if (minDurationS > 0 && measuredDurS !== null && measuredDurS < minDurationS) {
+        return { ok: false, reason: 'truncated', measuredDurS };
+      }
+    }
+
+    // Pass 2: apply linear loudnorm + true-peak-safe limiter (limit=0.84 ~ -1.51 dBFS, level=disabled prevents auto makeup boost)
+    await runFfmpegExec(
+      ffmpegPath,
+      [
+        '-y',
+        '-i', inputAudioPath,
+        '-af', `aformat=sample_rates=48000:channel_layouts=stereo,${linearNormFilter},aresample=48000,alimiter=limit=0.84:level=disabled,apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS`,
+        '-threads', threads,
+        '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le',
+        outPath,
+      ],
+      { cwd: path.dirname(outPath), platform, signal },
+    );
+    return { ok: true, measuredDurS };
+  };
+
   // Cloud V2 Parity (P1-1): confined Director master audio passthrough (art/audio.wav or mixManifest.master_audio_path)
-  if (workDir) {
+  if (workDir && mixManifest?.use_master_audio !== false && mixManifest?.master_audio_path !== false) {
     const blockedReals = [];
     const srDir = path.join(workDir, STYLE_REF_DIR_NAME);
     if (existsSync(srDir)) {
@@ -2304,48 +2393,38 @@ export async function mixMasterAudio({
         }
       } catch {}
     }
-    const masterRel = (typeof mixManifest?.master_audio_path === 'string' && mixManifest.master_audio_path.trim())
+    const explicitMasterRel = (typeof mixManifest?.master_audio_path === 'string' && mixManifest.master_audio_path.trim())
       ? mixManifest.master_audio_path.trim()
-      : 'art/audio.wav';
+      : null;
+    const masterRel = explicitMasterRel || 'art/audio.wav';
     const masterAudioResolved = isRegularNonSymlinkInWorkDir(workDir, masterRel, blockedReals, platform);
-    if (masterAudioResolved && statSync(masterAudioResolved).size > 44) {
-      await runFfmpegExec(
-        ffmpegPath,
-        [
-          '-y',
-          '-i', masterAudioResolved,
-          '-af', `aformat=sample_rates=48000:channel_layouts=stereo,alimiter=limit=0.95,apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS`,
-          '-threads', threads,
-          '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le',
-          outPath,
-        ],
-        { cwd: path.dirname(outPath), platform, signal },
-      );
-      return {
-        audioPath: outPath,
-        hasVoice: true,
-        usedMasterAudio: true,
-        usedEditedVoice: false,
-        voicePath: null,
-        hasMusic: true,
-        musicFile: masterRel,
-        sfxCount: 0,
-      };
+    if (masterAudioResolved) {
+      let masterStat = null;
+      try { masterStat = statSync(masterAudioResolved); } catch {}
+      if (masterStat && masterStat.size > 44) {
+        // Reject silent, unreadable, or severely truncated/stale implicit art/audio.wav when mix_manifest.json sources exist.
+        const minMasterDurS = (!explicitMasterRel && hasFallbackMixSources && safeDur >= 3.0)
+          ? safeDur * 0.5
+          : (hasFallbackMixSources ? 0.2 : 0);
+        const mastered = await applyTwoPassLoudnormMaster(masterAudioResolved, {
+          rejectIfSilentOrUnreadable: hasFallbackMixSources,
+          minDurationS: minMasterDurS,
+        });
+        if (mastered.ok) {
+          return {
+            audioPath: outPath,
+            hasVoice: true,
+            usedMasterAudio: true,
+            usedEditedVoice: false,
+            voicePath: null,
+            hasMusic: true,
+            musicFile: masterRel,
+            sfxCount: manifestSfxCueCount,
+          };
+        }
+      }
     }
   }
-
-  const editedVoice = resolveEditedVoiceFromMixManifest(mixManifest, { workDir, inputsDir, blockedPaths, platform });
-  const effectiveVoicePath = editedVoice.voicePath || voicePath;
-  const activeVoiceSegments = (!editedVoice.voicePath && editedVoice.voiceSegments.length > 0)
-    ? editedVoice.voiceSegments
-    : null;
-  const hasVoice = Boolean(effectiveVoicePath && existsSync(effectiveVoicePath));
-  const musicSpec = mixManifest?.music?.resolvedPath && existsSync(mixManifest.music.resolvedPath)
-    ? mixManifest.music
-    : null;
-  const sfxList = Array.isArray(mixManifest?.sfx)
-    ? mixManifest.sfx.filter((s) => s?.resolvedPath && existsSync(s.resolvedPath))
-    : [];
 
   // Fallback silent stereo bed if neither voice nor music nor SFX exists
   if (!hasVoice && !musicSpec && sfxList.length === 0) {
@@ -2540,48 +2619,7 @@ export async function mixMasterAudio({
       { cwd: path.dirname(outPath), platform, signal },
     );
 
-    // Pass 1: measure true integrated loudness, LRA, true peak, threshold, target offset
-    let linearNormFilter = 'loudnorm=I=-14:TP=-1.5:LRA=11';
-    try {
-      const p1 = await runFfmpegExec(
-        ffmpegPath,
-        [
-          '-nostats', '-hide_banner',
-          '-i', preMixPath,
-          '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json',
-          '-f', 'null', '-',
-        ],
-        { cwd: path.dirname(outPath), platform, signal, timeoutMs: 120_000 },
-      );
-      const m = String(p1.stderr || '').match(/\{[\s\S]*?"input_i"[\s\S]*?\}/);
-      if (m) {
-        const stats = JSON.parse(m[0]);
-        const mi = Number(stats.input_i);
-        const mtp = Number(stats.input_tp);
-        const mlra = Number(stats.input_lra);
-        const mth = Number(stats.input_thresh);
-        const off = Number(stats.target_offset);
-        if ([mi, mtp, mlra, mth, off].every((n) => Number.isFinite(n)) && mi > -65) {
-          linearNormFilter = `loudnorm=I=-14:TP=-1.5:LRA=11:linear=true:measured_I=${mi}:measured_TP=${mtp}:measured_LRA=${mlra}:measured_thresh=${mth}:offset=${off}`;
-        }
-      }
-    } catch {
-      // Fall back cleanly to 1-pass loudnorm if pass-1 measurement fails
-    }
-
-    // Pass 2: apply linear loudnorm + gentle true-peak limiter
-    await runFfmpegExec(
-      ffmpegPath,
-      [
-        '-y',
-        '-i', preMixPath,
-        '-af', `${linearNormFilter},alimiter=limit=0.95,apad=whole_dur=${safeDur.toFixed(3)},atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS`,
-        '-threads', threads,
-        '-ar', '48000', '-ac', '2', '-c:a', 'pcm_s16le',
-        outPath,
-      ],
-      { cwd: path.dirname(outPath), platform, signal },
-    );
+    await applyTwoPassLoudnormMaster(preMixPath, { rejectIfSilentOrUnreadable: false });
   } finally {
     try { rmSync(preMixPath, { force: true }); } catch {}
   }
@@ -2589,6 +2627,7 @@ export async function mixMasterAudio({
   return {
     audioPath: outPath,
     hasVoice,
+    usedMasterAudio: false,
     usedEditedVoice: Boolean(editedVoice.voicePath || (hasVoice && activeVoiceSegments)),
     voicePath: hasVoice ? effectiveVoicePath : null,
     hasMusic: Boolean(musicLabel),
