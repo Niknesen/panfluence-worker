@@ -46,8 +46,8 @@ function makeTmpDir(prefix = 'pf-v107-') {
 describe('v1.0.7 Split Concurrency (3x parallel authoring + RAM-safe Stage 4 render semaphore)', () => {
   it('computes first-principles physical-RAM maxConcurrentJobs (<=20GB or <=4 cores -> 1, 21-36GB & >=5 cores -> 2, >36GB & >=6 cores -> 3) and raises for --max-renders', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.22');
-    assert.equal(WORKER_VERSION, '1.1.22');
+    assert.equal(pkg.version, '1.1.23');
+    assert.equal(WORKER_VERSION, '1.1.23');
 
     // Pro / Workstation (> 36 GiB RAM and >= 6 CPU cores) -> 3
     assert.equal(computeMaxConcurrentJobs({ totalMemBytes: 48 * GB, cpuCount: 6 }), 3);
