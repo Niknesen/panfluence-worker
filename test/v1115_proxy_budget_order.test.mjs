@@ -56,12 +56,12 @@ function makeLongGopVideo(outPath, { durationS = 2.0 } = {}) {
 describe('v1.1.15 Stage 4 shortest-first proxy ordering and per-clip budget cap', () => {
   it('bumps package.json, WORKER_VERSION, and dist/cli.mjs --version to 1.1.15', () => {
     const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.1.21');
-    assert.equal(WORKER_VERSION, '1.1.21');
+    assert.equal(pkg.version, '1.1.22');
+    assert.equal(WORKER_VERSION, '1.1.22');
     const distCli = path.join(REPO_ROOT, 'dist', 'cli.mjs');
     if (existsSync(distCli)) {
       const out = execFileSync(process.execPath, [distCli, '--version'], { encoding: 'utf8', timeout: 10_000 }).trim();
-      assert.equal(out, '1.1.21');
+      assert.equal(out, '1.1.22');
     }
   });
 

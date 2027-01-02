@@ -57,12 +57,12 @@ function tmpDir(prefix = 'pf-v1121-') {
 describe('v1.1.21 F665: Forever-Hooked Local Worker Autostart & Self-Healing Reconciliation', () => {
   it('bumps package.json, WORKER_VERSION, and dist/cli.mjs --version to 1.1.21', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.21');
-    assert.equal(WORKER_VERSION, '1.1.21');
+    assert.equal(pkg.version, '1.1.22');
+    assert.equal(WORKER_VERSION, '1.1.22');
     const distCli = new URL('../dist/cli.mjs', import.meta.url).pathname;
     if (existsSync(distCli)) {
       const out = execFileSync(process.execPath, [distCli, '--version'], { encoding: 'utf8' }).trim();
-      assert.equal(out, '1.1.21');
+      assert.equal(out, '1.1.22');
     }
   });
 

@@ -51,8 +51,8 @@ function makeTestVideo(outPath, { width = 320, height = 180, durationS = 1.0, fp
 describe('F628 v1.1.5: Bounded GCS Upload Timeout + Dynamic Long-4K Proxy Budget + VideoToolbox RateControl Probe', () => {
   it('bumps package.json and WORKER_VERSION to 1.1.5', () => {
     const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'));
-    assert.equal(pkg.version, '1.1.21');
-    assert.equal(WORKER_VERSION, '1.1.21');
+    assert.equal(pkg.version, '1.1.22');
+    assert.equal(WORKER_VERSION, '1.1.22');
   });
 
   it('computeUploadTimeoutMs scales gently with file size within [120s, 600s]', () => {

@@ -89,12 +89,12 @@ function findPlaywrightRef() {
 describe('v1.1.14 Full Cloud V2 Uncuff (13 Worker Parity Fixes)', () => {
   it('bumps package.json, WORKER_VERSION, and dist/cli.mjs --version to 1.1.14', () => {
     const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8'));
-    assert.equal(pkg.version, '1.1.21');
-    assert.equal(WORKER_VERSION, '1.1.21');
+    assert.equal(pkg.version, '1.1.22');
+    assert.equal(WORKER_VERSION, '1.1.22');
     const distCli = path.join(REPO_ROOT, 'dist', 'cli.mjs');
     if (existsSync(distCli)) {
       const out = execFileSync(process.execPath, [distCli, '--version'], { encoding: 'utf8' }).trim();
-      assert.equal(out, '1.1.21');
+      assert.equal(out, '1.1.22');
     }
   });
 
