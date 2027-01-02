@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-Panfluence-Proprietary — Copyright (c) Panfluence. All Rights Reserved. Unauthorized copying, reverse engineering, decompilation, modification, redistribution, or derivative works strictly prohibited.
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
@@ -186,6 +186,9 @@ export function resolveVendorThreeRequest(urlPath, threeVendorDir, platform = pr
  */
 export async function startDirectorMediaBridge({ client = null, jobId = null, leaseToken = null } = {}) {
   const token = randomBytes(24).toString('hex');
+  const MAX_GEN_IMAGE_CACHE = 64;
+  const genImageCache = new Map();
+  const genImageInflight = new Map();
 
   const readJsonBody = (req, maxBytes = 65_536) => new Promise((resolve, reject) => {
     const chunks = [];
@@ -335,9 +338,7 @@ export async function startDirectorMediaBridge({ client = null, jobId = null, le
           return;
         }
         const body = await readJsonBody(req);
-        const pngBuf = await client.generateImage({
-          jobId,
-          leaseToken,
+        const genParams = {
           prompt: String(body.prompt || ''),
           aspect: body.aspect || '9:16',
           size: body.size || 'fast',
@@ -346,7 +347,28 @@ export async function startDirectorMediaBridge({ client = null, jobId = null, le
           steps: Math.max(1, Math.min(30, Math.round(Number(body.steps || 8)))),
           seed: body.seed !== undefined && body.seed !== null ? Number(body.seed) : null,
           matte: Boolean(body.matte),
-        });
+        };
+        const cacheKey = createHash('sha256').update(JSON.stringify(genParams)).digest('hex');
+        let pngBuf = genImageCache.get(cacheKey);
+        if (!pngBuf) {
+          let pending = genImageInflight.get(cacheKey);
+          if (!pending) {
+            pending = client.generateImage({ jobId, leaseToken, ...genParams })
+              .then((buf) => {
+                if (Buffer.isBuffer(buf) && buf.length >= 24) {
+                  if (genImageCache.size >= MAX_GEN_IMAGE_CACHE) {
+                    const oldestKey = genImageCache.keys().next().value;
+                    if (oldestKey !== undefined) genImageCache.delete(oldestKey);
+                  }
+                  genImageCache.set(cacheKey, buf);
+                }
+                return buf;
+              })
+              .finally(() => { genImageInflight.delete(cacheKey); });
+            genImageInflight.set(cacheKey, pending);
+          }
+          pngBuf = await pending;
+        }
         res.writeHead(200, {
           'Content-Type': 'image/png',
           'Content-Length': String(pngBuf.length),
@@ -1367,7 +1389,7 @@ async function main() {
       ...(Number.isFinite(args.seed) ? { seed: args.seed } : {}),
       matte: Boolean(args.matte),
     }),
-    signal: AbortSignal.timeout(120_000),
+    signal: AbortSignal.timeout(240_000),
   });
   if (!res.ok) {
     const txt = await res.text().catch(() => '');

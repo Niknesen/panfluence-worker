@@ -250,7 +250,7 @@ describe('F599 v1.0.4: yuvj420p Mac/Windows hotfix, TV-range BT.709 encode, and 
       const vfArg = encodeArgs[encodeArgs.indexOf('-vf') + 1];
       assert.match(vfArg, /in_range=full:out_range=tv/);
       assert.match(vfArg, /out_color_matrix=bt709/);
-      assert.match(vfArg, /flags=lanczos/);
+      assert.match(vfArg, /flags=(bilinear|lanczos)/);
       assert.match(vfArg, /format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv$/);
 
       execFileSync('ffmpeg', encodeArgs, { stdio: 'pipe' });

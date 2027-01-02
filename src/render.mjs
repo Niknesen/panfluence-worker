@@ -62,6 +62,8 @@ export const DEFAULT_FRAME_TIMEOUT_MS = 60_000;
 export const DEFAULT_WARMUP_FRAME_TIMEOUT_MS = 60_000;
 export const DEFAULT_PAGE_GOTO_TIMEOUT_MS = 120_000;
 export const DEFAULT_VIDEO_SEEK_TIMEOUT_MS = 1500;
+export const DEFAULT_CAPTURE_FORMAT = 'jpeg';
+export const DEFAULT_CAPTURE_JPEG_QUALITY = 95;
 
 export const WEBGL_PRESERVE_DRAWING_BUFFER_INIT_SCRIPT = `(() => {
   if (typeof HTMLCanvasElement === 'undefined') return;
@@ -753,7 +755,7 @@ export function buildMjpegEncodeArgs({
     '-framerate', String(targetFps),
     '-i', input,
     '-threads', String(threads),
-    '-vf', `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease:in_range=full:out_range=tv:out_color_matrix=bt709:flags=lanczos,pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv`,
+    '-vf', `scale=${targetWidth}:${targetHeight}:force_original_aspect_ratio=decrease:in_range=full:out_range=tv:out_color_matrix=bt709:flags=bilinear,pad=${targetWidth}:${targetHeight}:(ow-iw)/2:(oh-ih)/2,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv`,
     ...encArgs,
     '-video_track_timescale', '90000',
     '-an',
@@ -1866,13 +1868,17 @@ export async function seekPageToTime(page, timeSec, {
     const videos = Array.from(document.querySelectorAll('video'));
     const prevTimes = videos.map((v) => v.currentTime || 0);
     let handledVideo = false;
+    let hasCustomSeek = false;
     if (typeof window.__panfluenceSeek === 'function') {
+      hasCustomSeek = true;
       const r = await window.__panfluenceSeek(t);
       if (r === 'video-handled') handledVideo = true;
     } else if (typeof window.renderAt === 'function') {
+      hasCustomSeek = true;
       const r = await window.renderAt(t);
       if (r === 'video-handled') handledVideo = true;
     } else if (window.__hf && typeof window.__hf.seek === 'function') {
+      hasCustomSeek = true;
       const r = await window.__hf.seek(t);
       if (r === 'video-handled') handledVideo = true;
     }
@@ -1920,10 +1926,23 @@ export async function seekPageToTime(page, timeSec, {
       }
       let done = false;
       let timer = null;
+      let vfcFallback = null;
+      let vfcRegistered = false;
+      let vfcFired = false;
+      let vfcHandle = null;
+      let seekedReady = false;
       const cleanup = () => {
         if (timer) {
           clearTimeout(timer);
           timer = null;
+        }
+        if (vfcFallback) {
+          clearTimeout(vfcFallback);
+          vfcFallback = null;
+        }
+        if (vfcHandle !== null && typeof v.cancelVideoFrameCallback === 'function') {
+          try { v.cancelVideoFrameCallback(vfcHandle); } catch {}
+          vfcHandle = null;
         }
         try { v.removeEventListener('seeked', onSeeked); } catch {}
         try { v.removeEventListener('error', onReady); } catch {}
@@ -1947,34 +1966,16 @@ export async function seekPageToTime(page, timeSec, {
           resolve();
         }
       };
-      const awaitDecodedFrameThenFinish = () => {
-        if (typeof v.requestVideoFrameCallback === 'function') {
-          let settledVfc = false;
-          const vfcFallback = setTimeout(() => {
-            if (!settledVfc) {
-              settledVfc = true;
-              finish(false);
-            }
-          }, 80);
-          try {
-            v.requestVideoFrameCallback(() => {
-              if (!settledVfc) {
-                settledVfc = true;
-                clearTimeout(vfcFallback);
-                finish(false);
-              }
-            });
-            return;
-          } catch {
-            clearTimeout(vfcFallback);
-          }
-        }
-        finish(false);
-      };
       const onReady = () => finish(false);
       const onSeeked = () => {
         if (v.readyState >= 2) {
-          awaitDecodedFrameThenFinish();
+          seekedReady = true;
+          if (!vfcRegistered || vfcFired) {
+            finish(false);
+            return;
+          }
+          // rVFC was registered before currentTime was set; give compositor up to 40ms to present if not already fired
+          vfcFallback = setTimeout(() => finish(false), 40);
         } else {
           v.addEventListener('loadeddata', onReady, { once: true });
           v.addEventListener('canplay', onReady, { once: true });
@@ -1983,6 +1984,20 @@ export async function seekPageToTime(page, timeSec, {
       v.addEventListener('seeked', onSeeked, { once: true });
       v.addEventListener('error', onReady, { once: true });
       timer = setTimeout(() => finish(true), timeoutMs);
+      // Register requestVideoFrameCallback BEFORE assigning currentTime so Chromium fires it when the seeked
+      // frame commits (registering after `seeked` misses the already-presented frame and stalls 80ms per frame).
+      if (typeof v.requestVideoFrameCallback === 'function') {
+        try {
+          vfcRegistered = true;
+          vfcHandle = v.requestVideoFrameCallback(() => {
+            vfcHandle = null;
+            vfcFired = true;
+            if (seekedReady) finish(false);
+          });
+        } catch {
+          vfcRegistered = false;
+        }
+      }
       if (setTarget !== null) {
         try {
           v.currentTime = setTarget;
@@ -2022,6 +2037,14 @@ export async function seekPageToTime(page, timeSec, {
             }
             // Hidden <video> stuck below HAVE_CURRENT_DATA cannot be drawn to canvas and only causes timeouts
             if (hidden && v.readyState < 2) return;
+            // When the composition provides a deterministic seek hook (__panfluenceSeek/renderAt/__hf.seek)
+            // and did NOT touch a hidden <video> (and it has no data-start/end/canvasSource opt-in), skip it
+            // so inactive multi-scene videos are never force-decoded just because an unrelated <canvas> exists.
+            if (hidden && hasCustomSeek
+              && dsStart === null && dsEnd === null
+              && v.dataset.canvasSource === undefined) {
+              return;
+            }
           }
           const start = Number(v.dataset.start || 0);
           const trim = Number(v.dataset.trimStart || 0);
@@ -3108,17 +3131,24 @@ export async function captureFrameWithRetry({
   stepTimeoutMs = DEFAULT_FRAME_TIMEOUT_MS,
   frameIndex = 0,
   totalFrames = 1,
+  captureFormat = DEFAULT_CAPTURE_FORMAT,
+  jpegQuality = DEFAULT_CAPTURE_JPEG_QUALITY,
   cdpUseOptimizeForSpeed = true,
   laneSignal = null,
   getEarlyError = null,
   log = () => {},
 } = {}) {
   const frameNum = frameIndex + 1;
+  const usePng = String(captureFormat || DEFAULT_CAPTURE_FORMAT).toLowerCase() === 'png';
+  const safeQuality = Math.max(50, Math.min(100, Math.round(Number(jpegQuality) || DEFAULT_CAPTURE_JPEG_QUALITY)));
   const doCapture = async (useOptSpeed) => {
     if (cdp) {
+      const baseParams = usePng
+        ? { format: 'png', fromSurface: true }
+        : { format: 'jpeg', quality: safeQuality, fromSurface: true };
       const captureParams = useOptSpeed
-        ? { format: 'png', fromSurface: true, optimizeForSpeed: true }
-        : { format: 'png', fromSurface: true };
+        ? { ...baseParams, optimizeForSpeed: true }
+        : baseParams;
       const res = await withFrameTimeout(
         cdp.send('Page.captureScreenshot', captureParams),
         stepTimeoutMs,
@@ -3130,8 +3160,9 @@ export async function captureFrameWithRetry({
       }
       return Buffer.from(res.data, 'base64');
     }
+    const shotOpts = usePng ? { type: 'png' } : { type: 'jpeg', quality: safeQuality };
     const buf = await withFrameTimeout(
-      page.screenshot({ type: 'png' }),
+      page.screenshot(shotOpts),
       stepTimeoutMs,
       `frame ${frameNum}/${totalFrames} page.screenshot`,
       { signal: laneSignal },
@@ -3321,6 +3352,8 @@ export async function renderV2Timeline({
   freeMemBytes = undefined,
   readMemoryPressureFn = readMemoryPressure,
   videoEncoder = null,
+  captureFormat = DEFAULT_CAPTURE_FORMAT,
+  jpegQuality = DEFAULT_CAPTURE_JPEG_QUALITY,
   signal = null,
   onProgress = null,
   onProxyProgress = null,
@@ -3601,7 +3634,10 @@ export async function renderV2Timeline({
         });
       } catch {}
     }
-    log(`Rendering ${totalFrames} deterministic lossless PNG frames (${targetWidth}x${targetHeight} @ ${targetFps}fps, ${durationS}s, lanes=${effectiveLanes}, proxies=${proxiesPrepared}${coverTimeS !== null ? `, cover_time_s=${coverTimeS}s` : ''})...`);
+    const effectiveCaptureFormat = String(captureFormat || DEFAULT_CAPTURE_FORMAT).toLowerCase() === 'png' ? 'png' : 'jpeg';
+    const effectiveJpegQuality = Math.max(50, Math.min(100, Math.round(Number(jpegQuality) || DEFAULT_CAPTURE_JPEG_QUALITY)));
+    const captureLabel = effectiveCaptureFormat === 'png' ? 'lossless PNG' : `JPEG q=${effectiveJpegQuality}`;
+    log(`Rendering ${totalFrames} deterministic ${captureLabel} frames (${targetWidth}x${targetHeight} @ ${targetFps}fps, ${durationS}s, lanes=${effectiveLanes}, proxies=${proxiesPrepared}${coverTimeS !== null ? `, cover_time_s=${coverTimeS}s` : ''})...`);
 
     const runLaneCapture = async ({
       laneIndex,
@@ -3649,9 +3685,10 @@ export async function renderV2Timeline({
           cdp = null;
         }
 
+        const encodeArgsBuilder = effectiveCaptureFormat === 'png' ? buildPngEncodeArgs : buildMjpegEncodeArgs;
         ffmpegChild = spawnTool(
           runtime.ffmpegPath,
-          buildPngEncodeArgs({
+          encodeArgsBuilder({
             targetWidth,
             targetHeight,
             targetFps,
@@ -3717,6 +3754,8 @@ export async function renderV2Timeline({
             stepTimeoutMs,
             frameIndex: f,
             totalFrames,
+            captureFormat: effectiveCaptureFormat,
+            jpegQuality: effectiveJpegQuality,
             cdpUseOptimizeForSpeed,
             laneSignal,
             getEarlyError: () => ffEarlyError,

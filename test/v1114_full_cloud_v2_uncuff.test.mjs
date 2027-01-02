@@ -595,10 +595,29 @@ describe('v1.1.14 Full Cloud V2 Uncuff (13 Worker Parity Fixes)', () => {
   it('Item 8: Stage 4 uses lossless PNG capture & PNG image2pipe BT.709 encode, and extractReferencedVideos scans HTML > 2 MiB (up to 32 MiB)', async () => {
     const tmp = makeTmpDir('pf-v1114-png-');
     try {
-      // 1. captureFrameWithRetry emits PNG CDP params (no quality, no jpeg)
+      // 1. captureFrameWithRetry defaults to high-quality fast JPEG q=95 (F667) and supports explicit PNG mode
       const cdpCalls = [];
+      const fakeJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+      const capDefault = await captureFrameWithRetry({
+        cdp: {
+          send: async (method, params) => {
+            cdpCalls.push({ method, params });
+            return { data: fakeJpg.toString('base64') };
+          },
+        },
+        page: null,
+        stepTimeoutMs: 5000,
+        frameIndex: 0,
+        totalFrames: 10,
+        cdpUseOptimizeForSpeed: true,
+      });
+      assert.equal(cdpCalls[0].params.format, 'jpeg');
+      assert.equal(cdpCalls[0].params.quality, 95);
+      assert.equal(cdpCalls[0].params.optimizeForSpeed, true);
+      assert.deepEqual(capDefault.frameBuf, fakeJpg);
+
       const fakePng = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-      const cap = await captureFrameWithRetry({
+      const capPng = await captureFrameWithRetry({
         cdp: {
           send: async (method, params) => {
             cdpCalls.push({ method, params });
@@ -609,12 +628,13 @@ describe('v1.1.14 Full Cloud V2 Uncuff (13 Worker Parity Fixes)', () => {
         stepTimeoutMs: 5000,
         frameIndex: 0,
         totalFrames: 10,
+        captureFormat: 'png',
         cdpUseOptimizeForSpeed: true,
       });
-      assert.equal(cdpCalls[0].params.format, 'png');
-      assert.equal(cdpCalls[0].params.quality, undefined);
-      assert.equal(cdpCalls[0].params.optimizeForSpeed, true);
-      assert.deepEqual(cap.frameBuf, fakePng);
+      assert.equal(cdpCalls[1].params.format, 'png');
+      assert.equal(cdpCalls[1].params.quality, undefined);
+      assert.equal(cdpCalls[1].params.optimizeForSpeed, true);
+      assert.deepEqual(capPng.frameBuf, fakePng);
 
       // 2. buildPngEncodeArgs emits image2pipe -vcodec png + clean BT.709 TV-range yuv420p E2E
       const outMp4 = path.join(tmp, 'png_pipe.mp4');

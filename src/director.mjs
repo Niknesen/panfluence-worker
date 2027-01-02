@@ -639,44 +639,35 @@ try {
       const waitVideoFrameReady = (v, setTarget) => new Promise((res) => {
         let done = false;
         let timer = null;
+        let vfcFallback = null;
+        let vfcRegistered = false;
+        let vfcFired = false;
+        let vfcHandle = null;
+        let seekedReady = false;
         const finish = () => {
           if (done) return;
           done = true;
           if (timer) clearTimeout(timer);
+          if (vfcFallback) clearTimeout(vfcFallback);
+          if (vfcHandle !== null && typeof v.cancelVideoFrameCallback === 'function') {
+            try { v.cancelVideoFrameCallback(vfcHandle); } catch {}
+            vfcHandle = null;
+          }
           v.removeEventListener('seeked', onSeeked);
           v.removeEventListener('loadeddata', onReady);
           v.removeEventListener('canplay', onReady);
           v.removeEventListener('error', onReady);
           res();
         };
-        const awaitDecodedFrameThenFinish = () => {
-          if (typeof v.requestVideoFrameCallback === 'function') {
-            let settledVfc = false;
-            const vfcFallback = setTimeout(() => {
-              if (!settledVfc) {
-                settledVfc = true;
-                finish();
-              }
-            }, 80);
-            try {
-              v.requestVideoFrameCallback(() => {
-                if (!settledVfc) {
-                  settledVfc = true;
-                  clearTimeout(vfcFallback);
-                  finish();
-                }
-              });
-              return;
-            } catch {
-              clearTimeout(vfcFallback);
-            }
-          }
-          finish();
-        };
         const onReady = () => finish();
         const onSeeked = () => {
           if (v.readyState >= 2) {
-            awaitDecodedFrameThenFinish();
+            seekedReady = true;
+            if (!vfcRegistered || vfcFired) {
+              finish();
+              return;
+            }
+            vfcFallback = setTimeout(finish, 40);
           } else {
             v.addEventListener('loadeddata', onReady, { once: true });
             v.addEventListener('canplay', onReady, { once: true });
@@ -685,6 +676,18 @@ try {
         v.addEventListener('seeked', onSeeked, { once: true });
         v.addEventListener('error', onReady, { once: true });
         timer = setTimeout(finish, 1500);
+        if (typeof v.requestVideoFrameCallback === 'function') {
+          try {
+            vfcRegistered = true;
+            vfcHandle = v.requestVideoFrameCallback(() => {
+              vfcHandle = null;
+              vfcFired = true;
+              if (seekedReady) finish();
+            });
+          } catch {
+            vfcRegistered = false;
+          }
+        }
         if (setTarget !== null) {
           try {
             v.currentTime = setTarget;
