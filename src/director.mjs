@@ -1976,28 +1976,42 @@ export function sanitizeMixManifest(rawManifest, workDir, stagedAssets, duration
     }
   }
 
+  const masterAudioDisabled = doc.use_master_audio === false || doc.master_audio_path === false || doc.master_audio_path === null;
   let masterAudioRel = null;
   let masterAudioResolved = null;
-  const rawMasterRel = typeof doc.master_audio_path === 'string' && doc.master_audio_path.trim()
-    ? doc.master_audio_path.trim()
-    : (existsSync(path.join(workDir, 'art', 'audio.wav')) ? 'art/audio.wav' : '');
-  if (rawMasterRel) {
-    try {
-      const realMaster = resolveConfinedWorkDirRegularFile(workDir, rawMasterRel, blockedReals);
-      if (realMaster) {
-        masterAudioRel = rawMasterRel;
-        masterAudioResolved = realMaster;
+  let masterAudioExplicit = false;
+  if (!masterAudioDisabled) {
+    const explicitDocMaster = typeof doc.master_audio_path === 'string' && doc.master_audio_path.trim()
+      ? doc.master_audio_path.trim()
+      : '';
+    const rawMasterRel = explicitDocMaster
+      || (existsSync(path.join(workDir, 'art', 'audio.wav')) ? 'art/audio.wav' : '');
+    if (rawMasterRel) {
+      try {
+        const realMaster = resolveConfinedWorkDirRegularFile(workDir, rawMasterRel, blockedReals);
+        if (realMaster) {
+          masterAudioRel = rawMasterRel;
+          masterAudioResolved = realMaster;
+          masterAudioExplicit = Boolean(explicitDocMaster);
+        }
+      } catch {
+        masterAudioRel = null;
+        masterAudioResolved = null;
       }
-    } catch {
-      masterAudioRel = null;
-      masterAudioResolved = null;
     }
   }
 
   return {
     version: 1,
     ...(authoredDurationS !== null ? { duration_s: authoredDurationS } : {}),
-    ...(masterAudioRel && masterAudioResolved ? { master_audio_path: masterAudioRel, master_audio_resolved_path: masterAudioResolved } : {}),
+    ...(masterAudioDisabled ? { use_master_audio: false } : {}),
+    ...(masterAudioRel && masterAudioResolved
+      ? {
+          master_audio_path: masterAudioRel,
+          master_audio_resolved_path: masterAudioResolved,
+          master_audio_explicit: masterAudioExplicit,
+        }
+      : {}),
     ...(voicePathRel && voiceResolvedPath ? { voice_path: voicePathRel, voice_resolved_path: voiceResolvedPath } : {}),
     ...(voiceSegments ? { voice_segments: voiceSegments } : {}),
     music,
@@ -3134,7 +3148,7 @@ export async function runV2Director({
         }
         let warmOuterCeilingContinue = false;
         if (err?.isOuterCeilingTimeout) {
-          const sid = sessionId || activeSessionId;
+          const sid = activeSessionId || sessionId;
           const remMs = getRemainingProviderBudgetMs();
           if (
             !isQaPass
@@ -3307,7 +3321,7 @@ export async function runV2Director({
         if (signal?.aborted) {
           throw abortErrorFromSignal(signal, 'Stage 3 authoring aborted');
         }
-        if (!providerBlockedKind && (!ranInitial || !tryExtractHtml(rawOut))) {
+        if (!providerBlockedKind && !providerOuterCeiling && (!ranInitial || !tryExtractHtml(rawOut))) {
           if (!ranInitial) {
             const freshSessionId = randomUUID();
             emitClaudeSessionId(freshSessionId);
@@ -3467,7 +3481,7 @@ export async function runV2Director({
         if (signal?.aborted) {
           throw abortErrorFromSignal(signal, 'Stage 3 authoring aborted');
         }
-        if (!providerBlockedKind && (!ranInitial || !tryExtractHtml(rawOut))) {
+        if (!providerBlockedKind && !providerOuterCeiling && (!ranInitial || !tryExtractHtml(rawOut))) {
           if (!ranInitial) {
             codexTail = '';
             activeSessionId = null;

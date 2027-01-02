@@ -459,7 +459,7 @@ export class LocalWorkerClient {
     const safeHeight = (height !== null && height !== undefined && height !== '' && Number.isFinite(Number(height)) && Number(height) > 0)
       ? Math.max(256, Math.min(2048, Math.round(Number(height))))
       : null;
-    const safeTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
+    const safeTimeoutMs = typeof timeoutMs !== 'boolean' && Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0
       ? Math.max(1_000, Math.round(Number(timeoutMs)))
       : 250_000;
     const res = await this.fetchFn(`${this.apiUrl}/v1/local-worker/media/generate-image`, {

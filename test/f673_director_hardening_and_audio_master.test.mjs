@@ -388,6 +388,111 @@ describe('F673: Never-Kill-Mid-Fly Director Hardening + Audio Mastering/SFX Tele
     }
   });
 
+  it('R1: sanitizeMixManifest after art/audio.wav preserves implicit vs explicit + opt-out, and handles hot 4kHz 0dBFS (measured_I > 0) without ffmpeg rc=222', async () => {
+    const tmp = makeTmpDir('pf-f673-r1-audio-');
+    try {
+      const workDir = path.join(tmp, 'work');
+      mkdirSync(path.join(workDir, 'art'), { recursive: true });
+      mkdirSync(path.join(workDir, 'assets', 'sfx'), { recursive: true });
+
+      const voiceWav = path.join(workDir, 'assets', 'voice.wav');
+      const sfx1 = path.join(workDir, 'assets', 'sfx', 'whoosh.wav');
+      execFileSync('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=4', '-ar', '48000', '-ac', '2', voiceWav], { stdio: 'ignore' });
+      execFileSync('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'sine=frequency=880:duration=0.4', '-ar', '48000', '-ac', '2', sfx1], { stdio: 'ignore' });
+
+      const masterWav = path.join(workDir, 'art', 'audio.wav');
+
+      // 1. Truncated 0.6s implicit art/audio.wav ALREADY on disk BEFORE sanitizeMixManifest (real Stage 3 -> Stage 4 order!)
+      execFileSync('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'sine=frequency=520:duration=0.6', '-ar', '48000', '-ac', '2', masterWav], { stdio: 'ignore' });
+      const sanImplicit = sanitizeMixManifest(
+        { sfx: [{ file: 'assets/sfx/whoosh.wav', at_s: 0.5, volume_db: -10 }] },
+        workDir,
+        { music: [], sfx: [] },
+        4.0,
+      );
+      assert.equal(sanImplicit.master_audio_path, 'art/audio.wav');
+      assert.equal(sanImplicit.master_audio_explicit, false);
+      const outImplicit = path.join(tmp, 'out_implicit_trunc.wav');
+      const resImplicit = await mixMasterAudio({ voicePath: voiceWav, mixManifest: sanImplicit, workDir, durationS: 4.0, outPath: outImplicit, ffmpegPath: 'ffmpeg' });
+      assert.equal(resImplicit.usedMasterAudio, false, 'Truncated implicit art/audio.wav must STILL fall back after sanitizeMixManifest');
+      assert.equal(resImplicit.sfxCount, 1);
+
+      // 2. Explicit opt-out (use_master_audio: false / master_audio_path: false) survives sanitizeMixManifest even when valid art/audio.wav exists
+      execFileSync('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'sine=frequency=520:duration=4', '-ar', '48000', '-ac', '2', masterWav], { stdio: 'ignore' });
+      for (const optOut of [{ use_master_audio: false }, { master_audio_path: false }]) {
+        const sanOptOut = sanitizeMixManifest(
+          { ...optOut, sfx: [{ file: 'assets/sfx/whoosh.wav', at_s: 0.5, volume_db: -10 }] },
+          workDir,
+          { music: [], sfx: [] },
+          4.0,
+        );
+        assert.equal(sanOptOut.use_master_audio, false);
+        assert.equal(sanOptOut.master_audio_path, undefined);
+        const outOpt = path.join(tmp, `out_optout_${Object.keys(optOut)[0]}.wav`);
+        const resOpt = await mixMasterAudio({ voicePath: voiceWav, mixManifest: sanOptOut, workDir, durationS: 4.0, outPath: outOpt, ffmpegPath: 'ffmpeg' });
+        assert.equal(resOpt.usedMasterAudio, false);
+        assert.equal(resOpt.sfxCount, 1);
+      }
+
+      // 3. Hot 4kHz 0 dBFS art/audio.wav (K-weighting produces measured_I > 0, which crashes 2-pass linear loudnorm with rc=222 unless bounded)
+      execFileSync('ffmpeg', ['-y', '-f', 'lavfi', '-i', 'sine=frequency=4000:duration=4,volume=0dB', '-ar', '48000', '-ac', '2', masterWav], { stdio: 'ignore' });
+      const sanHot = sanitizeMixManifest(
+        { master_audio_path: 'art/audio.wav', sfx: [{ file: 'assets/sfx/whoosh.wav', at_s: 0.5, volume_db: -10 }] },
+        workDir,
+        { music: [], sfx: [] },
+        4.0,
+      );
+      assert.equal(sanHot.master_audio_explicit, true);
+      const outHot = path.join(tmp, 'out_hot_4khz.wav');
+      const resHot = await mixMasterAudio({ voicePath: voiceWav, mixManifest: sanHot, workDir, durationS: 4.0, outPath: outHot, ffmpegPath: 'ffmpeg' });
+      assert.equal(resHot.usedMasterAudio, true);
+      assert.equal(resHot.sfxCount, 1);
+      const statsHot = probeLoudnormJson(outHot);
+      assert.ok(Number(statsHot.input_tp) <= -1.4, `Hot 4kHz master must stay <= -1.4 dBTP, got ${statsHot.input_tp}`);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it('R1: resumed session hitting outer-ceiling timeout with zero progress switches providers instead of launching a fresh 45m attempt', async () => {
+    const tmp = makeTmpDir('pf-f673-r1-resume-ceil-');
+    try {
+      const workDir = path.join(tmp, 'work');
+      mkdirSync(workDir, { recursive: true });
+      const calls = [];
+
+      const res = await runV2Director({
+        bundle: { job_id: 'f673-r1-resume', brief: { topic: 'Resume ceiling' } },
+        workDir,
+        resumeSessionId: 'prev-claude-sid-99',
+        resumeProvider: 'claude',
+        hostInfo: { claude_path: '/fake/claude', codex_path: '/fake/codex' },
+        runProcessFn: async (cmd) => {
+          calls.push(cmd);
+          if (cmd === '/fake/claude') {
+            const err = new Error('Process timed out after 2700000ms: claude');
+            err.isProcessTimeout = true;
+            err.isOuterCeilingTimeout = true;
+            throw err;
+          }
+          writeFileSync(path.join(workDir, 'index.html'), '<!doctype html><html><body><script>window.__panfluenceSeek=()=>0;</script></body></html>');
+          writeFileSync(path.join(workDir, 'packaging.json'), JSON.stringify({ title: 'Codex Rescue', text: 'Ok', hashtags: [] }));
+          return { stdout: 'session_id: codex-rescue-1\n', stderr: '' };
+        },
+        isResumableJobErrorFn: () => false,
+        buildSanitizedPackagingFn: (p, b) => buildSanitizedPackaging(p, b),
+        extractAndStripPackagingFn: (h) => ({ html: h, packaging: null }),
+        buildHeroContextSummaryFn: () => '',
+        sanitizeSocialTitleFn: (t) => t,
+      });
+
+      assert.equal(res.authoredBy, 'codex');
+      assert.deepEqual(calls, ['/fake/claude', '/fake/codex'], 'Resumed Claude hitting outer ceiling with zero progress must NOT launch a fresh Claude session');
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it('reports used_master_audio in Stage 5 completeJob metrics in pipeline.mjs', () => {
     const pipelineSrc = readFileSync(path.resolve('src/pipeline.mjs'), 'utf8');
     assert.match(pipelineSrc, /used_master_audio:\s*Boolean\(rendered\.audioMix\?\.usedMasterAudio\)/);

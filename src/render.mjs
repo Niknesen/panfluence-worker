@@ -2319,7 +2319,7 @@ export async function mixMasterAudio({
         [
           '-nostats', '-hide_banner',
           '-i', inputAudioPath,
-          '-af', 'loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json',
+          '-af', `atrim=0:${safeDur.toFixed(3)},asetpts=PTS-STARTPTS,loudnorm=I=-14:TP=-1.5:LRA=11:print_format=json`,
           '-f', 'null', '-',
         ],
         { cwd: path.dirname(outPath), platform, signal, timeoutMs: 120_000 },
@@ -2330,7 +2330,7 @@ export async function mixMasterAudio({
         const parsedDur = Number(durMatch[1]) * 3600 + Number(durMatch[2]) * 60 + Number(durMatch[3]);
         if (Number.isFinite(parsedDur) && parsedDur >= 0) measuredDurS = parsedDur;
       }
-      const m = stderrText.match(/\{[\s\S]*?"input_i"[\s\S]*?\}/);
+      const m = stderrText.match(/\{[^{}]*"input_i"[^{}]*\}/);
       if (m) {
         const stats = JSON.parse(m[0]);
         const mi = Number(stats.input_i);
@@ -2340,7 +2340,14 @@ export async function mixMasterAudio({
         const off = Number(stats.target_offset);
         if (!Number.isFinite(mi) || mi <= -65) {
           isSilent = true;
-        } else if ([mi, mtp, mlra, mth, off].every((n) => Number.isFinite(n))) {
+        } else if (
+          [mi, mtp, mlra, mth, off].every((n) => Number.isFinite(n))
+          && mi <= 0
+          && mth >= -99 && mth <= 0
+          && mlra >= 0 && mlra <= 99
+          && mtp >= -99 && mtp <= 99
+          && off >= -99 && off <= 99
+        ) {
           linearNormFilter = `loudnorm=I=-14:TP=-1.5:LRA=11:linear=true:measured_I=${mi}:measured_TP=${mtp}:measured_LRA=${mlra}:measured_thresh=${mth}:offset=${off}`;
         }
       } else {
@@ -2378,7 +2385,7 @@ export async function mixMasterAudio({
   };
 
   // Cloud V2 Parity (P1-1): confined Director master audio passthrough (art/audio.wav or mixManifest.master_audio_path)
-  if (workDir && mixManifest?.use_master_audio !== false && mixManifest?.master_audio_path !== false) {
+  if (workDir && mixManifest?.use_master_audio !== false && mixManifest?.master_audio_path !== false && mixManifest?.master_audio_path !== null) {
     const blockedReals = [];
     const srDir = path.join(workDir, STYLE_REF_DIR_NAME);
     if (existsSync(srDir)) {
@@ -2393,10 +2400,13 @@ export async function mixMasterAudio({
         }
       } catch {}
     }
-    const explicitMasterRel = (typeof mixManifest?.master_audio_path === 'string' && mixManifest.master_audio_path.trim())
+    const rawMasterPathStr = (typeof mixManifest?.master_audio_path === 'string' && mixManifest.master_audio_path.trim())
       ? mixManifest.master_audio_path.trim()
       : null;
-    const masterRel = explicitMasterRel || 'art/audio.wav';
+    const explicitMasterRel = (rawMasterPathStr && mixManifest?.master_audio_explicit !== false)
+      ? rawMasterPathStr
+      : null;
+    const masterRel = rawMasterPathStr || 'art/audio.wav';
     const masterAudioResolved = isRegularNonSymlinkInWorkDir(workDir, masterRel, blockedReals, platform);
     if (masterAudioResolved) {
       let masterStat = null;
