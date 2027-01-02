@@ -677,13 +677,24 @@ try {
         v.addEventListener('error', onReady, { once: true });
         timer = setTimeout(finish, 1500);
         if (typeof v.requestVideoFrameCallback === 'function') {
-          try {
-            vfcRegistered = true;
-            vfcHandle = v.requestVideoFrameCallback(() => {
+          const registerRvfc = (allowRetry) => {
+            vfcHandle = v.requestVideoFrameCallback((_now, metadata) => {
               vfcHandle = null;
+              if (allowRetry && v.seeking && setTarget !== null
+                && metadata && Number.isFinite(metadata.mediaTime)
+                && Math.abs(metadata.mediaTime - setTarget) > 0.08) {
+                try {
+                  registerRvfc(false);
+                  return;
+                } catch {}
+              }
               vfcFired = true;
               if (seekedReady) finish();
             });
+          };
+          try {
+            vfcRegistered = true;
+            registerRvfc(true);
           } catch {
             vfcRegistered = false;
           }

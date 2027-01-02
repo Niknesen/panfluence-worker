@@ -296,31 +296,50 @@ describe("F667 mechanical Stage 4 capture speedup + Stage 3 image-gen reliabilit
       assert.ok(genScript.includes("AbortSignal.timeout(240_000)"), "generate_image.mjs must allow 240s for GPU cold starts");
 
       let remoteCalls = 0;
+      let returnBadBytes = false;
       const fakePng = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.alloc(32, 0x42)]);
+      const badPayload = Buffer.from("<html>502 proxy error not a png file</html>");
       const bridge = await startDirectorMediaBridge({
         client: {
-          generateImage: async () => {
+          generateImage: async (params) => {
             remoteCalls += 1;
+            assert.equal(params.width, undefined, "empty width string must normalize to omitted, not 0");
             await new Promise((r) => setTimeout(r, 15));
-            return fakePng;
+            return returnBadBytes ? badPayload : fakePng;
           },
         },
         jobId: "job123",
         leaseToken: "lease123",
       });
       try {
-        const reqBody = JSON.stringify({ prompt: "minimalist studio desk", aspect: "16:9", size: "fast", steps: 8 });
         const headers = { "Content-Type": "application/json", "X-Panfluence-Bridge-Token": bridge.token };
-        // Two concurrent identical requests share one in-flight call, and a third hits cache
+        const seededA = JSON.stringify({ prompt: "minimalist studio desk", aspect: "16:9", size: "fast", steps: 8, seed: 42, width: "" });
+        const seededB = JSON.stringify({ prompt: "  minimalist studio desk  ", aspect: "16:9", size: "fast", steps: 8, seed: 42 });
+        // Two concurrent identical SEEDED requests share one in-flight call, and a third hits cache
         const [r1, r2] = await Promise.all([
-          fetch(`${bridge.url}/media/generate-image`, { method: "POST", headers, body: reqBody }),
-          fetch(`${bridge.url}/media/generate-image`, { method: "POST", headers, body: reqBody }),
+          fetch(`${bridge.url}/media/generate-image`, { method: "POST", headers, body: seededA }),
+          fetch(`${bridge.url}/media/generate-image`, { method: "POST", headers, body: seededB }),
         ]);
-        const r3 = await fetch(`${bridge.url}/media/generate-image`, { method: "POST", headers, body: reqBody });
+        const r3 = await fetch(`${bridge.url}/media/generate-image`, { method: "POST", headers, body: seededB });
         assert.equal(r1.status, 200);
         assert.equal(r2.status, 200);
         assert.equal(r3.status, 200);
-        assert.equal(remoteCalls, 1, "Identical generate-image requests must deduplicate/cache to 1 GPU call");
+        assert.equal(remoteCalls, 1, "Identical seeded generate-image requests must deduplicate/cache to 1 GPU call");
+
+        // Unseeded requests (seed omitted/null) MUST NOT cache so directors get fresh variations & re-rolls
+        const unseeded = JSON.stringify({ prompt: "minimalist studio desk", aspect: "16:9", size: "fast", steps: 8 });
+        const u1 = await fetch(`${bridge.url}/media/generate-image`, { method: "POST", headers, body: unseeded });
+        const u2 = await fetch(`${bridge.url}/media/generate-image`, { method: "POST", headers, body: unseeded });
+        assert.equal(u1.status, 200);
+        assert.equal(u2.status, 200);
+        assert.equal(remoteCalls, 3, "Unseeded generate-image requests must never cache");
+
+        // Non-PNG bytes must NEVER be cached even when seeded
+        returnBadBytes = true;
+        const badSeeded = JSON.stringify({ prompt: "bad bytes check", aspect: "16:9", seed: 7 });
+        await fetch(`${bridge.url}/media/generate-image`, { method: "POST", headers, body: badSeeded });
+        await fetch(`${bridge.url}/media/generate-image`, { method: "POST", headers, body: badSeeded });
+        assert.equal(remoteCalls, 5, "Non-PNG responses must never be cached");
       } finally {
         await bridge.close();
       }

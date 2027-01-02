@@ -1987,13 +1987,24 @@ export async function seekPageToTime(page, timeSec, {
       // Register requestVideoFrameCallback BEFORE assigning currentTime so Chromium fires it when the seeked
       // frame commits (registering after `seeked` misses the already-presented frame and stalls 80ms per frame).
       if (typeof v.requestVideoFrameCallback === 'function') {
-        try {
-          vfcRegistered = true;
-          vfcHandle = v.requestVideoFrameCallback(() => {
+        const registerRvfc = (allowRetry) => {
+          vfcHandle = v.requestVideoFrameCallback((_now, metadata) => {
             vfcHandle = null;
+            if (allowRetry && v.seeking && setTarget !== null
+              && metadata && Number.isFinite(metadata.mediaTime)
+              && Math.abs(metadata.mediaTime - setTarget) > 0.08) {
+              try {
+                registerRvfc(false);
+                return;
+              } catch {}
+            }
             vfcFired = true;
             if (seekedReady) finish(false);
           });
+        };
+        try {
+          vfcRegistered = true;
+          registerRvfc(true);
         } catch {
           vfcRegistered = false;
         }

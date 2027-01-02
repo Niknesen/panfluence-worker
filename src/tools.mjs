@@ -338,36 +338,57 @@ export async function startDirectorMediaBridge({ client = null, jobId = null, le
           return;
         }
         const body = await readJsonBody(req);
+        const parseOptDim = (val) => {
+          if (val === undefined || val === null || val === '') return null;
+          const n = Number(val);
+          return Number.isFinite(n) && n > 0 ? n : null;
+        };
+        const parsedWidth = parseOptDim(body.width);
+        const parsedHeight = parseOptDim(body.height);
+        const rawSeed = body.seed;
+        const parsedSeed = (rawSeed !== undefined && rawSeed !== null && rawSeed !== '' && Number.isFinite(Number(rawSeed)))
+          ? Number(rawSeed)
+          : null;
         const genParams = {
-          prompt: String(body.prompt || ''),
+          prompt: String(body.prompt || '').trim(),
           aspect: body.aspect || '9:16',
           size: body.size || 'fast',
-          ...(body.width !== undefined && body.width !== null && Number.isFinite(Number(body.width)) ? { width: Number(body.width) } : {}),
-          ...(body.height !== undefined && body.height !== null && Number.isFinite(Number(body.height)) ? { height: Number(body.height) } : {}),
+          ...(parsedWidth !== null ? { width: parsedWidth } : {}),
+          ...(parsedHeight !== null ? { height: parsedHeight } : {}),
           steps: Math.max(1, Math.min(30, Math.round(Number(body.steps || 8)))),
-          seed: body.seed !== undefined && body.seed !== null ? Number(body.seed) : null,
+          seed: parsedSeed,
           matte: Boolean(body.matte),
         };
-        const cacheKey = createHash('sha256').update(JSON.stringify(genParams)).digest('hex');
-        let pngBuf = genImageCache.get(cacheKey);
-        if (!pngBuf) {
-          let pending = genImageInflight.get(cacheKey);
-          if (!pending) {
-            pending = client.generateImage({ jobId, leaseToken, ...genParams })
-              .then((buf) => {
-                if (Buffer.isBuffer(buf) && buf.length >= 24) {
-                  if (genImageCache.size >= MAX_GEN_IMAGE_CACHE) {
-                    const oldestKey = genImageCache.keys().next().value;
-                    if (oldestKey !== undefined) genImageCache.delete(oldestKey);
+        const isPngBuf = (buf) => Buffer.isBuffer(buf)
+          && buf.length >= 24
+          && buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+        let pngBuf;
+        // Only cache/deduplicate deterministic seeded calls; unseeded calls (seed === null)
+        // intentionally generate fresh random variations and re-rolls.
+        if (parsedSeed !== null) {
+          const cacheKey = createHash('sha256').update(JSON.stringify(genParams)).digest('hex');
+          pngBuf = genImageCache.get(cacheKey);
+          if (!pngBuf) {
+            let pending = genImageInflight.get(cacheKey);
+            if (!pending) {
+              pending = client.generateImage({ jobId, leaseToken, ...genParams })
+                .then((buf) => {
+                  if (isPngBuf(buf)) {
+                    if (genImageCache.size >= MAX_GEN_IMAGE_CACHE) {
+                      const oldestKey = genImageCache.keys().next().value;
+                      if (oldestKey !== undefined) genImageCache.delete(oldestKey);
+                    }
+                    genImageCache.set(cacheKey, buf);
                   }
-                  genImageCache.set(cacheKey, buf);
-                }
-                return buf;
-              })
-              .finally(() => { genImageInflight.delete(cacheKey); });
-            genImageInflight.set(cacheKey, pending);
+                  return buf;
+                })
+                .finally(() => { genImageInflight.delete(cacheKey); });
+              genImageInflight.set(cacheKey, pending);
+            }
+            pngBuf = await pending;
           }
-          pngBuf = await pending;
+        } else {
+          pngBuf = await client.generateImage({ jobId, leaseToken, ...genParams });
         }
         res.writeHead(200, {
           'Content-Type': 'image/png',
